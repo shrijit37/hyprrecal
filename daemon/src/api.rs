@@ -158,19 +158,24 @@ impl ApiAdapters {
         let mut last = None;
         for attempt in 0..=max_retries {
             record.retry_count = attempt;
-            let resp = tokio::time::timeout(
-                Duration::from_millis(timeout_ms.max(100)),
-                self.http
-                    .post(endpoint)
-                    .headers(headers.clone())
-                    .body(body.to_vec())
-                    .send(),
-            )
-            .await
-            .with_context(|| format!("request to {} timed out", endpoint_host(endpoint)))?
-            .with_context(|| format!("request to {} failed", endpoint_host(endpoint)))?;
-            let status = resp.status().as_u16();
-            let body = resp.bytes().await?;
+            // One deadline for the whole exchange: a server that sends headers
+            // promptly but stalls on the body must not escape timeout_ms.
+            let (status, body) =
+                tokio::time::timeout(Duration::from_millis(timeout_ms.max(100)), async {
+                    let resp = self
+                        .http
+                        .post(endpoint)
+                        .headers(headers.clone())
+                        .body(body.to_vec())
+                        .send()
+                        .await?;
+                    let status = resp.status().as_u16();
+                    let body = resp.bytes().await?;
+                    Ok::<_, reqwest::Error>((status, body))
+                })
+                .await
+                .with_context(|| format!("request to {} timed out", endpoint_host(endpoint)))?
+                .with_context(|| format!("request to {} failed", endpoint_host(endpoint)))?;
             let bytes = body.len();
             let text = String::from_utf8_lossy(&body).into_owned();
             if (200..300).contains(&status) {

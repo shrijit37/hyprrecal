@@ -484,4 +484,56 @@ mod tests {
         };
         assert!(inference.current().unwrap().is_none());
     }
+
+    #[test]
+    fn socket_path_handles_empty_and_explicit_instance() {
+        // Env mutation is process-global, so serialize it against other tests.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        let runtime =
+            std::env::temp_dir().join(format!("hyprrecal-socket-test-{}", std::process::id()));
+        let prev_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        let prev_socket = std::env::var_os("HYPRRECAL_HYPR_SOCKET");
+        let prev_signature = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE");
+
+        // SAFETY: ENV_LOCK serializes this test against other env-mutating
+        // tests in this binary, and the original values are restored below.
+        unsafe {
+            std::env::remove_var("HYPRRECAL_HYPR_SOCKET");
+            std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE");
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        }
+
+        let empty = socket_path("");
+        let explicit = socket_path("instance-abc");
+
+        // Restore the process environment before asserting.
+        unsafe {
+            match prev_runtime {
+                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+                None => std::env::remove_var("XDG_RUNTIME_DIR"),
+            }
+            match prev_socket {
+                Some(v) => std::env::set_var("HYPRRECAL_HYPR_SOCKET", v),
+                None => std::env::remove_var("HYPRRECAL_HYPR_SOCKET"),
+            }
+            match prev_signature {
+                Some(v) => std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", v),
+                None => std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE"),
+            }
+        }
+
+        assert_eq!(
+            empty.unwrap(),
+            runtime.join("hypr").join("").join(".socket.sock")
+        );
+        assert_eq!(
+            explicit.unwrap(),
+            runtime
+                .join("hypr")
+                .join("instance-abc")
+                .join(".socket.sock")
+        );
+    }
 }
