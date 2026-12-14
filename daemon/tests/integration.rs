@@ -1,4 +1,5 @@
-use std::fs;
+use hyprrecal_daemon::{config::Config, pipeline::Pipeline, query, store::Store};
+use std::{fs, sync::Arc};
 use tempfile::TempDir;
 
 #[test]
@@ -72,6 +73,30 @@ fn skip_rules_match_video_and_allow_override() {
         hyprrecal_daemon::focus::SkipPhase::Capture,
     );
     assert!(!decision.skipped);
+}
+
+#[tokio::test]
+async fn capture_is_skipped_when_focus_is_unavailable() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("db");
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    store.init().await.unwrap();
+
+    let mut cfg = Config::default();
+    assert!(cfg.privacy.require_focus);
+    // A unique instance name that cannot have a live IPC socket.
+    cfg.daemon.instance = "nonexistent-instance-for-test".to_string();
+
+    let mut pipeline = Pipeline::new(cfg, store.clone()).await.unwrap();
+    pipeline.capture_once().await.unwrap();
+    pipeline.shutdown().await.unwrap();
+    store.close().await.unwrap();
+
+    let rows = query::query_logs(&db_path, None, None, None, 100).unwrap();
+    assert!(rows.iter().any(|r| r["event_type"] == "focus_unavailable"));
+    assert!(rows.iter().any(|r| r["event_type"] == "capture_skipped"));
+    // Privacy fail-closed: no frame was captured or stored.
+    assert!(!rows.iter().any(|r| r["event_type"] == "frame"));
 }
 
 #[test]

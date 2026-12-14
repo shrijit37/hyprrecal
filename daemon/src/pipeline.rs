@@ -90,10 +90,26 @@ impl Pipeline {
     pub async fn capture_once(&mut self) -> Result<()> {
         let run_id = Uuid::new_v4().to_string();
         let started = chrono::Utc::now();
-        let focus = self.focus.current()?.unwrap_or_else(|| FocusInfo {
-            timestamp: crate::config::now_iso(),
-            ..Default::default()
-        });
+        let (focus, focus_unavailable) = match self.focus.current() {
+            Ok(Some(focus)) => (focus, None),
+            Ok(None) => (
+                FocusInfo {
+                    timestamp: crate::config::now_iso(),
+                    ..Default::default()
+                },
+                Some("no focused window".to_string()),
+            ),
+            Err(e) => {
+                warn!(error = %e, "focus unavailable");
+                (
+                    FocusInfo {
+                        timestamp: crate::config::now_iso(),
+                        ..Default::default()
+                    },
+                    Some(format!("focus unavailable: {e}")),
+                )
+            }
+        };
         let skips = self.focus.evaluate(&focus, &self.cfg);
         let capture_skipped = skips
             .iter()
@@ -106,10 +122,35 @@ impl Pipeline {
                     "run_id": run_id,
                     "focus": focus,
                     "skips": skips,
+                    "focus_unavailable": focus_unavailable,
                     "process_name": process_name(focus.pid),
                 }),
             )
             .await?;
+
+        // Without a focus signal, class/title/workspace skip rules cannot be
+        // evaluated. Fail closed unless the user explicitly opted out; never
+        // capture, OCR or upload a window we cannot validate against skips.
+        if let Some(reason) = focus_unavailable.as_deref()
+            && self.cfg.privacy.require_focus
+        {
+            self.store
+                .append_now(
+                    "focus_unavailable",
+                    &json!({"run_id": run_id, "reason": reason}),
+                )
+                .await?;
+            self.store
+                .append_now(
+                    "capture_skipped",
+                    &json!({"run_id": run_id, "reason": reason}),
+                )
+                .await?;
+            self.record_run(&run_id, started.to_rfc3339(), "skipped", None)
+                .await?;
+            warn!(reason, "focus unavailable; skipping capture (fail closed)");
+            return Ok(());
+        }
 
         if capture_skipped {
             info!(reason = ?skips.iter().find(|s| s.skipped).map(|s| &s.reason), "window skipped");

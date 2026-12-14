@@ -164,17 +164,11 @@ impl FocusInference {
         Ok(())
     }
 
-    /// Ask Hyprland for the active window. Returns None if there is no focused
-    /// window or the Hyprland socket is unavailable (e.g. on another compositor).
+    /// Ask Hyprland for the active window. Returns None only when Hyprland
+    /// reports no focused window. Socket failures are propagated so callers can
+    /// fail closed instead of evaluating skip rules against empty data.
     pub fn current(&self) -> Result<Option<FocusInfo>> {
-        let raw = match self.query("activewindow") {
-            Ok(raw) => raw,
-            Err(e) if socket_unavailable(&e) => {
-                debug!(error = %e, "Hyprland socket unavailable; no focused window");
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
+        let raw = self.query("activewindow")?;
         if raw.trim().is_empty() || raw.starts_with("Invalid") {
             return Ok(None);
         }
@@ -339,28 +333,19 @@ fn rule_matches(rule: &CompiledRule, focus: &FocusInfo) -> bool {
     true
 }
 
-/// A missing or refusing Hyprland socket means "no focus signal", not a fatal
-/// error: capture can proceed with a default FocusInfo on other compositors.
-fn socket_unavailable(err: &anyhow::Error) -> bool {
-    err.chain()
-        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .any(|io| {
-            matches!(
-                io.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            )
-        })
-}
-
 pub fn socket_path(instance: &str) -> Result<PathBuf> {
     if let Ok(path) = env::var("HYPRRECAL_HYPR_SOCKET") {
         return Ok(PathBuf::from(path));
     }
-    // Outside Hyprland the variable is absent. Do not fail construction here:
-    // focus queries will simply report "no window focused" and the daemon can
-    // still start on other compositors (degrade gracefully elsewhere).
+    // Outside Hyprland the variable is absent. Do not fail construction here;
+    // make the missing signal explicit and leave capture policy to the caller
+    // (fail closed by default). The resulting path is unusable by design.
     let instance = if instance.is_empty() {
-        env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default()
+        let from_env = env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
+        if from_env.is_empty() {
+            debug!("no Hyprland instance signature configured; focus unavailable");
+        }
+        from_env
     } else {
         instance.to_string()
     };
@@ -473,7 +458,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_socket_is_not_a_focus_error() {
+    fn missing_socket_is_reported_as_unavailable() {
         let inference = FocusInference {
             socket: std::path::PathBuf::from("/nonexistent/hyprrecal-test/.socket.sock"),
             rules: Vec::new(),
@@ -482,7 +467,8 @@ mod tests {
             title_patterns: Vec::new(),
             class_patterns: Vec::new(),
         };
-        assert!(inference.current().unwrap().is_none());
+        // Propagate the error so the capture pipeline can fail closed.
+        assert!(inference.current().is_err());
     }
 
     #[test]

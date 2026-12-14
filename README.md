@@ -70,8 +70,11 @@ hyprrecal-daemon reload-config        # ask a running daemon to reload config
 ```
 
 Prerequisites for live capture: Hyprland (`HYPRLAND_INSTANCE_SIGNATURE` and its
-IPC socket) and `grim`. Without them the daemon still starts and logs focus
-observations as "no window focused"; captures will fail with a logged error.
+IPC socket) and `grim`. Without a focus signal the daemon starts but **fails
+closed**: it records `focus_unavailable` and `capture_skipped` and takes no
+screenshot, so skip rules are never evaluated against empty window data. Set
+`privacy.require_focus` to `false` only if you explicitly want to capture on
+other compositors.
 
 ## Configuration
 
@@ -85,7 +88,8 @@ retention, 30-day retention window, 16 max crop regions, 8 MiB max crop bytes.
 Built-in skip rules cover video players, games/launchers, emulators, password
 and secret managers, and fullscreen windows. User skip/allow rules can act on
 class, title, and workspace independently of each other and of capture/OCR/
-embedding/LLM phases.
+embedding/LLM phases. `privacy.require_focus` (default `true`) makes an
+unavailable focus signal skip capture rather than silently bypass those rules.
 
 Run `hyprrecal-daemon check` after editing config; it reports actionable
 validation errors and redacts secrets.
