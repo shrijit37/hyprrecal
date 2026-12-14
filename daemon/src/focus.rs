@@ -457,8 +457,12 @@ pub fn describe_focus(focus: &FocusInfo) -> String {
 mod tests {
     use super::*;
 
+    // Serializes all tests that read or mutate Hyprland/XDG environment vars.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn missing_socket_is_reported_as_unavailable() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let inference = FocusInference {
             socket: std::path::PathBuf::from("/nonexistent/hyprrecal-test/.socket.sock"),
             rules: Vec::new(),
@@ -473,8 +477,8 @@ mod tests {
 
     #[test]
     fn socket_path_handles_empty_and_explicit_instance() {
-        // Env mutation is process-global, so serialize it against other tests.
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // Env mutation is process-global; ENV_LOCK serializes it here and in
+        // every other test that touches these variables.
         let _guard = ENV_LOCK.lock().unwrap();
 
         let runtime =

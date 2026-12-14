@@ -73,14 +73,19 @@ impl ApiCallRecord {
     }
 }
 
+/// Redact an endpoint to its host (and port). Never persist userinfo or query
+/// strings: both can carry API keys.
 fn endpoint_host(url: &str) -> String {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_string()
+    match reqwest::Url::parse(url) {
+        Ok(parsed) => {
+            let host = parsed.host_str().unwrap_or("<unknown>");
+            match parsed.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
+            }
+        }
+        Err(_) => "<invalid-endpoint>".to_string(),
+    }
 }
 
 /// Exponential backoff with a bounded exponent so a misconfigured retry
@@ -439,9 +444,23 @@ fn pg_env_from_uri(uri: &str) -> Result<Vec<(String, String)>> {
         }
     }
     if !hostport.is_empty() {
-        let (host, port) = match hostport.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
-            _ => (hostport, None),
+        let (host, port) = if let Some(inner) = hostport.strip_prefix('[') {
+            // Bracketed IPv6: only split the port after the closing bracket.
+            if let Some((h, p)) = inner.split_once("]:")
+                && !p.is_empty()
+                && p.chars().all(|c| c.is_ascii_digit())
+            {
+                (h, Some(p))
+            } else {
+                (inner.strip_suffix(']').unwrap_or(inner), None)
+            }
+        } else {
+            match hostport.rsplit_once(':') {
+                Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                    (h, Some(p))
+                }
+                _ => (hostport, None),
+            }
         };
         if !host.is_empty() {
             out.push(("PGHOST".to_string(), percent_decode(host)));
@@ -548,6 +567,13 @@ impl PostgresSink {
             .arg(&sql)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
+        // Drop ambient PG* settings so omitted URI fields cannot fall back to
+        // credentials or hosts from the daemon's own environment.
+        for (key, _) in std::env::vars() {
+            if key.starts_with("PG") {
+                cmd.env_remove(&key);
+            }
+        }
         for (key, value) in &pg_env {
             cmd.env(key, value);
         }
@@ -616,6 +642,23 @@ mod tests {
         assert!(message.contains("host"));
         assert!(!message.contains("token"));
         assert!(!message.contains("supersecret"));
+
+        let with_userinfo = failed_request_message("https://svc:secret@ocr.internal/v1");
+        assert!(with_userinfo.contains("ocr.internal"));
+        assert!(!with_userinfo.contains("secret"));
+
+        let pathless = failed_request_message("https://host?token=supersecret");
+        assert!(pathless.contains("host"));
+        assert!(!pathless.contains("supersecret"));
+    }
+
+    #[test]
+    fn pg_env_parses_bracketed_ipv6() {
+        let with_port = pg_env_from_uri("postgresql://[::1]:5432/db").unwrap();
+        assert!(with_port.contains(&("PGHOST".to_string(), "::1".to_string())));
+        assert!(with_port.contains(&("PGPORT".to_string(), "5432".to_string())));
+        let without_port = pg_env_from_uri("postgresql://[::1]/db").unwrap();
+        assert!(without_port.contains(&("PGHOST".to_string(), "::1".to_string())));
     }
 
     #[test]
