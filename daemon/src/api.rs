@@ -160,7 +160,7 @@ impl ApiAdapters {
             record.retry_count = attempt;
             // One deadline for the whole exchange: a server that sends headers
             // promptly but stalls on the body must not escape timeout_ms.
-            let (status, body) =
+            let exchange =
                 tokio::time::timeout(Duration::from_millis(timeout_ms.max(100)), async {
                     let resp = self
                         .http
@@ -173,9 +173,27 @@ impl ApiAdapters {
                     let body = resp.bytes().await?;
                     Ok::<_, reqwest::Error>((status, body))
                 })
-                .await
-                .with_context(|| format!("request to {} timed out", endpoint_host(endpoint)))?
-                .with_context(|| format!("request to {} failed", endpoint_host(endpoint)))?;
+                .await;
+            // Timeouts and transport errors are transient: record the reason
+            // and let the backoff below drive the next attempt.
+            let outcome = match exchange {
+                Ok(Ok(pair)) => Ok(pair),
+                Ok(Err(e)) => Err(format!(
+                    "request to {} failed: {e}",
+                    endpoint_host(endpoint)
+                )),
+                Err(_) => Err(format!("request to {} timed out", endpoint_host(endpoint))),
+            };
+            let (status, body) = match outcome {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    last = Some(reason);
+                    if attempt < max_retries {
+                        tokio::time::sleep(Duration::from_millis(backoff_ms(attempt))).await;
+                    }
+                    continue;
+                }
+            };
             let bytes = body.len();
             let text = String::from_utf8_lossy(&body).into_owned();
             if (200..300).contains(&status) {
@@ -397,17 +415,19 @@ fn parse_embeddings_response(v: &Value) -> Result<Vec<Vec<f32>>> {
 /// write to LevelDB through Store. Uses the `psql` client so the daemon has no
 /// heavyweight database driver dependency; swap for a driver when needed.
 pub struct PostgresSink {
-    uri_env: String,
+    uri: Option<String>,
     schema: String,
     enabled: bool,
 }
 
 impl PostgresSink {
     pub fn new(cfg: &Config) -> Self {
+        let uri = cfg.database.resolved_uri();
+        let enabled = uri.is_some();
         Self {
-            uri_env: cfg.database.uri_env.clone(),
+            uri,
             schema: cfg.database.schema.clone(),
-            enabled: cfg.database.resolved_uri().is_some(),
+            enabled,
         }
     }
 
@@ -416,8 +436,8 @@ impl PostgresSink {
         self.enabled
     }
 
-    /// Insert a run record. The URI is read from the environment and is never
-    /// written to the event log.
+    /// Insert a run record. Read the URI from the environment. Do not write
+    /// the URI to the event log.
     ///
     /// TODO: replace the psql shell-out with a driver and true bound parameters
     /// once a PostgreSQL crate is introduced. Until then the JSON literal is
@@ -429,7 +449,7 @@ impl PostgresSink {
         if !valid_schema_identifier(&self.schema) {
             bail!("invalid database schema identifier");
         }
-        let uri = env::var(&self.uri_env)?;
+        let uri = self.uri.clone().context("database URI unavailable")?;
         let payload = record.to_string().replace('\'', "''");
         let sql = format!(
             "INSERT INTO {}.runs (recorded_at, payload) VALUES (now(), '{}'::jsonb)",
@@ -499,6 +519,16 @@ mod tests {
         assert_eq!(parse_embeddings_response(&v).unwrap()[0].len(), 2);
         let v2 = serde_json::json!({"embedding": [1.0]});
         assert_eq!(parse_embeddings_response(&v2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn postgres_sink_uses_configured_uri() {
+        let mut cfg = Config::default();
+        cfg.database.uri_env = "HYPRRECAL_TEST_DB_URI_UNSET_XYZ".to_string();
+        cfg.database.uri = "postgresql://user@host/db".to_string();
+        let sink = PostgresSink::new(&cfg);
+        assert!(sink.enabled());
+        assert_eq!(sink.uri.as_deref(), Some("postgresql://user@host/db"));
     }
 
     #[test]
