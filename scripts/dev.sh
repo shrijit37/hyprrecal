@@ -40,7 +40,7 @@ done
 
 info() { printf '\033[1;36m[dev]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[dev]\033[0m %s\n' "$*" >&2; }
-err()  { printf '\033[1;31m[dev]\0330m %s\n' "$*" >&2; }
+err()  { printf '\033[1;31m[dev]\033[0m %s\n' "$*" >&2; }
 
 trap 'err "failed at line $LINENO"; exit 1' ERR
 

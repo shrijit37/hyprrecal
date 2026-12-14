@@ -113,6 +113,9 @@ pub fn compute(
         "absdiff" => DiffAlgorithm::AbsDiff,
         other => bail!("unknown diff algorithm '{other}'"),
     };
+    if curr.width == 0 || curr.height == 0 {
+        bail!("frame dimensions must be non-zero");
+    }
     let w = curr.width as usize;
     let h = curr.height as usize;
     let mut mask = vec![false; w * h];

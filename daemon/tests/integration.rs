@@ -106,7 +106,9 @@ async fn leveldb_logs_are_time_backed_and_ordered() {
             .await
             .unwrap();
         assert!(seq1 < seq2 && seq2 < seq3);
-        store.flush().await.unwrap();
+        // Release the LevelDB lock before reopening the same path, otherwise
+        // the reopen races with the background task and fails intermittently.
+        store.close().await.unwrap();
         seq3
     };
     // Reopen and confirm sequence continuity.

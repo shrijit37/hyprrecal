@@ -51,11 +51,15 @@ impl ApiCallRecord {
         }
     }
 
-    fn finish(mut self, started: std::time::Instant, result: &Result<(u16, usize)>) -> Self {
+    fn finish(
+        mut self,
+        started: std::time::Instant,
+        result: &Result<(u16, usize, String)>,
+    ) -> Self {
         self.completed_at = crate::config::now_iso();
         self.duration_ms = started.elapsed().as_millis() as u64;
         match result {
-            Ok((status, bytes)) => {
+            Ok((status, bytes, _)) => {
                 self.status = "ok".to_string();
                 self.http_status = Some(*status);
                 self.bytes_received = *bytes;
@@ -129,7 +133,7 @@ impl ApiAdapters {
         timeout_ms: u64,
         max_retries: u32,
         record: &mut ApiCallRecord,
-    ) -> Result<(u16, usize)> {
+    ) -> Result<(u16, usize, String)> {
         let mut last = None;
         for attempt in 0..=max_retries {
             record.retry_count = attempt;
@@ -145,13 +149,20 @@ impl ApiAdapters {
             .with_context(|| format!("request to {} timed out", endpoint_host(endpoint)))?
             .with_context(|| format!("request to {} failed", endpoint_host(endpoint)))?;
             let status = resp.status().as_u16();
-            let bytes = resp.bytes().await?.len();
+            let body = resp.bytes().await?;
+            let bytes = body.len();
+            let text = String::from_utf8_lossy(&body).into_owned();
             if (200..300).contains(&status) {
-                return Ok((status, bytes));
+                return Ok((status, bytes, text));
             }
             last = Some(format!("HTTP {status}"));
+            // A 4xx will not succeed on retry; fail fast instead of burning
+            // rate limit and adding latency to the worker queue.
+            if (400..500).contains(&status) {
+                bail!("request failed: HTTP {status}");
+            }
             if attempt < max_retries {
-                tokio::time::sleep(Duration::from_millis(100 * 2u64.pow(attempt))).await;
+                tokio::time::sleep(Duration::from_millis(100 * 2u64.pow(attempt.min(5)))).await;
             }
         }
         bail!(
@@ -188,10 +199,10 @@ impl ApiAdapters {
         let record = record.finish(started, &result);
         let ts = chrono::Utc::now().timestamp_millis();
         self.store.append("api_call", ts, &record).await?;
-        let _ = result?;
-        let raw = self
-            .send_json(&self.cfg.ocr.endpoint, &self.cfg.ocr.api_key_env, &payload)
-            .await?;
+        // Reuse the single response body from send_with_retries. Issuing a
+        // second request here doubled OCR cost and latency for every crop.
+        let (_, _, body) = result?;
+        let raw: Value = serde_json::from_str(&body).context("OCR returned invalid JSON")?;
         parse_ocr_response(&raw)
     }
 
@@ -374,13 +385,25 @@ impl PostgresSink {
         self.enabled
     }
 
-    /// Insert a run record. URI is passed via PG environment so it never
-    /// appears in argv or logs.
+    /// Insert a run record. The URI is read from the environment and is never
+    /// written to the event log.
+    ///
+    /// TODO: replace the psql shell-out with a driver and true bound parameters
+    /// once a PostgreSQL crate is introduced. Until then the JSON literal is
+    /// escaped and the identifier is validated here.
     pub async fn insert_run(&self, record: &Value) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        let uri = env::var(&self.uri_env)?.replace('\'', "''");
+        if self.schema.is_empty()
+            || !self
+                .schema
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            bail!("invalid database schema identifier");
+        }
+        let uri = env::var(&self.uri_env)?;
         let payload = record.to_string().replace('\'', "''");
         let sql = format!(
             "INSERT INTO {}.runs (recorded_at, payload) VALUES (now(), '{}'::jsonb)",

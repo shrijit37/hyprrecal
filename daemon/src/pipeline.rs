@@ -154,7 +154,13 @@ impl Pipeline {
                     self.cfg.privacy.max_cropped_regions,
                 )?;
                 let crops = self
-                    .save_crops(&run_id, &capture.rgba, &stats.regions)
+                    .save_crops(
+                        &run_id,
+                        &capture.rgba,
+                        capture.width,
+                        capture.height,
+                        &stats.regions,
+                    )
                     .await?;
                 (stats, crops)
             }
@@ -231,6 +237,8 @@ impl Pipeline {
         &self,
         run_id: &str,
         rgba: &[u8],
+        width: u32,
+        height: u32,
         regions: &[Rect],
     ) -> Result<Vec<CropRecord>> {
         use sha2::{Digest, Sha256};
@@ -244,12 +252,7 @@ impl Pipeline {
         tokio::fs::create_dir_all(&dir).await?;
         let mut out = Vec::with_capacity(regions.len());
         for (i, region) in regions.iter().enumerate() {
-            let raw = diff::crop_rgba(
-                rgba,
-                self.previous.as_ref().unwrap().width,
-                self.previous.as_ref().unwrap().height,
-                region,
-            )?;
+            let raw = diff::crop_rgba(rgba, width, height, region)?;
             if raw.len() > self.cfg.privacy.max_cropped_bytes {
                 warn!("crop exceeds byte cap; skipping");
                 continue;
