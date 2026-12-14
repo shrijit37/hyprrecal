@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use tracing::debug;
 
 use crate::config::{CompiledRule, Config};
 
@@ -163,9 +164,17 @@ impl FocusInference {
         Ok(())
     }
 
-    /// Ask Hyprland for the active window. Returns None if no window focused.
+    /// Ask Hyprland for the active window. Returns None if there is no focused
+    /// window or the Hyprland socket is unavailable (e.g. on another compositor).
     pub fn current(&self) -> Result<Option<FocusInfo>> {
-        let raw = self.query("activewindow")?;
+        let raw = match self.query("activewindow") {
+            Ok(raw) => raw,
+            Err(e) if socket_unavailable(&e) => {
+                debug!(error = %e, "Hyprland socket unavailable; no focused window");
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         if raw.trim().is_empty() || raw.starts_with("Invalid") {
             return Ok(None);
         }
@@ -330,6 +339,19 @@ fn rule_matches(rule: &CompiledRule, focus: &FocusInfo) -> bool {
     true
 }
 
+/// A missing or refusing Hyprland socket means "no focus signal", not a fatal
+/// error: capture can proceed with a default FocusInfo on other compositors.
+fn socket_unavailable(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            )
+        })
+}
+
 pub fn socket_path(instance: &str) -> Result<PathBuf> {
     if let Ok(path) = env::var("HYPRRECAL_HYPR_SOCKET") {
         return Ok(PathBuf::from(path));
@@ -444,4 +466,22 @@ pub fn describe_focus(focus: &FocusInfo) -> String {
         focus.workspace_id, focus.monitor, focus.pid
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_socket_is_not_a_focus_error() {
+        let inference = FocusInference {
+            socket: std::path::PathBuf::from("/nonexistent/hyprrecal-test/.socket.sock"),
+            rules: Vec::new(),
+            skip_fullscreen: false,
+            use_builtin: true,
+            title_patterns: Vec::new(),
+            class_patterns: Vec::new(),
+        };
+        assert!(inference.current().unwrap().is_none());
+    }
 }

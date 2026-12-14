@@ -393,10 +393,12 @@ mod tests {
     #[test]
     fn zero_dimension_frames_are_rejected() {
         let cfg = DiffConfig::default();
-        let zero_width = GrayImage::new(0, 4, vec![]).unwrap();
-        assert!(compute(&zero_width, &zero_width, &cfg, 16).is_err());
-        let zero_height = GrayImage::new(4, 0, vec![]).unwrap();
-        assert!(compute(&zero_height, &zero_height, &cfg, 16).is_err());
+        let zero_width_a = GrayImage::new(0, 4, vec![]).unwrap();
+        let zero_width_b = GrayImage::new(0, 4, vec![]).unwrap();
+        assert!(compute(&zero_width_a, &zero_width_b, &cfg, 16).is_err());
+        let zero_height_a = GrayImage::new(4, 0, vec![]).unwrap();
+        let zero_height_b = GrayImage::new(4, 0, vec![]).unwrap();
+        assert!(compute(&zero_height_a, &zero_height_b, &cfg, 16).is_err());
     }
 
     #[test]
