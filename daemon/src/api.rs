@@ -212,7 +212,10 @@ impl ApiAdapters {
             // Most 4xx errors are permanent, but 408 and 429 are transient
             // and must keep using the backoff below.
             if fail_fast_status(status) {
-                bail!("request failed: HTTP {status}");
+                bail!(
+                    "request failed: {}",
+                    last.unwrap_or_else(|| "unknown error".into())
+                );
             }
             if attempt < max_retries {
                 tokio::time::sleep(Duration::from_millis(backoff_ms(attempt))).await;
@@ -427,13 +430,15 @@ fn pg_env_from_uri(uri: &str) -> Result<Vec<(String, String)>> {
         .strip_prefix("postgresql://")
         .or_else(|| uri.strip_prefix("postgres://"))
         .ok_or_else(|| anyhow!("database URI must use postgres:// or postgresql://"))?;
+    // Split the query first: a path-less URI such as host?sslmode=require
+    // would otherwise absorb its query into the authority.
+    let (without_query, query) = rest.split_once('?').unwrap_or((rest, ""));
     // A path-less URI is valid for libpq; it defaults the database name.
-    let (authority, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let (authority, database) = without_query.split_once('/').unwrap_or((without_query, ""));
     let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((user, host)) => (Some(user), host),
         None => (None, authority),
     };
-    let (database, query) = tail.split_once('?').unwrap_or((tail, ""));
 
     let mut out = Vec::new();
     if let Some(userinfo) = userinfo {
@@ -478,7 +483,8 @@ fn pg_env_from_uri(uri: &str) -> Result<Vec<(String, String)>> {
             "sslmode" => "PGSSLMODE",
             "sslrootcert" => "PGSSLROOTCERT",
             "connect_timeout" => "PGCONNECT_TIMEOUT",
-            "options" => "PGOPTIONS",
+            // Never forward `options`: it can inject arbitrary connection
+            // settings through PGOPTIONS.
             _ => continue,
         };
         out.push((pg_key.to_string(), percent_decode(value)));
@@ -666,6 +672,15 @@ mod tests {
         let env = pg_env_from_uri("postgresql://db.example").unwrap();
         assert!(env.contains(&("PGHOST".to_string(), "db.example".to_string())));
         assert!(!env.iter().any(|(key, _)| key == "PGDATABASE"));
+
+        let with_query = pg_env_from_uri("postgresql://db.example?sslmode=require").unwrap();
+        assert!(with_query.contains(&("PGHOST".to_string(), "db.example".to_string())));
+        assert!(with_query.contains(&("PGSSLMODE".to_string(), "require".to_string())));
+
+        // PGOPTIONS must not be populated from untrusted URI parameters.
+        let with_options =
+            pg_env_from_uri("postgresql://db.example/db?options=-c%20role=admin").unwrap();
+        assert!(!with_options.iter().any(|(key, _)| key == "PGOPTIONS"));
     }
 
     #[test]

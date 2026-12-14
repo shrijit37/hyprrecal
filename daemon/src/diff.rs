@@ -113,7 +113,7 @@ pub fn compute(
         "absdiff" => DiffAlgorithm::AbsDiff,
         other => bail!("unknown diff algorithm '{other}'"),
     };
-    if curr.width == 0 || curr.height == 0 {
+    if curr.width == 0 || curr.height == 0 || prev.width == 0 || prev.height == 0 {
         bail!("frame dimensions must be non-zero");
     }
     let w = curr.width as usize;
@@ -399,6 +399,11 @@ mod tests {
         let zero_height_a = GrayImage::new(4, 0, vec![]).unwrap();
         let zero_height_b = GrayImage::new(4, 0, vec![]).unwrap();
         assert!(compute(&zero_height_a, &zero_height_b, &cfg, 16).is_err());
+
+        // A zero-area previous frame must not reach `prev.pixels[i]`.
+        let empty_prev = GrayImage::new(0, 0, vec![]).unwrap();
+        let one_pixel = GrayImage::new(1, 1, vec![0]).unwrap();
+        assert!(compute(&empty_prev, &one_pixel, &cfg, 16).is_err());
     }
 
     #[test]
