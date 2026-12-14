@@ -586,8 +586,10 @@ impl PostgresSink {
         let child = cmd.output().await?;
         if !child.status.success() {
             let mut message = String::from_utf8_lossy(&child.stderr).trim().to_string();
-            for (_, value) in &pg_env {
-                if !value.is_empty() {
+            // Redact the credential only; scrubbing short values such as a
+            // port would corrupt unrelated diagnostic text.
+            for (key, value) in &pg_env {
+                if key == "PGPASSWORD" && !value.is_empty() {
                     message = message.replace(value, "[redacted]");
                 }
             }
