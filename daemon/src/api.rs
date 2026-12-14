@@ -89,6 +89,15 @@ fn fail_fast_status(status: u16) -> bool {
     (400..500).contains(&status) && status != 408 && status != 429
 }
 
+/// PostgreSQL unquoted identifiers must start with a letter or underscore.
+fn valid_schema_identifier(schema: &str) -> bool {
+    let mut chars = schema.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn api_key(env_name: &str) -> Result<Option<String>> {
     if env_name.is_empty() {
         return Ok(None);
@@ -401,12 +410,7 @@ impl PostgresSink {
         if !self.enabled {
             return Ok(());
         }
-        if self.schema.is_empty()
-            || !self
-                .schema
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
+        if !valid_schema_identifier(&self.schema) {
             bail!("invalid database schema identifier");
         }
         let uri = env::var(&self.uri_env)?;
@@ -479,6 +483,15 @@ mod tests {
         assert_eq!(parse_embeddings_response(&v).unwrap()[0].len(), 2);
         let v2 = serde_json::json!({"embedding": [1.0]});
         assert_eq!(parse_embeddings_response(&v2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn schema_identifier_validation() {
+        assert!(valid_schema_identifier("public"));
+        assert!(valid_schema_identifier("data_2024"));
+        assert!(!valid_schema_identifier("2024data"));
+        assert!(!valid_schema_identifier(""));
+        assert!(!valid_schema_identifier("bad-name"));
     }
 
     #[test]
