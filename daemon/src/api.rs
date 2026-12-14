@@ -324,15 +324,23 @@ impl ApiAdapters {
         let key = api_key(key_env)?;
         let headers = auth_headers(key.as_deref())?;
         let bytes = serde_json::to_vec(body)?;
-        let mut resp = tokio::time::timeout(
-            Duration::from_secs(30),
-            self.http.post(endpoint).headers(headers).body(bytes).send(),
-        )
+        // One deadline for the whole exchange: send, bounded body read and
+        // JSON parse. A slow body cannot hang the worker indefinitely.
+        let value = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut resp = self
+                .http
+                .post(endpoint)
+                .headers(headers)
+                .body(bytes)
+                .send()
+                .await?;
+            let bounded = read_bounded_body(&mut resp, MAX_RESPONSE_BYTES).await?;
+            let parsed = serde_json::from_slice::<Value>(&bounded)?;
+            Ok::<_, anyhow::Error>(parsed)
+        })
         .await
         .context("request timed out")??;
-        // Apply the same body cap as the OCR path to every adapter.
-        let bounded = read_bounded_body(&mut resp, MAX_RESPONSE_BYTES).await?;
-        Ok(serde_json::from_slice(&bounded)?)
+        Ok(value)
     }
 
     pub async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {

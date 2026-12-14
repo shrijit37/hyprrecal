@@ -84,10 +84,10 @@ Config is a JSON document at `$XDG_CONFIG_HOME/hyprrecal/config.json`
 (override with `HYPRRECAL_DATA_DIR`). Secrets are read from environment
 variables named by the `*_api_key_env` fields, never from the config file.
 
-PostgreSQL uses `database.uri` in `config.json`. The `DATABASE_URL` environment
-variable (or the value of `database.uri_env`) takes precedence. The daemon maps
-the URI to libpq `PG*` variables for the `psql` child process so credentials do
-not appear in its command line.
+PostgreSQL uses `database.uri` in `config.json`. The environment variable named
+by `database.uri_env` (`DATABASE_URL` by default) takes precedence. The daemon
+maps the URI to libpq `PG*` variables for the `psql` child process so
+credentials do not appear in its command line.
 
 Key defaults: capture interval 90s, `absdiff` pixel diff, cropped-diff
 retention, 30-day retention window, 16 max crop regions, 8 MiB max crop bytes.
