@@ -334,8 +334,11 @@ pub fn socket_path(instance: &str) -> Result<PathBuf> {
     if let Ok(path) = env::var("HYPRRECAL_HYPR_SOCKET") {
         return Ok(PathBuf::from(path));
     }
+    // Outside Hyprland the variable is absent. Do not fail construction here:
+    // focus queries will simply report "no window focused" and the daemon can
+    // still start on other compositors (degrade gracefully elsewhere).
     let instance = if instance.is_empty() {
-        env::var("HYPRLAND_INSTANCE_SIGNATURE")?
+        env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default()
     } else {
         instance.to_string()
     };
