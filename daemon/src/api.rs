@@ -104,6 +104,11 @@ fn valid_schema_identifier(schema: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Error text safe to persist: only the host, never the full URL.
+fn failed_request_message(endpoint: &str) -> String {
+    format!("request to {} failed", endpoint_host(endpoint))
+}
+
 fn api_key(env_name: &str) -> Result<Option<String>> {
     if env_name.is_empty() {
         return Ok(None);
@@ -178,10 +183,9 @@ impl ApiAdapters {
             // and let the backoff below drive the next attempt.
             let outcome = match exchange {
                 Ok(Ok(pair)) => Ok(pair),
-                Ok(Err(e)) => Err(format!(
-                    "request to {} failed: {e}",
-                    endpoint_host(endpoint)
-                )),
+                // reqwest's Display can include the full URL with credentials
+                // or query tokens. Log only the redacted host.
+                Ok(Err(_)) => Err(failed_request_message(endpoint)),
                 Err(_) => Err(format!("request to {} timed out", endpoint_host(endpoint))),
             };
             let (status, body) = match outcome {
@@ -418,9 +422,8 @@ fn pg_env_from_uri(uri: &str) -> Result<Vec<(String, String)>> {
         .strip_prefix("postgresql://")
         .or_else(|| uri.strip_prefix("postgres://"))
         .ok_or_else(|| anyhow!("database URI must use postgres:// or postgresql://"))?;
-    let (authority, tail) = rest
-        .split_once('/')
-        .ok_or_else(|| anyhow!("database URI missing database name"))?;
+    // A path-less URI is valid for libpq; it defaults the database name.
+    let (authority, tail) = rest.split_once('/').unwrap_or((rest, ""));
     let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((user, host)) => (Some(user), host),
         None => (None, authority),
@@ -605,6 +608,21 @@ mod tests {
         assert_eq!(parse_embeddings_response(&v).unwrap()[0].len(), 2);
         let v2 = serde_json::json!({"embedding": [1.0]});
         assert_eq!(parse_embeddings_response(&v2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn endpoint_errors_are_redacted() {
+        let message = failed_request_message("https://host/ocr?token=supersecret");
+        assert!(message.contains("host"));
+        assert!(!message.contains("token"));
+        assert!(!message.contains("supersecret"));
+    }
+
+    #[test]
+    fn pg_env_accepts_pathless_uri() {
+        let env = pg_env_from_uri("postgresql://db.example").unwrap();
+        assert!(env.contains(&("PGHOST".to_string(), "db.example".to_string())));
+        assert!(!env.iter().any(|(key, _)| key == "PGDATABASE"));
     }
 
     #[test]
