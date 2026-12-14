@@ -19,6 +19,17 @@ use crate::{config::Config, store::SharedStore};
 /// exhausting daemon memory.
 const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 
+/// Dollar-quote a JSON payload with a tag that cannot occur inside it. A plain
+/// single-quoted literal is unsafe here: backslashes remain active escapes
+/// when standard-conforming strings are enabled.
+fn dollar_quoted_literal(json: &str) -> String {
+    let mut tag = "hyprrecal_json".to_string();
+    while json.contains(&format!("${tag}$")) {
+        tag.push('_');
+    }
+    format!("${tag}${json}${tag}$")
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiCallRecord {
     pub id: String,
@@ -135,7 +146,8 @@ fn transport_error_reason(error: &anyhow::Error) -> &'static str {
             return "decode";
         }
     }
-    if error.to_string().contains("too large") {
+    let text = error.to_string();
+    if text.contains("too large") || text.contains("exceeds") {
         return "body too large";
     }
     "transport"
@@ -309,18 +321,18 @@ impl ApiAdapters {
     }
 
     async fn send_json(&self, endpoint: &str, key_env: &str, body: &Value) -> Result<Value> {
-        // Re-issue once to obtain body; request logging already done above.
         let key = api_key(key_env)?;
         let headers = auth_headers(key.as_deref())?;
         let bytes = serde_json::to_vec(body)?;
-        let resp = self
-            .http
-            .post(endpoint)
-            .headers(headers)
-            .body(bytes)
-            .send()
-            .await?;
-        Ok(resp.json::<Value>().await?)
+        let mut resp = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.http.post(endpoint).headers(headers).body(bytes).send(),
+        )
+        .await
+        .context("request timed out")??;
+        // Apply the same body cap as the OCR path to every adapter.
+        let bounded = read_bounded_body(&mut resp, MAX_RESPONSE_BYTES).await?;
+        Ok(serde_json::from_slice(&bounded)?)
     }
 
     pub async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -596,8 +608,9 @@ impl PostgresSink {
     /// the URI to the event log.
     ///
     /// TODO: replace the psql shell-out with a driver and true bound parameters
-    /// once a PostgreSQL crate is introduced. Until then the JSON literal is
-    /// escaped and the identifier is validated here.
+    /// once a PostgreSQL crate is introduced. Until then the JSON uses a
+    /// dollar-quoted literal with a collision-free tag and the identifier is
+    /// validated here.
     pub async fn insert_run(&self, record: &Value) -> Result<()> {
         if !self.enabled {
             return Ok(());
@@ -607,10 +620,10 @@ impl PostgresSink {
         }
         let uri = self.uri.clone().context("database URI unavailable")?;
         let pg_env = pg_env_from_uri(&uri)?;
-        let payload = record.to_string().replace('\'', "''");
         let sql = format!(
-            "INSERT INTO {}.runs (recorded_at, payload) VALUES (now(), '{}'::jsonb)",
-            self.schema, payload
+            "INSERT INTO {}.runs (recorded_at, payload) VALUES (now(), {}::jsonb)",
+            self.schema,
+            dollar_quoted_literal(&record.to_string())
         );
         let mut cmd = tokio::process::Command::new("psql");
         cmd.arg("-v")
@@ -689,6 +702,20 @@ mod tests {
         assert_eq!(parse_embeddings_response(&v).unwrap()[0].len(), 2);
         let v2 = serde_json::json!({"embedding": [1.0]});
         assert_eq!(parse_embeddings_response(&v2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dollar_quoting_handles_backslashes_and_quotes() {
+        let json = r#"{"title":"O'Brien \\'; DROP TABLE runs;--"}"#;
+        let literal = dollar_quoted_literal(json);
+        assert!(literal.starts_with("$hyprrecal_json$"));
+        assert!(literal.ends_with("$hyprrecal_json$"));
+        assert!(literal.contains(json));
+
+        let collision = "value $hyprrecal_json$ inside";
+        let escaped = dollar_quoted_literal(collision);
+        assert!(escaped.starts_with("$hyprrecal_json_$"));
+        assert!(escaped.ends_with("$hyprrecal_json_$"));
     }
 
     #[test]

@@ -113,6 +113,8 @@ pub struct FocusInference {
     /// None when no Hyprland instance is available; focus calls then fail and
     /// the capture pipeline fails closed.
     socket: Option<PathBuf>,
+    /// Cause of an unusable socket path, kept for fail-closed diagnostics.
+    socket_error: Option<String>,
     rules: Vec<CompiledRule>,
     skip_fullscreen: bool,
     use_builtin: bool,
@@ -122,11 +124,11 @@ pub struct FocusInference {
 
 impl FocusInference {
     pub fn new(cfg: &Config) -> Result<Self> {
-        let socket = match socket_path(&cfg.daemon.instance) {
-            Ok(path) => Some(path),
+        let (socket, socket_error) = match socket_path(&cfg.daemon.instance) {
+            Ok(path) => (Some(path), None),
             Err(e) => {
                 debug!(error = %e, "Hyprland focus unavailable; capture will fail closed");
-                None
+                (None, Some(e.to_string()))
             }
         };
         let rules = cfg.compile_skip_patterns()?;
@@ -144,6 +146,7 @@ impl FocusInference {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             socket,
+            socket_error,
             rules,
             skip_fullscreen: cfg.privacy.skip_fullscreen,
             use_builtin: cfg.privacy.use_builtin_skip_rules,
@@ -153,13 +156,15 @@ impl FocusInference {
     }
 
     pub fn from_config_mut(&mut self, cfg: &Config) -> Result<()> {
-        self.socket = match socket_path(&cfg.daemon.instance) {
-            Ok(path) => Some(path),
+        let (socket, socket_error) = match socket_path(&cfg.daemon.instance) {
+            Ok(path) => (Some(path), None),
             Err(e) => {
                 debug!(error = %e, "Hyprland focus unavailable; capture will fail closed");
-                None
+                (None, Some(e.to_string()))
             }
         };
+        self.socket = socket;
+        self.socket_error = socket_error;
         self.rules = cfg.compile_skip_patterns()?;
         self.skip_fullscreen = cfg.privacy.skip_fullscreen;
         self.use_builtin = cfg.privacy.use_builtin_skip_rules;
@@ -187,6 +192,12 @@ impl FocusInference {
             return Ok(None);
         }
         Ok(Some(parse_active_window(&raw)?))
+    }
+
+    /// Cause of an unusable focus socket, if any. Surfaces configuration
+    /// errors instead of silently reporting "no compositor".
+    pub fn focus_error(&self) -> Option<&str> {
+        self.socket_error.as_deref()
     }
 
     fn query(&self, command: &str) -> Result<String> {
@@ -480,6 +491,7 @@ mod tests {
             socket: Some(std::path::PathBuf::from(
                 "/nonexistent/hyprrecal-test/.socket.sock",
             )),
+            socket_error: None,
             rules: Vec::new(),
             skip_fullscreen: false,
             use_builtin: true,
@@ -487,6 +499,24 @@ mod tests {
             class_patterns: Vec::new(),
         };
         // Propagate the error so the capture pipeline can fail closed.
+        assert!(inference.current().is_err());
+    }
+
+    #[test]
+    fn socket_error_cause_is_exposed() {
+        let inference = FocusInference {
+            socket: None,
+            socket_error: Some("environment variable not found".to_string()),
+            rules: Vec::new(),
+            skip_fullscreen: false,
+            use_builtin: true,
+            title_patterns: Vec::new(),
+            class_patterns: Vec::new(),
+        };
+        assert_eq!(
+            inference.focus_error(),
+            Some("environment variable not found")
+        );
         assert!(inference.current().is_err());
     }
 

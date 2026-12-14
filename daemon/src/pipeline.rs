@@ -90,26 +90,12 @@ impl Pipeline {
     pub async fn capture_once(&mut self) -> Result<()> {
         let run_id = Uuid::new_v4().to_string();
         let started = chrono::Utc::now();
-        let (focus, focus_unavailable) = match self.focus.current() {
-            Ok(Some(focus)) => (focus, None),
-            Ok(None) => (
-                FocusInfo {
-                    timestamp: crate::config::now_iso(),
-                    ..Default::default()
-                },
-                Some("no focused window".to_string()),
-            ),
-            Err(e) => {
-                warn!(error = %e, "focus unavailable");
-                (
-                    FocusInfo {
-                        timestamp: crate::config::now_iso(),
-                        ..Default::default()
-                    },
-                    Some(format!("focus unavailable: {e}")),
-                )
-            }
-        };
+        let (focus, focus_unavailable) = focus_state(self.focus.current());
+        let mut focus_unavailable = focus_unavailable;
+        if let (Some(cause), Some(reason)) = (self.focus.focus_error(), focus_unavailable.as_mut())
+        {
+            reason.push_str(&format!(" ({cause})"));
+        }
         // Without a focus signal, class/title/workspace skip rules cannot be
         // evaluated. Fail closed before evaluating any rule or recording a
         // decision against empty window data, unless the user opted out.
@@ -485,6 +471,49 @@ fn hex(bytes: &[u8]) -> String {
 #[allow(dead_code)]
 fn _ocr_type_marker(_: Option<OcrResponse>) {}
 
+/// Map a focus query result to a focus record plus an optional unavailability
+/// reason. Only a failed query is "unavailable": no focused window is normal.
+fn focus_state(result: Result<Option<FocusInfo>>) -> (FocusInfo, Option<String>) {
+    match result {
+        Ok(Some(focus)) => (focus, None),
+        Ok(None) => (
+            FocusInfo {
+                timestamp: crate::config::now_iso(),
+                ..Default::default()
+            },
+            None,
+        ),
+        Err(e) => {
+            warn!(error = %e, "focus unavailable");
+            (
+                FocusInfo {
+                    timestamp: crate::config::now_iso(),
+                    ..Default::default()
+                },
+                Some(format!("focus unavailable: {e}")),
+            )
+        }
+    }
+}
+
 fn self_ocr_ready(adapters: &ApiAdapters, skips: &[SkipDecision]) -> bool {
     adapters.ocr_enabled() && !skips.iter().any(|s| s.phase == SkipPhase::Ocr && s.skipped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_focused_window_is_not_unavailable() {
+        let (focus, unavailable) = focus_state(Ok(None));
+        assert!(!focus.timestamp.is_empty());
+        assert!(unavailable.is_none());
+    }
+
+    #[test]
+    fn focus_query_error_is_unavailable() {
+        let (_, unavailable) = focus_state(Err(anyhow::anyhow!("socket missing")));
+        assert!(unavailable.unwrap().contains("socket missing"));
+    }
 }
