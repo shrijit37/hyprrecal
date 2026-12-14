@@ -110,7 +110,9 @@ const BUILTIN_SKIP_RULES: &[(&str, &str, SkipPhase)] = &[
 ];
 
 pub struct FocusInference {
-    socket: PathBuf,
+    /// None when no Hyprland instance is available; focus calls then fail and
+    /// the capture pipeline fails closed.
+    socket: Option<PathBuf>,
     rules: Vec<CompiledRule>,
     skip_fullscreen: bool,
     use_builtin: bool,
@@ -120,7 +122,13 @@ pub struct FocusInference {
 
 impl FocusInference {
     pub fn new(cfg: &Config) -> Result<Self> {
-        let socket = socket_path(&cfg.daemon.instance)?;
+        let socket = match socket_path(&cfg.daemon.instance) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                debug!(error = %e, "Hyprland focus unavailable; capture will fail closed");
+                None
+            }
+        };
         let rules = cfg.compile_skip_patterns()?;
         let title_patterns = cfg
             .privacy
@@ -145,7 +153,13 @@ impl FocusInference {
     }
 
     pub fn from_config_mut(&mut self, cfg: &Config) -> Result<()> {
-        self.socket = socket_path(&cfg.daemon.instance)?;
+        self.socket = match socket_path(&cfg.daemon.instance) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                debug!(error = %e, "Hyprland focus unavailable; capture will fail closed");
+                None
+            }
+        };
         self.rules = cfg.compile_skip_patterns()?;
         self.skip_fullscreen = cfg.privacy.skip_fullscreen;
         self.use_builtin = cfg.privacy.use_builtin_skip_rules;
@@ -176,10 +190,14 @@ impl FocusInference {
     }
 
     fn query(&self, command: &str) -> Result<String> {
-        let mut stream = UnixStream::connect(&self.socket).with_context(|| {
+        let socket = self
+            .socket
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Hyprland instance signature unavailable"))?;
+        let mut stream = UnixStream::connect(socket).with_context(|| {
             format!(
                 "connecting to Hyprland socket {} (is Hyprland running?)",
-                self.socket.display()
+                socket.display()
             )
         })?;
         stream.set_read_timeout(Some(Duration::from_millis(800)))?;
@@ -337,15 +355,10 @@ pub fn socket_path(instance: &str) -> Result<PathBuf> {
     if let Ok(path) = env::var("HYPRRECAL_HYPR_SOCKET") {
         return Ok(PathBuf::from(path));
     }
-    // Outside Hyprland the variable is absent. Do not fail construction here;
-    // make the missing signal explicit and leave capture policy to the caller
-    // (fail closed by default). The resulting path is unusable by design.
+    // A missing signature is an explicit error here. FocusInference handles it
+    // by leaving its socket unset so the daemon can still start and fail closed.
     let instance = if instance.is_empty() {
-        let from_env = env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
-        if from_env.is_empty() {
-            debug!("no Hyprland instance signature configured; focus unavailable");
-        }
-        from_env
+        env::var("HYPRLAND_INSTANCE_SIGNATURE")?
     } else {
         instance.to_string()
     };
@@ -464,7 +477,9 @@ mod tests {
     fn missing_socket_is_reported_as_unavailable() {
         let _guard = ENV_LOCK.lock().unwrap();
         let inference = FocusInference {
-            socket: std::path::PathBuf::from("/nonexistent/hyprrecal-test/.socket.sock"),
+            socket: Some(std::path::PathBuf::from(
+                "/nonexistent/hyprrecal-test/.socket.sock",
+            )),
             rules: Vec::new(),
             skip_fullscreen: false,
             use_builtin: true,
@@ -476,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn socket_path_handles_empty_and_explicit_instance() {
+    fn socket_path_requires_instance_and_uses_explicit_instance() {
         // Env mutation is process-global; ENV_LOCK serializes it here and in
         // every other test that touches these variables.
         let _guard = ENV_LOCK.lock().unwrap();
@@ -514,10 +529,8 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            empty.unwrap(),
-            runtime.join("hypr").join("").join(".socket.sock")
-        );
+        // No signature means no usable socket path, not a bogus path.
+        assert!(empty.is_err());
         assert_eq!(
             explicit.unwrap(),
             runtime

@@ -15,6 +15,10 @@ use uuid::Uuid;
 
 use crate::{config::Config, store::SharedStore};
 
+/// Hard cap for every HTTP response body. Keeps a hostile endpoint from
+/// exhausting daemon memory.
+const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiCallRecord {
     pub id: String,
@@ -109,9 +113,54 @@ fn valid_schema_identifier(schema: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Error text safe to persist: only the host, never the full URL.
-fn failed_request_message(endpoint: &str) -> String {
-    format!("request to {} failed", endpoint_host(endpoint))
+/// Error text safe to persist: redacted host plus a generic reason class,
+/// never the full URL or the underlying error's Display text.
+fn failed_request_message(endpoint: &str, reason: &str) -> String {
+    format!("request to {} failed ({reason})", endpoint_host(endpoint))
+}
+
+/// Classify transport failures without exposing URLs or credentials.
+fn transport_error_reason(error: &anyhow::Error) -> &'static str {
+    if let Some(re) = error.downcast_ref::<reqwest::Error>() {
+        if re.is_timeout() {
+            return "timeout";
+        }
+        if re.is_connect() {
+            return "connect";
+        }
+        if re.is_body() {
+            return "body read";
+        }
+        if re.is_decode() {
+            return "decode";
+        }
+    }
+    if error.to_string().contains("too large") {
+        return "body too large";
+    }
+    "transport"
+}
+
+fn body_exceeds_limit(current: usize, additional: usize, limit: usize) -> bool {
+    current.saturating_add(additional) > limit
+}
+
+/// Read a response body under a hard byte cap, including a Content-Length
+/// pre-check. A compromised endpoint cannot exhaust daemon memory.
+async fn read_bounded_body(resp: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len as usize > limit
+    {
+        bail!("response body too large: {len} bytes");
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body_exceeds_limit(out.len(), chunk.len(), limit) {
+            bail!("response body exceeds {limit} bytes");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 fn api_key(env_name: &str) -> Result<Option<String>> {
@@ -172,7 +221,7 @@ impl ApiAdapters {
             // promptly but stalls on the body must not escape timeout_ms.
             let exchange =
                 tokio::time::timeout(Duration::from_millis(timeout_ms.max(100)), async {
-                    let resp = self
+                    let mut resp = self
                         .http
                         .post(endpoint)
                         .headers(headers.clone())
@@ -180,17 +229,15 @@ impl ApiAdapters {
                         .send()
                         .await?;
                     let status = resp.status().as_u16();
-                    let body = resp.bytes().await?;
-                    Ok::<_, reqwest::Error>((status, body))
+                    let body = read_bounded_body(&mut resp, MAX_RESPONSE_BYTES).await?;
+                    Ok::<_, anyhow::Error>((status, body))
                 })
                 .await;
-            // Timeouts and transport errors are transient: record the reason
-            // and let the backoff below drive the next attempt.
+            // Timeouts and transport errors are transient: record a redacted
+            // reason and let the backoff below drive the next attempt.
             let outcome = match exchange {
                 Ok(Ok(pair)) => Ok(pair),
-                // reqwest's Display can include the full URL with credentials
-                // or query tokens. Log only the redacted host.
-                Ok(Err(_)) => Err(failed_request_message(endpoint)),
+                Ok(Err(e)) => Err(failed_request_message(endpoint, transport_error_reason(&e))),
                 Err(_) => Err(format!("request to {} timed out", endpoint_host(endpoint))),
             };
             let (status, body) = match outcome {
@@ -645,17 +692,39 @@ mod tests {
     }
 
     #[test]
+    fn response_body_limit_is_enforced() {
+        assert!(!body_exceeds_limit(
+            0,
+            MAX_RESPONSE_BYTES,
+            MAX_RESPONSE_BYTES
+        ));
+        assert!(body_exceeds_limit(
+            0,
+            MAX_RESPONSE_BYTES + 1,
+            MAX_RESPONSE_BYTES
+        ));
+        assert!(body_exceeds_limit(
+            MAX_RESPONSE_BYTES,
+            1,
+            MAX_RESPONSE_BYTES
+        ));
+        assert!(body_exceeds_limit(usize::MAX, 10, MAX_RESPONSE_BYTES));
+    }
+
+    #[test]
     fn endpoint_errors_are_redacted() {
-        let message = failed_request_message("https://host/ocr?token=supersecret");
+        let message = failed_request_message("https://host/ocr?token=supersecret", "connect");
         assert!(message.contains("host"));
+        assert!(message.contains("connect"));
         assert!(!message.contains("token"));
         assert!(!message.contains("supersecret"));
 
-        let with_userinfo = failed_request_message("https://svc:secret@ocr.internal/v1");
+        let with_userinfo =
+            failed_request_message("https://svc:secret@ocr.internal/v1", "transport");
         assert!(with_userinfo.contains("ocr.internal"));
         assert!(!with_userinfo.contains("secret"));
 
-        let pathless = failed_request_message("https://host?token=supersecret");
+        let pathless = failed_request_message("https://host?token=supersecret", "timeout");
         assert!(pathless.contains("host"));
         assert!(!pathless.contains("supersecret"));
     }
