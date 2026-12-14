@@ -83,6 +83,12 @@ fn endpoint_host(url: &str) -> String {
         .to_string()
 }
 
+/// Permanent client errors should not consume retries; 408 and 429 are
+/// explicitly transient and fall through to backoff.
+fn fail_fast_status(status: u16) -> bool {
+    (400..500).contains(&status) && status != 408 && status != 429
+}
+
 fn api_key(env_name: &str) -> Result<Option<String>> {
     if env_name.is_empty() {
         return Ok(None);
@@ -156,9 +162,9 @@ impl ApiAdapters {
                 return Ok((status, bytes, text));
             }
             last = Some(format!("HTTP {status}"));
-            // A 4xx will not succeed on retry; fail fast instead of burning
-            // rate limit and adding latency to the worker queue.
-            if (400..500).contains(&status) {
+            // Most 4xx errors are permanent, but 408 and 429 are transient
+            // and must keep using the backoff below.
+            if fail_fast_status(status) {
                 bail!("request failed: HTTP {status}");
             }
             if attempt < max_retries {
@@ -473,6 +479,16 @@ mod tests {
         assert_eq!(parse_embeddings_response(&v).unwrap()[0].len(), 2);
         let v2 = serde_json::json!({"embedding": [1.0]});
         assert_eq!(parse_embeddings_response(&v2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retry_classification_keeps_408_and_429_retryable() {
+        assert!(fail_fast_status(400));
+        assert!(fail_fast_status(404));
+        assert!(!fail_fast_status(408));
+        assert!(!fail_fast_status(429));
+        assert!(!fail_fast_status(200));
+        assert!(!fail_fast_status(500));
     }
 
     #[test]
