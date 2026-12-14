@@ -83,6 +83,12 @@ fn endpoint_host(url: &str) -> String {
         .to_string()
 }
 
+/// Exponential backoff with a bounded exponent so a misconfigured retry
+/// count cannot produce an overflowing or hour-long sleep.
+fn backoff_ms(attempt: u32) -> u64 {
+    100 * 2u64.pow(attempt.min(5))
+}
+
 /// Permanent client errors should not consume retries; 408 and 429 are
 /// explicitly transient and fall through to backoff.
 fn fail_fast_status(status: u16) -> bool {
@@ -177,7 +183,7 @@ impl ApiAdapters {
                 bail!("request failed: HTTP {status}");
             }
             if attempt < max_retries {
-                tokio::time::sleep(Duration::from_millis(100 * 2u64.pow(attempt.min(5)))).await;
+                tokio::time::sleep(Duration::from_millis(backoff_ms(attempt))).await;
             }
         }
         bail!(
@@ -217,8 +223,7 @@ impl ApiAdapters {
         // Reuse the single response body from send_with_retries. Issuing a
         // second request here doubled OCR cost and latency for every crop.
         let (_, _, body) = result?;
-        let raw: Value = serde_json::from_str(&body).context("OCR returned invalid JSON")?;
-        parse_ocr_response(&raw)
+        ocr_response_from_body(&body)
     }
 
     async fn send_json(&self, endpoint: &str, key_env: &str, body: &Value) -> Result<Value> {
@@ -314,6 +319,12 @@ pub struct OcrResponse {
     pub text: String,
     pub confidence: f32,
     pub language: String,
+}
+
+/// Parse the body of the single OCR HTTP response.
+fn ocr_response_from_body(body: &str) -> Result<OcrResponse> {
+    let raw: Value = serde_json::from_str(body).context("OCR returned invalid JSON")?;
+    parse_ocr_response(&raw)
 }
 
 fn parse_ocr_response(v: &Value) -> Result<OcrResponse> {
@@ -483,6 +494,24 @@ mod tests {
         assert_eq!(parse_embeddings_response(&v).unwrap()[0].len(), 2);
         let v2 = serde_json::json!({"embedding": [1.0]});
         assert_eq!(parse_embeddings_response(&v2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn backoff_is_bounded() {
+        assert_eq!(backoff_ms(0), 100);
+        assert_eq!(backoff_ms(1), 200);
+        assert_eq!(backoff_ms(5), 3_200);
+        // Cap holds even for a misconfigured max_retries.
+        assert_eq!(backoff_ms(100), 3_200);
+    }
+
+    #[test]
+    fn ocr_body_is_parsed_from_one_response() {
+        let body = r#"{"text":"hello","confidence":0.9,"language":"eng"}"#;
+        let parsed = ocr_response_from_body(body).unwrap();
+        assert_eq!(parsed.text, "hello");
+        assert_eq!(parsed.language, "eng");
+        assert!(ocr_response_from_body("not json").is_err());
     }
 
     #[test]

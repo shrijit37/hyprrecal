@@ -391,6 +391,15 @@ mod tests {
     }
 
     #[test]
+    fn zero_dimension_frames_are_rejected() {
+        let cfg = DiffConfig::default();
+        let zero_width = GrayImage::new(0, 4, vec![]).unwrap();
+        assert!(compute(&zero_width, &zero_width, &cfg, 16).is_err());
+        let zero_height = GrayImage::new(4, 0, vec![]).unwrap();
+        assert!(compute(&zero_height, &zero_height, &cfg, 16).is_err());
+    }
+
+    #[test]
     fn crop_extracts_correct_pixels() {
         let w = 4u32;
         let rgba: Vec<u8> = (0..(w * 4 * 4)).map(|i| (i % 251) as u8).collect();
