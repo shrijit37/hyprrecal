@@ -1,4 +1,5 @@
-use std::fs;
+use hyprrecal_daemon::{config::Config, pipeline::Pipeline, query, store::Store};
+use std::{fs, sync::Arc};
 use tempfile::TempDir;
 
 #[test]
@@ -74,6 +75,30 @@ fn skip_rules_match_video_and_allow_override() {
     assert!(!decision.skipped);
 }
 
+#[tokio::test]
+async fn capture_is_skipped_when_focus_is_unavailable() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("db");
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    store.init().await.unwrap();
+
+    let mut cfg = Config::default();
+    assert!(cfg.privacy.require_focus);
+    // A unique instance name that cannot have a live IPC socket.
+    cfg.daemon.instance = "nonexistent-instance-for-test".to_string();
+
+    let mut pipeline = Pipeline::new(cfg, store.clone()).await.unwrap();
+    pipeline.capture_once().await.unwrap();
+    pipeline.shutdown().await.unwrap();
+    store.close().await.unwrap();
+
+    let rows = query::query_logs(&db_path, None, None, None, 100).unwrap();
+    assert!(rows.iter().any(|r| r["event_type"] == "focus_unavailable"));
+    assert!(rows.iter().any(|r| r["event_type"] == "capture_skipped"));
+    // Privacy fail-closed: no frame was captured or stored.
+    assert!(!rows.iter().any(|r| r["event_type"] == "frame"));
+}
+
 #[test]
 fn parse_hyprland_window_output() {
     let raw = "Window 55d09693ab00 -> hyprrecal:\n\tmapped: 1\n\tclass: dev.zed.Zed\n\ttitle: hyprrecal\n\tworkspace: 1 (1)\n\tmonitor: 0\n\tpid: 614789\n\tfullscreen: 0\n\txwayland: 0\n";
@@ -106,7 +131,9 @@ async fn leveldb_logs_are_time_backed_and_ordered() {
             .await
             .unwrap();
         assert!(seq1 < seq2 && seq2 < seq3);
-        store.flush().await.unwrap();
+        // Release the LevelDB lock before reopening the same path, otherwise
+        // the reopen races with the background task and fails intermittently.
+        store.close().await.unwrap();
         seq3
     };
     // Reopen and confirm sequence continuity.

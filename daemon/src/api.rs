@@ -6,7 +6,7 @@
 //! - log every request/response (redacted) to LevelDB via the caller
 //! - never block the capture loop (called from a separate worker task)
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,6 +14,21 @@ use std::{env, time::Duration};
 use uuid::Uuid;
 
 use crate::{config::Config, store::SharedStore};
+
+/// Hard cap for every HTTP response body. Keeps a hostile endpoint from
+/// exhausting daemon memory.
+const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Dollar-quote a JSON payload with a tag that cannot occur inside it. A plain
+/// single-quoted literal is unsafe here: backslashes remain active escapes
+/// when standard-conforming strings are enabled.
+fn dollar_quoted_literal(json: &str) -> String {
+    let mut tag = "hyprrecal_json".to_string();
+    while json.contains(&format!("${tag}$")) {
+        tag.push('_');
+    }
+    format!("${tag}${json}${tag}$")
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiCallRecord {
@@ -51,11 +66,15 @@ impl ApiCallRecord {
         }
     }
 
-    fn finish(mut self, started: std::time::Instant, result: &Result<(u16, usize)>) -> Self {
+    fn finish(
+        mut self,
+        started: std::time::Instant,
+        result: &Result<(u16, usize, String)>,
+    ) -> Self {
         self.completed_at = crate::config::now_iso();
         self.duration_ms = started.elapsed().as_millis() as u64;
         match result {
-            Ok((status, bytes)) => {
+            Ok((status, bytes, _)) => {
                 self.status = "ok".to_string();
                 self.http_status = Some(*status);
                 self.bytes_received = *bytes;
@@ -69,14 +88,91 @@ impl ApiCallRecord {
     }
 }
 
+/// Redact an endpoint to its host (and port). Never persist userinfo or query
+/// strings: both can carry API keys.
 fn endpoint_host(url: &str) -> String {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
+    match reqwest::Url::parse(url) {
+        Ok(parsed) => {
+            let host = parsed.host_str().unwrap_or("<unknown>");
+            match parsed.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
+            }
+        }
+        Err(_) => "<invalid-endpoint>".to_string(),
+    }
+}
+
+/// Exponential backoff with a bounded exponent so a misconfigured retry
+/// count cannot produce an overflowing or hour-long sleep.
+fn backoff_ms(attempt: u32) -> u64 {
+    100 * 2u64.pow(attempt.min(5))
+}
+
+/// Only clearly permanent client errors skip retries. Ambiguous 4xx codes
+/// (including 408, 409, 425 and 429) still get the configured backoff.
+fn fail_fast_status(status: u16) -> bool {
+    matches!(status, 400 | 401 | 403 | 404 | 405 | 410 | 415 | 422)
+}
+
+/// PostgreSQL unquoted identifiers must start with a letter or underscore.
+fn valid_schema_identifier(schema: &str) -> bool {
+    let mut chars = schema.chars();
+    chars
         .next()
-        .unwrap_or("")
-        .to_string()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Error text safe to persist: redacted host plus a generic reason class,
+/// never the full URL or the underlying error's Display text.
+fn failed_request_message(endpoint: &str, reason: &str) -> String {
+    format!("request to {} failed ({reason})", endpoint_host(endpoint))
+}
+
+/// Classify transport failures without exposing URLs or credentials.
+fn transport_error_reason(error: &anyhow::Error) -> &'static str {
+    if let Some(re) = error.downcast_ref::<reqwest::Error>() {
+        if re.is_timeout() {
+            return "timeout";
+        }
+        if re.is_connect() {
+            return "connect";
+        }
+        if re.is_body() {
+            return "body read";
+        }
+        if re.is_decode() {
+            return "decode";
+        }
+    }
+    let text = error.to_string();
+    if text.contains("too large") || text.contains("exceeds") {
+        return "body too large";
+    }
+    "transport"
+}
+
+fn body_exceeds_limit(current: usize, additional: usize, limit: usize) -> bool {
+    current.saturating_add(additional) > limit
+}
+
+/// Read a response body under a hard byte cap, including a Content-Length
+/// pre-check. A compromised endpoint cannot exhaust daemon memory.
+async fn read_bounded_body(resp: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len as usize > limit
+    {
+        bail!("response body too large: {len} bytes");
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body_exceeds_limit(out.len(), chunk.len(), limit) {
+            bail!("response body exceeds {limit} bytes");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 fn api_key(env_name: &str) -> Result<Option<String>> {
@@ -129,29 +225,59 @@ impl ApiAdapters {
         timeout_ms: u64,
         max_retries: u32,
         record: &mut ApiCallRecord,
-    ) -> Result<(u16, usize)> {
+    ) -> Result<(u16, usize, String)> {
         let mut last = None;
         for attempt in 0..=max_retries {
             record.retry_count = attempt;
-            let resp = tokio::time::timeout(
-                Duration::from_millis(timeout_ms.max(100)),
-                self.http
-                    .post(endpoint)
-                    .headers(headers.clone())
-                    .body(body.to_vec())
-                    .send(),
-            )
-            .await
-            .with_context(|| format!("request to {} timed out", endpoint_host(endpoint)))?
-            .with_context(|| format!("request to {} failed", endpoint_host(endpoint)))?;
-            let status = resp.status().as_u16();
-            let bytes = resp.bytes().await?.len();
+            // One deadline for the whole exchange: a server that sends headers
+            // promptly but stalls on the body must not escape timeout_ms.
+            let exchange =
+                tokio::time::timeout(Duration::from_millis(timeout_ms.max(100)), async {
+                    let mut resp = self
+                        .http
+                        .post(endpoint)
+                        .headers(headers.clone())
+                        .body(body.to_vec())
+                        .send()
+                        .await?;
+                    let status = resp.status().as_u16();
+                    let body = read_bounded_body(&mut resp, MAX_RESPONSE_BYTES).await?;
+                    Ok::<_, anyhow::Error>((status, body))
+                })
+                .await;
+            // Timeouts and transport errors are transient: record a redacted
+            // reason and let the backoff below drive the next attempt.
+            let outcome = match exchange {
+                Ok(Ok(pair)) => Ok(pair),
+                Ok(Err(e)) => Err(failed_request_message(endpoint, transport_error_reason(&e))),
+                Err(_) => Err(format!("request to {} timed out", endpoint_host(endpoint))),
+            };
+            let (status, body) = match outcome {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    last = Some(reason);
+                    if attempt < max_retries {
+                        tokio::time::sleep(Duration::from_millis(backoff_ms(attempt))).await;
+                    }
+                    continue;
+                }
+            };
+            let bytes = body.len();
+            let text = String::from_utf8_lossy(&body).into_owned();
             if (200..300).contains(&status) {
-                return Ok((status, bytes));
+                return Ok((status, bytes, text));
             }
             last = Some(format!("HTTP {status}"));
+            // Most 4xx errors are permanent, but 408 and 429 are transient
+            // and must keep using the backoff below.
+            if fail_fast_status(status) {
+                bail!(
+                    "request failed: {}",
+                    last.unwrap_or_else(|| "unknown error".into())
+                );
+            }
             if attempt < max_retries {
-                tokio::time::sleep(Duration::from_millis(100 * 2u64.pow(attempt))).await;
+                tokio::time::sleep(Duration::from_millis(backoff_ms(attempt))).await;
             }
         }
         bail!(
@@ -188,26 +314,33 @@ impl ApiAdapters {
         let record = record.finish(started, &result);
         let ts = chrono::Utc::now().timestamp_millis();
         self.store.append("api_call", ts, &record).await?;
-        let _ = result?;
-        let raw = self
-            .send_json(&self.cfg.ocr.endpoint, &self.cfg.ocr.api_key_env, &payload)
-            .await?;
-        parse_ocr_response(&raw)
+        // Reuse the single response body from send_with_retries. Issuing a
+        // second request here doubled OCR cost and latency for every crop.
+        let (_, _, body) = result?;
+        ocr_response_from_body(&body)
     }
 
     async fn send_json(&self, endpoint: &str, key_env: &str, body: &Value) -> Result<Value> {
-        // Re-issue once to obtain body; request logging already done above.
         let key = api_key(key_env)?;
         let headers = auth_headers(key.as_deref())?;
         let bytes = serde_json::to_vec(body)?;
-        let resp = self
-            .http
-            .post(endpoint)
-            .headers(headers)
-            .body(bytes)
-            .send()
-            .await?;
-        Ok(resp.json::<Value>().await?)
+        // One deadline for the whole exchange: send, bounded body read and
+        // JSON parse. A slow body cannot hang the worker indefinitely.
+        let value = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut resp = self
+                .http
+                .post(endpoint)
+                .headers(headers)
+                .body(bytes)
+                .send()
+                .await?;
+            let bounded = read_bounded_body(&mut resp, MAX_RESPONSE_BYTES).await?;
+            let parsed = serde_json::from_slice::<Value>(&bounded)?;
+            Ok::<_, anyhow::Error>(parsed)
+        })
+        .await
+        .context("request timed out")??;
+        Ok(value)
     }
 
     pub async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -290,6 +423,12 @@ pub struct OcrResponse {
     pub language: String,
 }
 
+/// Parse the body of the single OCR HTTP response.
+fn ocr_response_from_body(body: &str) -> Result<OcrResponse> {
+    let raw: Value = serde_json::from_str(body).context("OCR returned invalid JSON")?;
+    parse_ocr_response(&raw)
+}
+
 fn parse_ocr_response(v: &Value) -> Result<OcrResponse> {
     if let Some(arr) = v.get("texts").and_then(|x| x.as_array()) {
         let text = arr
@@ -351,21 +490,120 @@ fn parse_embeddings_response(v: &Value) -> Result<Vec<Vec<f32>>> {
     bail!("unrecognized embeddings response shape")
 }
 
+/// Convert a libpq connection URI into PG* variables. The child process then
+/// receives credentials through its environment, never through argv.
+fn pg_env_from_uri(uri: &str) -> Result<Vec<(String, String)>> {
+    let rest = uri
+        .strip_prefix("postgresql://")
+        .or_else(|| uri.strip_prefix("postgres://"))
+        .ok_or_else(|| anyhow!("database URI must use postgres:// or postgresql://"))?;
+    // Split the query first: a path-less URI such as host?sslmode=require
+    // would otherwise absorb its query into the authority.
+    let (without_query, query) = rest.split_once('?').unwrap_or((rest, ""));
+    // A path-less URI is valid for libpq; it defaults the database name.
+    let (authority, database) = without_query.split_once('/').unwrap_or((without_query, ""));
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, authority),
+    };
+
+    let mut out = Vec::new();
+    if let Some(userinfo) = userinfo {
+        let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+        out.push(("PGUSER".to_string(), percent_decode(user)));
+        if !password.is_empty() {
+            out.push(("PGPASSWORD".to_string(), percent_decode(password)));
+        }
+    }
+    if !hostport.is_empty() {
+        let (host, port) = if let Some(inner) = hostport.strip_prefix('[') {
+            // Bracketed IPv6: only split the port after the closing bracket.
+            if let Some((h, p)) = inner.split_once("]:")
+                && !p.is_empty()
+                && p.chars().all(|c| c.is_ascii_digit())
+            {
+                (h, Some(p))
+            } else {
+                (inner.strip_suffix(']').unwrap_or(inner), None)
+            }
+        } else {
+            match hostport.rsplit_once(':') {
+                Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                    (h, Some(p))
+                }
+                _ => (hostport, None),
+            }
+        };
+        if !host.is_empty() {
+            out.push(("PGHOST".to_string(), percent_decode(host)));
+        }
+        if let Some(port) = port {
+            out.push(("PGPORT".to_string(), port.to_string()));
+        }
+    }
+    if !database.is_empty() {
+        out.push(("PGDATABASE".to_string(), percent_decode(database)));
+    }
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let pg_key = match key {
+            "sslmode" => "PGSSLMODE",
+            "sslrootcert" => "PGSSLROOTCERT",
+            "connect_timeout" => "PGCONNECT_TIMEOUT",
+            // Never forward `options`: it can inject arbitrary connection
+            // settings through PGOPTIONS.
+            _ => continue,
+        };
+        out.push((pg_key.to_string(), percent_decode(value)));
+    }
+    Ok(out)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Plain PostgreSQL persistence adapter. Uses a configurable URI; logs each
 /// write to LevelDB through Store. Uses the `psql` client so the daemon has no
 /// heavyweight database driver dependency; swap for a driver when needed.
 pub struct PostgresSink {
-    uri_env: String,
+    uri: Option<String>,
     schema: String,
     enabled: bool,
 }
 
 impl PostgresSink {
     pub fn new(cfg: &Config) -> Self {
+        let uri = cfg.database.resolved_uri();
+        let enabled = uri.is_some();
         Self {
-            uri_env: cfg.database.uri_env.clone(),
+            uri,
             schema: cfg.database.schema.clone(),
-            enabled: cfg.database.resolved_uri().is_some(),
+            enabled,
         }
     }
 
@@ -374,34 +612,56 @@ impl PostgresSink {
         self.enabled
     }
 
-    /// Insert a run record. URI is passed via PG environment so it never
-    /// appears in argv or logs.
+    /// Insert a run record. Read the URI from the environment. Do not write
+    /// the URI to the event log.
+    ///
+    /// TODO: replace the psql shell-out with a driver and true bound parameters
+    /// once a PostgreSQL crate is introduced. Until then the JSON uses a
+    /// dollar-quoted literal with a collision-free tag and the identifier is
+    /// validated here.
     pub async fn insert_run(&self, record: &Value) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        let uri = env::var(&self.uri_env)?.replace('\'', "''");
-        let payload = record.to_string().replace('\'', "''");
+        if !valid_schema_identifier(&self.schema) {
+            bail!("invalid database schema identifier");
+        }
+        let uri = self.uri.clone().context("database URI unavailable")?;
+        let pg_env = pg_env_from_uri(&uri)?;
         let sql = format!(
-            "INSERT INTO {}.runs (recorded_at, payload) VALUES (now(), '{}'::jsonb)",
-            self.schema, payload
+            "INSERT INTO {}.runs (recorded_at, payload) VALUES (now(), {}::jsonb)",
+            self.schema,
+            dollar_quoted_literal(&record.to_string())
         );
-        let child = tokio::process::Command::new("psql")
-            .arg(&uri)
-            .arg("-v")
+        let mut cmd = tokio::process::Command::new("psql");
+        cmd.arg("-v")
             .arg("ON_ERROR_STOP=1")
             .arg("-q")
             .arg("-c")
             .arg(&sql)
             .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .await?;
+            .stderr(std::process::Stdio::piped());
+        // Drop ambient PG* settings so omitted URI fields cannot fall back to
+        // credentials or hosts from the daemon's own environment.
+        for (key, _) in std::env::vars() {
+            if key.starts_with("PG") {
+                cmd.env_remove(&key);
+            }
+        }
+        for (key, value) in &pg_env {
+            cmd.env(key, value);
+        }
+        let child = cmd.output().await?;
         if !child.status.success() {
-            bail!(
-                "postgres insert failed: {}",
-                String::from_utf8_lossy(&child.stderr).trim()
-            );
+            let mut message = String::from_utf8_lossy(&child.stderr).trim().to_string();
+            // Redact the credential only; scrubbing short values such as a
+            // port would corrupt unrelated diagnostic text.
+            for (key, value) in &pg_env {
+                if key == "PGPASSWORD" && !value.is_empty() {
+                    message = message.replace(value, "[redacted]");
+                }
+            }
+            bail!("postgres insert failed: {message}");
         }
         Ok(())
     }
@@ -450,6 +710,148 @@ mod tests {
         assert_eq!(parse_embeddings_response(&v).unwrap()[0].len(), 2);
         let v2 = serde_json::json!({"embedding": [1.0]});
         assert_eq!(parse_embeddings_response(&v2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dollar_quoting_handles_backslashes_and_quotes() {
+        let json = r#"{"title":"O'Brien \\'; DROP TABLE runs;--"}"#;
+        let literal = dollar_quoted_literal(json);
+        assert!(literal.starts_with("$hyprrecal_json$"));
+        assert!(literal.ends_with("$hyprrecal_json$"));
+        assert!(literal.contains(json));
+
+        let collision = "value $hyprrecal_json$ inside";
+        let escaped = dollar_quoted_literal(collision);
+        assert!(escaped.starts_with("$hyprrecal_json_$"));
+        assert!(escaped.ends_with("$hyprrecal_json_$"));
+    }
+
+    #[test]
+    fn response_body_limit_is_enforced() {
+        assert!(!body_exceeds_limit(
+            0,
+            MAX_RESPONSE_BYTES,
+            MAX_RESPONSE_BYTES
+        ));
+        assert!(body_exceeds_limit(
+            0,
+            MAX_RESPONSE_BYTES + 1,
+            MAX_RESPONSE_BYTES
+        ));
+        assert!(body_exceeds_limit(
+            MAX_RESPONSE_BYTES,
+            1,
+            MAX_RESPONSE_BYTES
+        ));
+        assert!(body_exceeds_limit(usize::MAX, 10, MAX_RESPONSE_BYTES));
+    }
+
+    #[test]
+    fn endpoint_errors_are_redacted() {
+        let message = failed_request_message("https://host/ocr?token=supersecret", "connect");
+        assert!(message.contains("host"));
+        assert!(message.contains("connect"));
+        assert!(!message.contains("token"));
+        assert!(!message.contains("supersecret"));
+
+        let with_userinfo =
+            failed_request_message("https://svc:secret@ocr.internal/v1", "transport");
+        assert!(with_userinfo.contains("ocr.internal"));
+        assert!(!with_userinfo.contains("secret"));
+
+        let pathless = failed_request_message("https://host?token=supersecret", "timeout");
+        assert!(pathless.contains("host"));
+        assert!(!pathless.contains("supersecret"));
+    }
+
+    #[test]
+    fn pg_env_parses_bracketed_ipv6() {
+        let with_port = pg_env_from_uri("postgresql://[::1]:5432/db").unwrap();
+        assert!(with_port.contains(&("PGHOST".to_string(), "::1".to_string())));
+        assert!(with_port.contains(&("PGPORT".to_string(), "5432".to_string())));
+        let without_port = pg_env_from_uri("postgresql://[::1]/db").unwrap();
+        assert!(without_port.contains(&("PGHOST".to_string(), "::1".to_string())));
+    }
+
+    #[test]
+    fn pg_env_accepts_pathless_uri() {
+        let env = pg_env_from_uri("postgresql://db.example").unwrap();
+        assert!(env.contains(&("PGHOST".to_string(), "db.example".to_string())));
+        assert!(!env.iter().any(|(key, _)| key == "PGDATABASE"));
+
+        let with_query = pg_env_from_uri("postgresql://db.example?sslmode=require").unwrap();
+        assert!(with_query.contains(&("PGHOST".to_string(), "db.example".to_string())));
+        assert!(with_query.contains(&("PGSSLMODE".to_string(), "require".to_string())));
+
+        // PGOPTIONS must not be populated from untrusted URI parameters.
+        let with_options =
+            pg_env_from_uri("postgresql://db.example/db?options=-c%20role=admin").unwrap();
+        assert!(!with_options.iter().any(|(key, _)| key == "PGOPTIONS"));
+    }
+
+    #[test]
+    fn pg_env_keeps_credentials_out_of_argv() {
+        let env = pg_env_from_uri("postgresql://alice:s3cret@db.example:5432/mydb?sslmode=require")
+            .unwrap();
+        assert!(env.contains(&("PGUSER".to_string(), "alice".to_string())));
+        assert!(env.contains(&("PGPASSWORD".to_string(), "s3cret".to_string())));
+        assert!(env.contains(&("PGHOST".to_string(), "db.example".to_string())));
+        assert!(env.contains(&("PGPORT".to_string(), "5432".to_string())));
+        assert!(env.contains(&("PGDATABASE".to_string(), "mydb".to_string())));
+        assert!(env.contains(&("PGSSLMODE".to_string(), "require".to_string())));
+        assert!(pg_env_from_uri("not-a-uri").is_err());
+    }
+
+    #[test]
+    fn postgres_sink_uses_configured_uri() {
+        let mut cfg = Config::default();
+        cfg.database.uri_env = "HYPRRECAL_TEST_DB_URI_UNSET_XYZ".to_string();
+        cfg.database.uri = "postgresql://user@host/db".to_string();
+        let sink = PostgresSink::new(&cfg);
+        assert!(sink.enabled());
+        assert_eq!(sink.uri.as_deref(), Some("postgresql://user@host/db"));
+    }
+
+    #[test]
+    fn backoff_is_bounded() {
+        assert_eq!(backoff_ms(0), 100);
+        assert_eq!(backoff_ms(1), 200);
+        assert_eq!(backoff_ms(5), 3_200);
+        // Cap holds even for a misconfigured max_retries.
+        assert_eq!(backoff_ms(100), 3_200);
+    }
+
+    #[test]
+    fn ocr_body_is_parsed_from_one_response() {
+        let body = r#"{"text":"hello","confidence":0.9,"language":"eng"}"#;
+        let parsed = ocr_response_from_body(body).unwrap();
+        assert_eq!(parsed.text, "hello");
+        assert_eq!(parsed.language, "eng");
+        assert!(ocr_response_from_body("not json").is_err());
+    }
+
+    #[test]
+    fn schema_identifier_validation() {
+        assert!(valid_schema_identifier("public"));
+        assert!(valid_schema_identifier("data_2024"));
+        assert!(!valid_schema_identifier("2024data"));
+        assert!(!valid_schema_identifier(""));
+        assert!(!valid_schema_identifier("bad-name"));
+    }
+
+    #[test]
+    fn retry_classification_keeps_408_and_429_retryable() {
+        assert!(fail_fast_status(400));
+        assert!(fail_fast_status(401));
+        assert!(fail_fast_status(403));
+        assert!(fail_fast_status(404));
+        assert!(!fail_fast_status(408));
+        // Other 4xx statuses keep the configured retries.
+        assert!(!fail_fast_status(409));
+        assert!(!fail_fast_status(425));
+        assert!(!fail_fast_status(429));
+        assert!(!fail_fast_status(200));
+        assert!(!fail_fast_status(500));
     }
 
     #[test]

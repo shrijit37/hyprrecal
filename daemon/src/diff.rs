@@ -113,6 +113,9 @@ pub fn compute(
         "absdiff" => DiffAlgorithm::AbsDiff,
         other => bail!("unknown diff algorithm '{other}'"),
     };
+    if curr.width == 0 || curr.height == 0 || prev.width == 0 || prev.height == 0 {
+        bail!("frame dimensions must be non-zero");
+    }
     let w = curr.width as usize;
     let h = curr.height as usize;
     let mut mask = vec![false; w * h];
@@ -385,6 +388,22 @@ mod tests {
         let b = img(20, 20, 0);
         let stats = compute(&b, &a, &cfg, 2).unwrap();
         assert!(stats.regions.len() <= 2);
+    }
+
+    #[test]
+    fn zero_dimension_frames_are_rejected() {
+        let cfg = DiffConfig::default();
+        let zero_width_a = GrayImage::new(0, 4, vec![]).unwrap();
+        let zero_width_b = GrayImage::new(0, 4, vec![]).unwrap();
+        assert!(compute(&zero_width_a, &zero_width_b, &cfg, 16).is_err());
+        let zero_height_a = GrayImage::new(4, 0, vec![]).unwrap();
+        let zero_height_b = GrayImage::new(4, 0, vec![]).unwrap();
+        assert!(compute(&zero_height_a, &zero_height_b, &cfg, 16).is_err());
+
+        // A zero-area previous frame must not reach `prev.pixels[i]`.
+        let empty_prev = GrayImage::new(0, 0, vec![]).unwrap();
+        let one_pixel = GrayImage::new(1, 1, vec![0]).unwrap();
+        assert!(compute(&empty_prev, &one_pixel, &cfg, 16).is_err());
     }
 
     #[test]

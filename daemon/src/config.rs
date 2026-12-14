@@ -125,6 +125,10 @@ impl CaptureConfig {
 pub struct PrivacyConfig {
     /// Mode: off, hash_only, cropped_diff, full_frame.
     pub retention_mode: String,
+    /// Fail closed: skip capture when the focused window cannot be determined,
+    /// because skip rules cannot be evaluated without class/title/workspace.
+    /// Set to false only to explicitly allow capture on other compositors.
+    pub require_focus: bool,
     /// Skip built-in video/game/private window categories.
     pub use_builtin_skip_rules: bool,
     pub skip_fullscreen: bool,
@@ -141,6 +145,7 @@ impl Default for PrivacyConfig {
     fn default() -> Self {
         Self {
             retention_mode: "cropped_diff".to_string(),
+            require_focus: true,
             use_builtin_skip_rules: true,
             skip_fullscreen: true,
             skip_title_patterns: Vec::new(),

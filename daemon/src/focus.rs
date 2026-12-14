@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use tracing::debug;
 
 use crate::config::{CompiledRule, Config};
 
@@ -109,7 +110,11 @@ const BUILTIN_SKIP_RULES: &[(&str, &str, SkipPhase)] = &[
 ];
 
 pub struct FocusInference {
-    socket: PathBuf,
+    /// None when no Hyprland instance is available; focus calls then fail and
+    /// the capture pipeline fails closed.
+    socket: Option<PathBuf>,
+    /// Cause of an unusable socket path, kept for fail-closed diagnostics.
+    socket_error: Option<String>,
     rules: Vec<CompiledRule>,
     skip_fullscreen: bool,
     use_builtin: bool,
@@ -119,7 +124,13 @@ pub struct FocusInference {
 
 impl FocusInference {
     pub fn new(cfg: &Config) -> Result<Self> {
-        let socket = socket_path(&cfg.daemon.instance)?;
+        let (socket, socket_error) = match socket_path(&cfg.daemon.instance) {
+            Ok(path) => (Some(path), None),
+            Err(e) => {
+                debug!(error = %e, "Hyprland focus unavailable; capture will fail closed");
+                (None, Some(e.to_string()))
+            }
+        };
         let rules = cfg.compile_skip_patterns()?;
         let title_patterns = cfg
             .privacy
@@ -135,6 +146,7 @@ impl FocusInference {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             socket,
+            socket_error,
             rules,
             skip_fullscreen: cfg.privacy.skip_fullscreen,
             use_builtin: cfg.privacy.use_builtin_skip_rules,
@@ -144,7 +156,15 @@ impl FocusInference {
     }
 
     pub fn from_config_mut(&mut self, cfg: &Config) -> Result<()> {
-        self.socket = socket_path(&cfg.daemon.instance)?;
+        let (socket, socket_error) = match socket_path(&cfg.daemon.instance) {
+            Ok(path) => (Some(path), None),
+            Err(e) => {
+                debug!(error = %e, "Hyprland focus unavailable; capture will fail closed");
+                (None, Some(e.to_string()))
+            }
+        };
+        self.socket = socket;
+        self.socket_error = socket_error;
         self.rules = cfg.compile_skip_patterns()?;
         self.skip_fullscreen = cfg.privacy.skip_fullscreen;
         self.use_builtin = cfg.privacy.use_builtin_skip_rules;
@@ -163,7 +183,9 @@ impl FocusInference {
         Ok(())
     }
 
-    /// Ask Hyprland for the active window. Returns None if no window focused.
+    /// Ask Hyprland for the active window. Returns None only when Hyprland
+    /// reports no focused window. Socket failures are propagated so callers can
+    /// fail closed instead of evaluating skip rules against empty data.
     pub fn current(&self) -> Result<Option<FocusInfo>> {
         let raw = self.query("activewindow")?;
         if raw.trim().is_empty() || raw.starts_with("Invalid") {
@@ -172,11 +194,21 @@ impl FocusInference {
         Ok(Some(parse_active_window(&raw)?))
     }
 
+    /// Cause of an unusable focus socket, if any. Surfaces configuration
+    /// errors instead of silently reporting "no compositor".
+    pub fn focus_error(&self) -> Option<&str> {
+        self.socket_error.as_deref()
+    }
+
     fn query(&self, command: &str) -> Result<String> {
-        let mut stream = UnixStream::connect(&self.socket).with_context(|| {
+        let socket = self
+            .socket
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Hyprland instance signature unavailable"))?;
+        let mut stream = UnixStream::connect(socket).with_context(|| {
             format!(
                 "connecting to Hyprland socket {} (is Hyprland running?)",
-                self.socket.display()
+                socket.display()
             )
         })?;
         stream.set_read_timeout(Some(Duration::from_millis(800)))?;
@@ -334,6 +366,8 @@ pub fn socket_path(instance: &str) -> Result<PathBuf> {
     if let Ok(path) = env::var("HYPRRECAL_HYPR_SOCKET") {
         return Ok(PathBuf::from(path));
     }
+    // A missing signature is an explicit error here. FocusInference handles it
+    // by leaving its socket unset so the daemon can still start and fail closed.
     let instance = if instance.is_empty() {
         env::var("HYPRLAND_INSTANCE_SIGNATURE")?
     } else {
@@ -441,4 +475,98 @@ pub fn describe_focus(focus: &FocusInfo) -> String {
         focus.workspace_id, focus.monitor, focus.pid
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Serializes all tests that read or mutate Hyprland/XDG environment vars.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn missing_socket_is_reported_as_unavailable() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let inference = FocusInference {
+            socket: Some(std::path::PathBuf::from(
+                "/nonexistent/hyprrecal-test/.socket.sock",
+            )),
+            socket_error: None,
+            rules: Vec::new(),
+            skip_fullscreen: false,
+            use_builtin: true,
+            title_patterns: Vec::new(),
+            class_patterns: Vec::new(),
+        };
+        // Propagate the error so the capture pipeline can fail closed.
+        assert!(inference.current().is_err());
+    }
+
+    #[test]
+    fn socket_error_cause_is_exposed() {
+        let inference = FocusInference {
+            socket: None,
+            socket_error: Some("environment variable not found".to_string()),
+            rules: Vec::new(),
+            skip_fullscreen: false,
+            use_builtin: true,
+            title_patterns: Vec::new(),
+            class_patterns: Vec::new(),
+        };
+        assert_eq!(
+            inference.focus_error(),
+            Some("environment variable not found")
+        );
+        assert!(inference.current().is_err());
+    }
+
+    #[test]
+    fn socket_path_requires_instance_and_uses_explicit_instance() {
+        // Env mutation is process-global; ENV_LOCK serializes it here and in
+        // every other test that touches these variables.
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        let runtime =
+            std::env::temp_dir().join(format!("hyprrecal-socket-test-{}", std::process::id()));
+        let prev_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        let prev_socket = std::env::var_os("HYPRRECAL_HYPR_SOCKET");
+        let prev_signature = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE");
+
+        // SAFETY: ENV_LOCK serializes this test against other env-mutating
+        // tests in this binary, and the original values are restored below.
+        unsafe {
+            std::env::remove_var("HYPRRECAL_HYPR_SOCKET");
+            std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE");
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        }
+
+        let empty = socket_path("");
+        let explicit = socket_path("instance-abc");
+
+        // Restore the process environment before asserting.
+        unsafe {
+            match prev_runtime {
+                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+                None => std::env::remove_var("XDG_RUNTIME_DIR"),
+            }
+            match prev_socket {
+                Some(v) => std::env::set_var("HYPRRECAL_HYPR_SOCKET", v),
+                None => std::env::remove_var("HYPRRECAL_HYPR_SOCKET"),
+            }
+            match prev_signature {
+                Some(v) => std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", v),
+                None => std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE"),
+            }
+        }
+
+        // No signature means no usable socket path, not a bogus path.
+        assert!(empty.is_err());
+        assert_eq!(
+            explicit.unwrap(),
+            runtime
+                .join("hypr")
+                .join("instance-abc")
+                .join(".socket.sock")
+        );
+    }
 }

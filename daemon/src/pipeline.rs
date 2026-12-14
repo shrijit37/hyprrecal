@@ -90,10 +90,47 @@ impl Pipeline {
     pub async fn capture_once(&mut self) -> Result<()> {
         let run_id = Uuid::new_v4().to_string();
         let started = chrono::Utc::now();
-        let focus = self.focus.current()?.unwrap_or_else(|| FocusInfo {
-            timestamp: crate::config::now_iso(),
-            ..Default::default()
-        });
+        let (focus, focus_unavailable) = focus_state(self.focus.current());
+        let mut focus_unavailable = focus_unavailable;
+        if let (Some(cause), Some(reason)) = (self.focus.focus_error(), focus_unavailable.as_mut())
+        {
+            reason.push_str(&format!(" ({cause})"));
+        }
+        // Without a focus signal, class/title/workspace skip rules cannot be
+        // evaluated. Fail closed before evaluating any rule or recording a
+        // decision against empty window data, unless the user opted out.
+        if let Some(reason) = focus_unavailable.as_deref()
+            && self.cfg.privacy.require_focus
+        {
+            self.store
+                .append_now(
+                    "focus_unavailable",
+                    &json!({"run_id": run_id, "reason": reason}),
+                )
+                .await?;
+            self.store
+                .append_now(
+                    "focus_observation",
+                    &json!({
+                        "run_id": run_id,
+                        "focus": focus,
+                        "skips": [],
+                        "focus_unavailable": reason,
+                    }),
+                )
+                .await?;
+            self.store
+                .append_now(
+                    "capture_skipped",
+                    &json!({"run_id": run_id, "reason": reason}),
+                )
+                .await?;
+            self.record_run(&run_id, started.to_rfc3339(), "skipped", None)
+                .await?;
+            warn!(reason, "focus unavailable; skipping capture (fail closed)");
+            return Ok(());
+        }
+
         let skips = self.focus.evaluate(&focus, &self.cfg);
         let capture_skipped = skips
             .iter()
@@ -106,6 +143,7 @@ impl Pipeline {
                     "run_id": run_id,
                     "focus": focus,
                     "skips": skips,
+                    "focus_unavailable": focus_unavailable,
                     "process_name": process_name(focus.pid),
                 }),
             )
@@ -154,7 +192,13 @@ impl Pipeline {
                     self.cfg.privacy.max_cropped_regions,
                 )?;
                 let crops = self
-                    .save_crops(&run_id, &capture.rgba, &stats.regions)
+                    .save_crops(
+                        &run_id,
+                        &capture.rgba,
+                        capture.width,
+                        capture.height,
+                        &stats.regions,
+                    )
                     .await?;
                 (stats, crops)
             }
@@ -231,6 +275,8 @@ impl Pipeline {
         &self,
         run_id: &str,
         rgba: &[u8],
+        width: u32,
+        height: u32,
         regions: &[Rect],
     ) -> Result<Vec<CropRecord>> {
         use sha2::{Digest, Sha256};
@@ -244,12 +290,7 @@ impl Pipeline {
         tokio::fs::create_dir_all(&dir).await?;
         let mut out = Vec::with_capacity(regions.len());
         for (i, region) in regions.iter().enumerate() {
-            let raw = diff::crop_rgba(
-                rgba,
-                self.previous.as_ref().unwrap().width,
-                self.previous.as_ref().unwrap().height,
-                region,
-            )?;
+            let raw = diff::crop_rgba(rgba, width, height, region)?;
             if raw.len() > self.cfg.privacy.max_cropped_bytes {
                 warn!("crop exceeds byte cap; skipping");
                 continue;
@@ -430,6 +471,49 @@ fn hex(bytes: &[u8]) -> String {
 #[allow(dead_code)]
 fn _ocr_type_marker(_: Option<OcrResponse>) {}
 
+/// Map a focus query result to a focus record plus an optional unavailability
+/// reason. Only a failed query is "unavailable": no focused window is normal.
+fn focus_state(result: Result<Option<FocusInfo>>) -> (FocusInfo, Option<String>) {
+    match result {
+        Ok(Some(focus)) => (focus, None),
+        Ok(None) => (
+            FocusInfo {
+                timestamp: crate::config::now_iso(),
+                ..Default::default()
+            },
+            None,
+        ),
+        Err(e) => {
+            warn!(error = %e, "focus unavailable");
+            (
+                FocusInfo {
+                    timestamp: crate::config::now_iso(),
+                    ..Default::default()
+                },
+                Some(format!("focus unavailable: {e}")),
+            )
+        }
+    }
+}
+
 fn self_ocr_ready(adapters: &ApiAdapters, skips: &[SkipDecision]) -> bool {
     adapters.ocr_enabled() && !skips.iter().any(|s| s.phase == SkipPhase::Ocr && s.skipped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_focused_window_is_not_unavailable() {
+        let (focus, unavailable) = focus_state(Ok(None));
+        assert!(!focus.timestamp.is_empty());
+        assert!(unavailable.is_none());
+    }
+
+    #[test]
+    fn focus_query_error_is_unavailable() {
+        let (_, unavailable) = focus_state(Err(anyhow::anyhow!("socket missing")));
+        assert!(unavailable.unwrap().contains("socket missing"));
+    }
 }
