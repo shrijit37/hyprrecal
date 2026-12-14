@@ -89,10 +89,10 @@ fn backoff_ms(attempt: u32) -> u64 {
     100 * 2u64.pow(attempt.min(5))
 }
 
-/// Permanent client errors should not consume retries; 408 and 429 are
-/// explicitly transient and fall through to backoff.
+/// Only clearly permanent client errors skip retries. Ambiguous 4xx codes
+/// (including 408, 409, 425 and 429) still get the configured backoff.
 fn fail_fast_status(status: u16) -> bool {
-    (400..500).contains(&status) && status != 408 && status != 429
+    matches!(status, 400 | 401 | 403 | 404 | 405 | 410 | 415 | 422)
 }
 
 /// PostgreSQL unquoted identifiers must start with a letter or underscore.
@@ -531,8 +531,13 @@ mod tests {
     #[test]
     fn retry_classification_keeps_408_and_429_retryable() {
         assert!(fail_fast_status(400));
+        assert!(fail_fast_status(401));
+        assert!(fail_fast_status(403));
         assert!(fail_fast_status(404));
         assert!(!fail_fast_status(408));
+        // Other 4xx statuses keep the configured retries.
+        assert!(!fail_fast_status(409));
+        assert!(!fail_fast_status(425));
         assert!(!fail_fast_status(429));
         assert!(!fail_fast_status(200));
         assert!(!fail_fast_status(500));
