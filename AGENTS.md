@@ -179,21 +179,33 @@ Required capabilities:
 
 - Tauri shell in Rust; React + TypeScript UI using **shadcn components only** for UI.
 - Do not add another UI component library (MUI, Chakra, Radix directly, Ant, Bootstrap, etc.).
-- Use shadcn primitives, Tailwind utilities, lucide icons, and small app-specific components built from shadcn primitives.
 - Hyprland-friendly behavior: fractional scaling aware, no opaque giant borders, sensible minimum size, global shortcuts via Tauri with Hyprland-friendly keybind docs, wayland-compatible window behavior, no X11-only assumptions.
 - Keep the web bundle small; avoid heavy state management, heavy chart libraries, and large fonts.
 - IPC commands are typed, minimal, and validated on the Rust side.
 
 ### UI pages
 
-- Dashboard: current focus, capture status, today timeline, idle ratio, skipped windows.
-- Timeline: time-backed observations, diffs, OCR text, projects, and evidence.
-- Projects: inferred/active projects, thresholds, rules, and overrides.
-- Summaries: hourly/daily summaries with evidence links.
-- Chat: copilot with vector query, notes tools, MCP status, and citations.
-- Notes: note list/editor using shadcn components.
-- Settings: capture interval, skip rules, endpoints, retention, database, vector store, MCP servers.
-- Privacy/Data: retention, export, delete, skip-list audit.
+## UI components
+# icons from:
+  bunx --bun shadcn add @lucide-animated
+This project's UI uses Kino (https://kinoui.com). Its components are in
+`components/kino/`, and the parts they share are in `lib/`.
+
+- Before building a control, look for it in Kino: `npx shadcn@latest search @kino -q "<what you need>"`.
+  Add one with `npx shadcn@latest add @kino/<name>`.
+- Read a component's docs before using it: https://kinoui.com/docs/components/<name>.md
+  (a chart's are at https://kinoui.com/docs/charts/<name>.md).
+  The examples there show how its parts fit together. Each one also installs on its own, as a file
+  of this project's, named after the page and the example's number: `npx shadcn@latest add @kino/<name>-<number>`.
+- To change how a component looks or behaves, edit its file in `components/kino/`. Don't wrap it.
+- Never write a duration, easing or spring of your own. Time any movement with one of Kino's
+  roles (press, enter, exit, layout, morph, draw):
+  `duration-(--motion-enter-duration) ease-(--motion-enter-easing)`, with a `motion-reduce:` class
+  for anything that travels.
+- Size controls and surfaces with the density tokens, such as `h-(--control-height)` and
+  `p-(--surface-padding)`, and round corners with the shape tokens, such as `rounded-(--control-radius)`.
+- The feel, density and shape are set with `data-feel`, `data-density` and `data-shape` on `<html>`,
+  or on one part of a page. Never per component. - Dashboard: current focus, capture status, today timeline, idle ratio, skipped windows. - Timeline: time-backed observations, diffs, OCR text, projects, and evidence. - Projects: inferred/active projects, thresholds, rules, and overrides. - Summaries: hourly/daily summaries with evidence links. - Chat: copilot with vector query, notes tools, MCP status, and citations. - Notes: note list/editor using shadcn components. - Settings: capture interval, skip rules, endpoints, retention, database, vector store, MCP servers. - Privacy/Data: retention, export, delete, skip-list audit.
 
 ## Development conventions
 
