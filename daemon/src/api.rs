@@ -6,7 +6,7 @@
 //! - log every request/response (redacted) to LevelDB via the caller
 //! - never block the capture loop (called from a separate worker task)
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -411,6 +411,87 @@ fn parse_embeddings_response(v: &Value) -> Result<Vec<Vec<f32>>> {
     bail!("unrecognized embeddings response shape")
 }
 
+/// Convert a libpq connection URI into PG* variables. The child process then
+/// receives credentials through its environment, never through argv.
+fn pg_env_from_uri(uri: &str) -> Result<Vec<(String, String)>> {
+    let rest = uri
+        .strip_prefix("postgresql://")
+        .or_else(|| uri.strip_prefix("postgres://"))
+        .ok_or_else(|| anyhow!("database URI must use postgres:// or postgresql://"))?;
+    let (authority, tail) = rest
+        .split_once('/')
+        .ok_or_else(|| anyhow!("database URI missing database name"))?;
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, authority),
+    };
+    let (database, query) = tail.split_once('?').unwrap_or((tail, ""));
+
+    let mut out = Vec::new();
+    if let Some(userinfo) = userinfo {
+        let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+        out.push(("PGUSER".to_string(), percent_decode(user)));
+        if !password.is_empty() {
+            out.push(("PGPASSWORD".to_string(), percent_decode(password)));
+        }
+    }
+    if !hostport.is_empty() {
+        let (host, port) = match hostport.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
+            _ => (hostport, None),
+        };
+        if !host.is_empty() {
+            out.push(("PGHOST".to_string(), percent_decode(host)));
+        }
+        if let Some(port) = port {
+            out.push(("PGPORT".to_string(), port.to_string()));
+        }
+    }
+    if !database.is_empty() {
+        out.push(("PGDATABASE".to_string(), percent_decode(database)));
+    }
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let pg_key = match key {
+            "sslmode" => "PGSSLMODE",
+            "sslrootcert" => "PGSSLROOTCERT",
+            "connect_timeout" => "PGCONNECT_TIMEOUT",
+            "options" => "PGOPTIONS",
+            _ => continue,
+        };
+        out.push((pg_key.to_string(), percent_decode(value)));
+    }
+    Ok(out)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Plain PostgreSQL persistence adapter. Uses a configurable URI; logs each
 /// write to LevelDB through Store. Uses the `psql` client so the daemon has no
 /// heavyweight database driver dependency; swap for a driver when needed.
@@ -450,27 +531,32 @@ impl PostgresSink {
             bail!("invalid database schema identifier");
         }
         let uri = self.uri.clone().context("database URI unavailable")?;
+        let pg_env = pg_env_from_uri(&uri)?;
         let payload = record.to_string().replace('\'', "''");
         let sql = format!(
             "INSERT INTO {}.runs (recorded_at, payload) VALUES (now(), '{}'::jsonb)",
             self.schema, payload
         );
-        let child = tokio::process::Command::new("psql")
-            .arg(&uri)
-            .arg("-v")
+        let mut cmd = tokio::process::Command::new("psql");
+        cmd.arg("-v")
             .arg("ON_ERROR_STOP=1")
             .arg("-q")
             .arg("-c")
             .arg(&sql)
             .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .await?;
+            .stderr(std::process::Stdio::piped());
+        for (key, value) in &pg_env {
+            cmd.env(key, value);
+        }
+        let child = cmd.output().await?;
         if !child.status.success() {
-            bail!(
-                "postgres insert failed: {}",
-                String::from_utf8_lossy(&child.stderr).trim()
-            );
+            let mut message = String::from_utf8_lossy(&child.stderr).trim().to_string();
+            for (_, value) in &pg_env {
+                if !value.is_empty() {
+                    message = message.replace(value, "[redacted]");
+                }
+            }
+            bail!("postgres insert failed: {message}");
         }
         Ok(())
     }
@@ -519,6 +605,19 @@ mod tests {
         assert_eq!(parse_embeddings_response(&v).unwrap()[0].len(), 2);
         let v2 = serde_json::json!({"embedding": [1.0]});
         assert_eq!(parse_embeddings_response(&v2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pg_env_keeps_credentials_out_of_argv() {
+        let env = pg_env_from_uri("postgresql://alice:s3cret@db.example:5432/mydb?sslmode=require")
+            .unwrap();
+        assert!(env.contains(&("PGUSER".to_string(), "alice".to_string())));
+        assert!(env.contains(&("PGPASSWORD".to_string(), "s3cret".to_string())));
+        assert!(env.contains(&("PGHOST".to_string(), "db.example".to_string())));
+        assert!(env.contains(&("PGPORT".to_string(), "5432".to_string())));
+        assert!(env.contains(&("PGDATABASE".to_string(), "mydb".to_string())));
+        assert!(env.contains(&("PGSSLMODE".to_string(), "require".to_string())));
+        assert!(pg_env_from_uri("not-a-uri").is_err());
     }
 
     #[test]
