@@ -1,0 +1,123 @@
+use std::fs;
+use tempfile::TempDir;
+
+#[test]
+fn config_roundtrip_and_gui_settings() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.json");
+    let cfg = hyprrecal_daemon::config::Config::load_or_default(&path).unwrap();
+    assert_eq!(cfg.capture.interval_secs, 90);
+    assert_eq!(cfg.gui_settings.timeline_days, 7);
+
+    let json = fs::read_to_string(&path).unwrap();
+    assert!(json.contains("\"gui_settings\""));
+    assert!(json.contains("capture_interval_quick_presets"));
+
+    let mut gui = cfg.gui_settings.clone();
+    gui.theme = "dark".to_string();
+    gui.capture_interval_quick_presets = vec![15, 30];
+    let updated = hyprrecal_daemon::config::Config::replace_from_gui(&path, gui).unwrap();
+    assert_eq!(updated.gui_settings.theme, "dark");
+    assert_eq!(
+        updated.gui_settings.capture_interval_quick_presets,
+        vec![15, 30]
+    );
+    let reloaded = hyprrecal_daemon::config::Config::load(&path).unwrap();
+    assert_eq!(reloaded.gui_settings.theme, "dark");
+}
+
+#[test]
+fn invalid_config_is_rejected() {
+    let mut cfg = hyprrecal_daemon::config::Config::default();
+    cfg.capture.interval_secs = 0;
+    assert!(cfg.validate().is_err());
+    cfg.capture.interval_secs = 90;
+    cfg.diff.algorithm = "bogus".into();
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn skip_rules_match_video_and_allow_override() {
+    let cfg = hyprrecal_daemon::config::Config::default();
+    let focus = hyprrecal_daemon::focus::FocusInfo {
+        class: "mpv".into(),
+        title: "movie.mkv".into(),
+        fullscreen: false,
+        ..Default::default()
+    };
+    let inference = hyprrecal_daemon::focus::FocusInference::new(&cfg).unwrap();
+    let decision =
+        inference.evaluate_phase(&focus, &cfg, hyprrecal_daemon::focus::SkipPhase::Capture);
+    assert!(decision.skipped);
+    assert!(decision.reason.contains("video"));
+
+    let mut allow_cfg = cfg.clone();
+    allow_cfg
+        .privacy
+        .allow_rules
+        .push(hyprrecal_daemon::config::SkipRule {
+            id: "allow-mpv".into(),
+            class_regex: Some("^mpv$".into()),
+            skip_capture: false,
+            skip_ocr: false,
+            skip_embedding: false,
+            skip_llm: false,
+            reason: "user approved".into(),
+            ..Default::default()
+        });
+    let inference = hyprrecal_daemon::focus::FocusInference::new(&allow_cfg).unwrap();
+    let decision = inference.evaluate_phase(
+        &focus,
+        &allow_cfg,
+        hyprrecal_daemon::focus::SkipPhase::Capture,
+    );
+    assert!(!decision.skipped);
+}
+
+#[test]
+fn parse_hyprland_window_output() {
+    let raw = "Window 55d09693ab00 -> hyprrecal:\n\tmapped: 1\n\tclass: dev.zed.Zed\n\ttitle: hyprrecal\n\tworkspace: 1 (1)\n\tmonitor: 0\n\tpid: 614789\n\tfullscreen: 0\n\txwayland: 0\n";
+    let info = hyprrecal_daemon::focus::parse_active_window(raw).unwrap();
+    assert_eq!(info.class, "dev.zed.Zed");
+    assert_eq!(info.workspace_id, 1);
+    assert_eq!(info.pid, 614789);
+    assert_eq!(info.app_key(), "zed");
+    assert!(!info.fullscreen);
+}
+
+#[tokio::test]
+async fn leveldb_logs_are_time_backed_and_ordered() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("db");
+    let last_seq = {
+        let store = hyprrecal_daemon::store::Store::open(&path).unwrap();
+        store.init().await.unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let seq1 = store
+            .append("focus_observation", now, &serde_json::json!({"class":"a"}))
+            .await
+            .unwrap();
+        let seq2 = store
+            .append("frame", now, &serde_json::json!({"sha":"x"}))
+            .await
+            .unwrap();
+        let seq3 = store
+            .append_now("diff_result", &serde_json::json!({"idle":true}))
+            .await
+            .unwrap();
+        assert!(seq1 < seq2 && seq2 < seq3);
+        store.flush().await.unwrap();
+        seq3
+    };
+    // Reopen and confirm sequence continuity.
+    let reopened = hyprrecal_daemon::store::Store::open(&path).unwrap();
+    {
+        reopened.init().await.unwrap();
+        let seq = reopened
+            .append_now("daemon_stop", &serde_json::json!({"ok":true}))
+            .await
+            .unwrap();
+        assert!(seq > last_seq);
+        reopened.close().await.unwrap();
+    };
+}

@@ -1,0 +1,20 @@
+# Rust build artifacts (can be multi-gigabyte)
+/target/
+daemon/target/
+**/target/
+
+# Local development runtime state
+/.dev/
+*.log
+daemon.pid
+
+# Local configuration and secrets
+config.json
+.env
+.env.*
+!.env.example
+
+# Editor and OS noise
+.idea/
+.vscode/
+.DS_Store

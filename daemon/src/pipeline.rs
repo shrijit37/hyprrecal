@@ -1,0 +1,435 @@
+//! Capture pipeline: focus -> skip -> screenshot -> diff -> OCR -> embedding.
+//!
+//! One tick runs at most one capture. Network work is queued so the periodic
+//! timer never waits on an API. Every stage emits time-backed LevelDB records.
+
+use anyhow::{Context, Result};
+use serde_json::json;
+use std::{path::PathBuf, time::Duration};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::{
+    api::{ApiAdapters, OcrResponse, PostgresSink},
+    capture::Screenshotter,
+    config::Config,
+    diff::{self, DiffStats, GrayImage, Rect},
+    focus::{FocusInference, FocusInfo, SkipDecision, SkipPhase, process_name},
+    jobs::JobScheduler,
+    store::SharedStore,
+};
+
+#[derive(Debug, Clone)]
+pub struct WorkItem {
+    pub run_id: String,
+    pub focus: FocusInfo,
+    pub skips: Vec<SkipDecision>,
+    #[allow(dead_code)]
+    pub diff: DiffStats,
+    pub crops: Vec<CropRecord>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CropRecord {
+    pub region: Rect,
+    pub path: PathBuf,
+    pub sha256: String,
+    pub bytes: usize,
+}
+
+pub struct Pipeline {
+    cfg: Config,
+    store: SharedStore,
+    focus: FocusInference,
+    screenshot: Screenshotter,
+    previous: Option<GrayImage>,
+    work_tx: mpsc::Sender<WorkItem>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    jobs: JobScheduler,
+    next_tick: tokio::time::Instant,
+}
+
+impl Pipeline {
+    pub async fn new(cfg: Config, store: SharedStore) -> Result<Self> {
+        let focus = FocusInference::new(&cfg)?;
+        let screenshot = Screenshotter::new(&cfg);
+        let mut jobs = JobScheduler::new(cfg.clone(), store.clone())?;
+        jobs.start().await;
+        let (work_tx, work_rx) = mpsc::channel(8);
+        let worker = tokio::spawn(Self::worker_loop(cfg.clone(), store.clone(), work_rx));
+        Ok(Self {
+            cfg,
+            store,
+            focus,
+            screenshot,
+            previous: None,
+            work_tx,
+            worker: Some(worker),
+            jobs,
+            next_tick: tokio::time::Instant::now(),
+        })
+    }
+
+    pub async fn update_config(&mut self, cfg: Config) -> Result<()> {
+        self.focus.from_config_mut(&cfg)?;
+        self.screenshot = Screenshotter::new(&cfg);
+        self.jobs.update_config(cfg.clone())?;
+        self.cfg = cfg;
+        Ok(())
+    }
+
+    /// Wait until the next scheduled capture, then run one capture.
+    pub async fn tick(&mut self) -> Result<()> {
+        tokio::time::sleep_until(self.next_tick).await;
+        self.next_tick = tokio::time::Instant::now()
+            + self.cfg.capture.interval().min(Duration::from_secs(86_400));
+        self.capture_once().await
+    }
+
+    pub async fn capture_once(&mut self) -> Result<()> {
+        let run_id = Uuid::new_v4().to_string();
+        let started = chrono::Utc::now();
+        let focus = self.focus.current()?.unwrap_or_else(|| FocusInfo {
+            timestamp: crate::config::now_iso(),
+            ..Default::default()
+        });
+        let skips = self.focus.evaluate(&focus, &self.cfg);
+        let capture_skipped = skips
+            .iter()
+            .any(|s| s.phase == SkipPhase::Capture && s.skipped);
+
+        self.store
+            .append_now(
+                "focus_observation",
+                &json!({
+                    "run_id": run_id,
+                    "focus": focus,
+                    "skips": skips,
+                    "process_name": process_name(focus.pid),
+                }),
+            )
+            .await?;
+
+        if capture_skipped {
+            info!(reason = ?skips.iter().find(|s| s.skipped).map(|s| &s.reason), "window skipped");
+            self.store
+                .append_now(
+                    "capture_skipped",
+                    &json!({"run_id": run_id, "skips": skips}),
+                )
+                .await?;
+            self.record_run(&run_id, started.to_rfc3339(), "skipped", None)
+                .await?;
+            return Ok(());
+        }
+
+        let capture = self
+            .screenshot
+            .capture()
+            .await
+            .with_context(|| "taking screenshot")?;
+        self.store
+            .append_now(
+                "frame",
+                &json!({
+                    "run_id": run_id,
+                    "timestamp": capture.timestamp,
+                    "width": capture.width,
+                    "height": capture.height,
+                    "sha256": capture.sha256,
+                    "backend": capture.backend,
+                }),
+            )
+            .await?;
+
+        let gray = diff::rgba_to_gray(&capture.rgba)?;
+        let current = GrayImage::new(capture.width, capture.height, gray)?;
+        let (stats, crops) = match &self.previous {
+            Some(prev) => {
+                let stats = diff::compute(
+                    prev,
+                    &current,
+                    &self.cfg.diff,
+                    self.cfg.privacy.max_cropped_regions,
+                )?;
+                let crops = self
+                    .save_crops(&run_id, &capture.rgba, &stats.regions)
+                    .await?;
+                (stats, crops)
+            }
+            None => {
+                let mut stats = diff::compute(
+                    &current,
+                    &current,
+                    &self.cfg.diff,
+                    self.cfg.privacy.max_cropped_regions,
+                )?;
+                stats.is_idle = false; // first frame establishes baseline
+                (stats, Vec::new())
+            }
+        };
+        self.previous = Some(current);
+
+        self.store
+            .append_now(
+                "diff_result",
+                &json!({"run_id": run_id, "stats": stats, "crops": crops}),
+            )
+            .await?;
+
+        if stats.is_idle {
+            self.store
+                .append_now(
+                    "idle",
+                    &json!({
+                        "run_id": run_id,
+                        "since": self.previous.as_ref().map(|_| crate::config::now_iso()),
+                        "changed_pixels": stats.changed_pixels,
+                        "changed_ratio": stats.changed_ratio,
+                        "threshold": self.cfg.diff.idle_changed_ratio,
+                    }),
+                )
+                .await?;
+            info!(run_id = %run_id, "idle: no meaningful diff");
+        } else {
+            let work = WorkItem {
+                run_id: run_id.clone(),
+                focus,
+                skips: skips.clone(),
+                diff: stats.clone(),
+                crops: crops.clone(),
+            };
+            match self.work_tx.try_send(work) {
+                Ok(()) => debug!(run_id = %run_id, "queued OCR/embedding work"),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    warn!("work queue full; dropping downstream inference for this frame");
+                    self.store
+                        .append_now(
+                            "work_dropped",
+                            &json!({"run_id": run_id, "reason": "queue_full"}),
+                        )
+                        .await?;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    warn!("work queue closed");
+                }
+            }
+        }
+
+        self.record_run(
+            &run_id,
+            started.to_rfc3339(),
+            if stats.is_idle { "idle" } else { "changed" },
+            Some(&stats),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn save_crops(
+        &self,
+        run_id: &str,
+        rgba: &[u8],
+        regions: &[Rect],
+    ) -> Result<Vec<CropRecord>> {
+        use sha2::{Digest, Sha256};
+        if matches!(
+            self.cfg.privacy.retention_mode.as_str(),
+            "off" | "hash_only"
+        ) {
+            return Ok(Vec::new());
+        }
+        let dir = Config::data_dir().join("crops").join(run_id);
+        tokio::fs::create_dir_all(&dir).await?;
+        let mut out = Vec::with_capacity(regions.len());
+        for (i, region) in regions.iter().enumerate() {
+            let raw = diff::crop_rgba(
+                rgba,
+                self.previous.as_ref().unwrap().width,
+                self.previous.as_ref().unwrap().height,
+                region,
+            )?;
+            if raw.len() > self.cfg.privacy.max_cropped_bytes {
+                warn!("crop exceeds byte cap; skipping");
+                continue;
+            }
+            let png = encode_png(&raw, region.width, region.height)?;
+            let mut hasher = Sha256::new();
+            hasher.update(&png);
+            let sha = hex(&hasher.finalize());
+            let path = dir.join(format!("{i:03}.png"));
+            tokio::fs::write(&path, &png).await?;
+            out.push(CropRecord {
+                region: region.clone(),
+                path,
+                sha256: sha,
+                bytes: png.len(),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn record_run(
+        &self,
+        run_id: &str,
+        started_at: String,
+        status: &str,
+        stats: Option<&DiffStats>,
+    ) -> Result<()> {
+        let completed_at = crate::config::now_iso();
+        let record = json!({
+            "id": run_id,
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "status": status,
+            "diff": stats,
+        });
+        self.store.append_now("capture_run", &record).await?;
+        let sink = PostgresSink::new(&self.cfg);
+        if let Err(e) = sink.insert_run(&record).await {
+            warn!(error = %e, "postgres sink unavailable; LevelDB record retained");
+            self.store
+                .append_now(
+                    "postgres_error",
+                    &json!({"run_id": run_id, "error": e.to_string()}),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn worker_loop(cfg: Config, store: SharedStore, mut rx: mpsc::Receiver<WorkItem>) {
+        let mut adapters = match ApiAdapters::new(cfg, store.clone()) {
+            Ok(a) => a,
+            Err(e) => {
+                warn!(error = %e, "API adapters unavailable; worker stopped");
+                return;
+            }
+        };
+        while let Some(item) = rx.recv().await {
+            if let Err(e) = Self::process_work(&mut adapters, &store, &item).await {
+                warn!(run_id = %item.run_id, error = %e, "downstream inference failed");
+                let _ = store
+                    .append_now(
+                        "inference_error",
+                        &json!({"run_id": item.run_id, "error": e.to_string()}),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    async fn process_work(
+        adapters: &mut ApiAdapters,
+        store: &SharedStore,
+        item: &WorkItem,
+    ) -> Result<()> {
+        let embed_disabled = item
+            .skips
+            .iter()
+            .any(|s| s.phase == SkipPhase::Embedding && s.skipped);
+
+        let mut texts = Vec::new();
+        if self_ocr_ready(adapters, &item.skips) {
+            for crop in &item.crops {
+                let bytes = tokio::fs::read(&crop.path).await?;
+                match adapters.ocr(&bytes, "eng").await {
+                    Ok(resp) => {
+                        store
+                            .append_now(
+                                "ocr_result",
+                                &json!({
+                                    "run_id": item.run_id,
+                                    "text": resp.text,
+                                    "confidence": resp.confidence,
+                                    "language": resp.language,
+                                    "crop_sha256": crop.sha256,
+                                }),
+                            )
+                            .await?;
+                        if !resp.text.trim().is_empty() {
+                            texts.push(resp.text);
+                        }
+                    }
+                    Err(e) => warn!(error = %e, "OCR call failed"),
+                }
+            }
+        }
+
+        if !embed_disabled && !texts.is_empty() {
+            match adapters.embed(&texts).await {
+                Ok(vectors) => {
+                    for (i, vector) in vectors.into_iter().enumerate() {
+                        let id = format!("{}:{i}", item.run_id);
+                        let metadata = json!({
+                            "run_id": item.run_id,
+                            "timestamp": item.focus.timestamp,
+                            "app": item.focus.app_key(),
+                            "class": item.focus.class,
+                            "workspace": item.focus.workspace_id,
+                            "project_hint": item.focus.initial_title,
+                        });
+                        match adapters.vector_upsert(&id, &vector, &metadata).await {
+                            Ok(()) => {
+                                store
+                                    .append_now(
+                                        "embedding",
+                                        &json!({
+                                            "run_id": item.run_id,
+                                            "id": id,
+                                            "model": "configured",
+                                            "dimensions": vector.len(),
+                                        }),
+                                    )
+                                    .await?;
+                            }
+                            Err(e) => warn!(error = %e, "vector upsert failed"),
+                        }
+                    }
+                }
+                Err(e) => warn!(error = %e, "embedding call failed"),
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(&mut self) -> Result<()> {
+        self.jobs.shutdown().await?;
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+        self.store.flush().await?;
+        Ok(())
+    }
+}
+
+fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    use png::{ColorType, Encoder};
+    let mut buf = Vec::with_capacity(rgba.len() / 2);
+    {
+        let mut encoder = Encoder::new(&mut buf, width, height);
+        encoder.set_color(ColorType::Rgba);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(rgba)?;
+    }
+    Ok(buf)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const H: &[u8] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(H[(b >> 4) as usize] as char);
+        s.push(H[(b & 15) as usize] as char);
+    }
+    s
+}
+
+#[allow(dead_code)]
+fn _ocr_type_marker(_: Option<OcrResponse>) {}
+
+fn self_ocr_ready(adapters: &ApiAdapters, skips: &[SkipDecision]) -> bool {
+    adapters.ocr_enabled() && !skips.iter().any(|s| s.phase == SkipPhase::Ocr && s.skipped)
+}
