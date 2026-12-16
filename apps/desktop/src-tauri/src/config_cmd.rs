@@ -30,13 +30,26 @@ fn redact_config_value(config: &Config) -> Value {
     value
 }
 
+/// Load the on-disk config, defaulting only when the file is genuinely absent.
+/// An existing but unreadable or malformed file must be an error: showing
+/// defaults for it would let the next Save silently replace the user's file.
+fn load_config(path: &Path) -> Result<Config, String> {
+    if path.exists() {
+        Config::load(path).map_err(|e| format!("could not read config: {e}"))
+    } else {
+        Ok(Config::default())
+    }
+}
+
 /// Returns the config document the GUI should edit. Secret values are redacted;
 /// only env var names remain. Missing config falls back to defaults.
 #[tauri::command]
 pub fn get_config() -> Result<Value, String> {
-    let path = config_path();
-    let config = Config::load(&path).unwrap_or_default();
-    Ok(redact_config_value(&config))
+    get_config_at(&config_path())
+}
+
+fn get_config_at(path: &Path) -> Result<Value, String> {
+    Ok(redact_config_value(&load_config(path)?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,7 +68,7 @@ pub fn save_config(input: SaveConfigInput) -> Result<Value, String> {
 /// The work of `save_config`, with paths passed in so it can be tested without
 /// touching global environment or the user's real config.
 fn save_config_at(input: SaveConfigInput, path: &Path, data_dir: &Path) -> Result<Value, String> {
-    let existing = Config::load(path).unwrap_or_default();
+    let existing = load_config(path)?;
     let mut incoming = input.config;
 
     // Preserve secrets that were redacted for display.
@@ -158,6 +171,36 @@ mod tests {
 
         let on_disk = Config::load(&path).unwrap();
         assert_eq!(on_disk.database.uri, "postgres://user:secret@localhost/db");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn never_overwrites_an_unreadable_config() {
+        let dir =
+            std::env::temp_dir().join(format!("hyprrecal-unreadable-test-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"{ not json").unwrap();
+
+        assert!(get_config_at(&path).is_err());
+        let incoming = serde_json::to_value(Config::default()).unwrap();
+        let result = save_config_at(SaveConfigInput { config: incoming }, &path, &dir);
+        assert!(result.is_err());
+        // The corrupt file is left intact so the user can recover their settings.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defaults_only_when_the_config_file_is_absent() {
+        let dir =
+            std::env::temp_dir().join(format!("hyprrecal-absent-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        assert!(!path.exists());
+        assert!(get_config_at(&path).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

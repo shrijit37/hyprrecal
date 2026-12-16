@@ -12,8 +12,9 @@ import { cn } from '@/lib/utils'
  * The Save bar is portaled outside its form, so it relies on the button's
  * `form` attribute to submit it. WebKitGTK (Tauri on Linux) does not carry out
  * that implicit submission for an associated submit button, so the click has
- * to dispatch the submit itself. Mirroring the native event, with the button
- * as `submitter`, reaches the Form's `onSubmit` unchanged on every engine.
+ * to dispatch the submit itself. Constraint validation still runs first: a
+ * synthetic SubmitEvent alone would skip `required`, `min`/`max` and the
+ * custom validity Kino's Field installs, unlike the native submit or ⌘S.
  */
 function submitPortaled(event: MouseEvent<HTMLElement>) {
   const button = event.currentTarget
@@ -21,6 +22,7 @@ function submitPortaled(event: MouseEvent<HTMLElement>) {
   const formId = button.getAttribute('form')
   const form = formId ? button.ownerDocument.getElementById(formId) : button.form
   if (!(form instanceof HTMLFormElement)) return
+  if (!form.reportValidity()) return
   event.preventDefault()
   form.dispatchEvent(
     new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: button }),

@@ -31,6 +31,14 @@ import {
 
 import { cn } from '@/lib/utils'
 
+/**
+ * A failed submit already shows in the form; keep the reason at this boundary
+ * too, instead of throwing a ReferenceError on the way through `settle`.
+ */
+function reportError(reason: unknown) {
+  console.error('Form submission failed:', reason)
+}
+
 /** What a form sends, by name: one entry's value, or every value when a name has several. */
 type FormValues = Record<string, FormDataEntryValue | FormDataEntryValue[]>
 
