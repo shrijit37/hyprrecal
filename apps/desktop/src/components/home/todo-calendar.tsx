@@ -112,6 +112,32 @@ function useCalendarItems(
   onItemToggle: ((item: TodoCalendarItem) => void) | undefined,
 ) {
   const [local, setLocal] = useState<readonly TodoCalendarItem[]>(() => items ?? []);
+
+  // Without an adapter the parent owns the list, so later `items` updates must
+  // be mirrored. A stable signature (not array identity) prevents an effect
+  // loop when a parent passes a fresh array on every render. When an adapter
+  // exists it owns the state, and `load()` below is the only writer.
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const itemsKey = items
+    ? JSON.stringify(
+        items.map((item) => [
+          item.id,
+          item.title,
+          new Date(item.date).getTime(),
+          item.description ?? null,
+          Boolean(item.completed),
+        ]),
+      )
+    : "";
+  useEffect(() => {
+    if (!adapter && itemsRef.current) {
+      setLocal(
+        itemsRef.current.map((item) => ({ ...item, date: new Date(item.date) })),
+      );
+    }
+  }, [adapter, itemsKey]);
+
   // Only the newest list request may write state, so a slow older response
   // cannot overwrite a newer optimistic change or reload.
   const requestRef = useRef(0);
@@ -160,6 +186,9 @@ function useCalendarItems(
             ),
           );
           if (adapter) void load();
+          // Tell the parent too, so uncontrolled state is rolled back rather
+          // than left showing the optimistic value.
+          onItemToggle?.(item);
         });
       }
     },

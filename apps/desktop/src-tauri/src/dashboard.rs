@@ -9,8 +9,8 @@
 //! log is read directly. Missing or locked data always degrades to an explicit
 //! notice instead of fabricated numbers.
 
-use chrono::{DateTime, Local, NaiveDate};
-use hyprrecal_daemon::{config::Config, ipc::socket_path, query::query_logs};
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
+use hyprrecal_daemon::{config::Config, ipc::socket_path, query};
 
 use crate::ipc;
 use serde::Serialize;
@@ -93,7 +93,7 @@ pub fn dashboard_snapshot() -> DashboardSnapshot {
     let local_config = Config::load(&config_path).ok();
     let config = local_config.clone().unwrap_or_default();
     let pid_file = daemon_pid();
-    let (from_ms, to_ms, local_date) = today_window();
+    let (from_ms, _to_ms, local_date) = today_window();
 
     // Preferred path: the running daemon answers from its in-memory tail.
     // `socket_path` is shared with the daemon so custom paths stay in sync.
@@ -124,8 +124,13 @@ pub fn dashboard_snapshot() -> DashboardSnapshot {
                 .db_path
                 .clone()
                 .unwrap_or_else(|| Config::data_dir().join("leveldb"));
+            // Keep the newest events (query_logs is oldest-first and would
+            // drop today's activity when the log exceeds SCAN_LIMIT), then
+            // apply the same local-day filter as the live socket path.
             let events = if db_path.join("CURRENT").exists() {
-                query_logs(&db_path, Some(from_ms), Some(to_ms), None, SCAN_LIMIT).ok()
+                query::query_logs_tail(&db_path, Some(from_ms), SCAN_LIMIT)
+                    .ok()
+                    .map(|events| events_for_today(events, &local_date))
             } else {
                 None
             };
@@ -197,21 +202,34 @@ fn daemon_pid() -> Option<i32> {
     (unsafe { libc::kill(pid, 0) } == 0).then_some(pid)
 }
 
-/// Local calendar day bounds as UTC milliseconds, with an hour of slack on
-/// each side so a timezone change at midnight cannot hide records.
+/// UTC milliseconds for the start of a local calendar day. Midnight does not
+/// exist in every timezone on every DST transition, so try the first few hours
+/// instead of assuming a fixed offset. `earliest()` avoids panicking on an
+/// ambiguous local time during a fall-back.
+fn local_day_start_ms(date: NaiveDate) -> Option<i64> {
+    (0..4).find_map(|hour| {
+        date.and_hms_opt(hour, 0, 0)
+            .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+            .map(|dt| dt.timestamp_millis())
+    })
+}
+
+/// Local calendar day bounds in UTC milliseconds, with one hour of slack on
+/// each side. The end uses the *next* local midnight so a 23- or 25-hour DST
+/// day is covered entirely; `events_for_today` remains the source of truth.
 fn today_window() -> (i64, i64, String) {
     let now = Local::now();
-    let offset_ms = i64::from(now.offset().local_minus_utc()) * 1_000;
     let date: NaiveDate = now.date_naive();
-    let start = date
-        .and_hms_opt(0, 0, 0)
-        .expect("valid midnight")
-        .and_utc()
-        .timestamp_millis()
-        - offset_ms;
+    let next = date.succ_opt().unwrap_or(date);
+    let start = local_day_start_ms(date)
+        .or_else(|| Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis()))
+        .unwrap_or_else(|| now.timestamp_millis());
+    let end = local_day_start_ms(next)
+        .or_else(|| Some(next.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis()))
+        .unwrap_or(start + 86_400_000);
     (
         start - 3_600_000,
-        start + 86_400_000 + 3_600_000,
+        end + 3_600_000,
         date.format("%Y-%m-%d").to_string(),
     )
 }
@@ -512,6 +530,17 @@ mod tests {
         let metrics = aggregate(&today, &date);
         assert_eq!(metrics.captures, 1);
         assert_eq!(metrics.idle, 1);
+    }
+
+    #[test]
+    fn today_window_covers_local_day_and_now() {
+        let now = Local::now();
+        let (from, to, date) = today_window();
+        assert!(from < now.timestamp_millis());
+        assert!(now.timestamp_millis() < to);
+        assert_eq!(date, now.format("%Y-%m-%d").to_string());
+        // Slack plus at least one local day, including 23/25-hour DST days.
+        assert!(to - from >= 86_400_000);
     }
 
     #[test]
