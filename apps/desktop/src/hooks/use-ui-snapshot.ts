@@ -92,6 +92,7 @@ async function refreshCache(types: readonly string[], entry: CacheEntry): Promis
     notify(entry);
     return;
   }
+  entry.loading = true;
   entry.inFlight = (async () => {
     try {
       const next = await fetchUiSnapshot({ eventTypes: [...types], limit: 5_000 });

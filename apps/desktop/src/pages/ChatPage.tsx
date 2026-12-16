@@ -1,12 +1,14 @@
 import { useMemo } from "react";
 
 import { RawPage } from "@/components/raw-data";
+import { useIsActivePage } from "@/App";
 import { useUiSnapshot } from "@/hooks/use-ui-snapshot";
 import { configSection } from "@/lib/raw-data-view";
 
 /** Chat: one shared snapshot, with a memoized page-specific view. */
 export function ChatPage() {
-  const { raw, error, loading, refresh } = useUiSnapshot(true);
+  const isActive = useIsActivePage();
+  const { raw, error, loading, refresh } = useUiSnapshot(isActive);
   const panels = useMemo(
     () => [
         {

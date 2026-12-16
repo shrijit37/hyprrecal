@@ -68,7 +68,9 @@ pub fn build_snapshot(options: &SnapshotOptions) -> Result<UiSnapshot, String> {
             Ok(live) => {
                 let dashboard = dashboard::snapshot_from(
                     live.config.clone(),
-                    Some(live.pid).filter(|pid| *pid > 0),
+                    Some(live.pid)
+                        .filter(|pid| *pid > 0)
+                        .or_else(dashboard::daemon_pid),
                     &live.events,
                     true,
                 );
@@ -76,7 +78,9 @@ pub fn build_snapshot(options: &SnapshotOptions) -> Result<UiSnapshot, String> {
                 let notice = truncated;
                 (
                     live.config,
-                    Some(live.pid).filter(|pid| *pid > 0),
+                    Some(live.pid)
+                        .filter(|pid| *pid > 0)
+                        .or_else(dashboard::daemon_pid),
                     "daemon-socket",
                     notice,
                     events,

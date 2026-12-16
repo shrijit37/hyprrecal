@@ -102,6 +102,7 @@ const ContainerNode = memo(function ContainerNode({
   const open = userOpen ?? autoOpen;
   const [start, setStart] = useState(0);
   const scroller = useRef<HTMLDivElement | null>(null);
+  useEffect(() => setStart(0), [value]);
   const toggle = useCallback(() => setUserOpen((current) => !(current ?? autoOpen)), [autoOpen]);
 
   // Only mounted rows exist in the DOM; scroll extends the window in batches.
@@ -110,11 +111,21 @@ const ContainerNode = memo(function ContainerNode({
     const node = scroller.current;
     if (!node) return;
     const loadMore = () => {
+      if (node.scrollTop < (start - TREE_WINDOW) * ROW_HEIGHT) {
+        setStart(Math.max(0, start - TREE_WINDOW));
+        return;
+      }
       const remaining = entries.length - start;
       if (remaining <= TREE_WINDOW || node.scrollTop + node.clientHeight < node.scrollHeight - 160) {
         return;
       }
-      setStart((current) => Math.min(current + TREE_WINDOW, entries.length));
+      setStart((current) => {
+        const next = Math.min(current + TREE_WINDOW, entries.length);
+        requestAnimationFrame(() => {
+          node.scrollTop += (next - current) * ROW_HEIGHT;
+        });
+        return next;
+      });
     };
     node.addEventListener("scroll", loadMore, { passive: true });
     return () => node.removeEventListener("scroll", loadMore);
@@ -154,6 +165,7 @@ const ContainerNode = memo(function ContainerNode({
       </div>
       {open ? (
         <div ref={scroller} className="ml-1.5 max-h-96 overflow-auto border-l pl-2">
+          <div style={{ height: start * ROW_HEIGHT }} aria-hidden />
           {visible.map(([childName, childValue]) => (
             <JsonNode
               key={childName}

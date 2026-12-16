@@ -1,13 +1,15 @@
 import { useMemo } from "react";
 
 import { RawPage } from "@/components/raw-data";
+import { useIsActivePage } from "@/App";
 import { useUiSnapshot } from "@/hooks/use-ui-snapshot";
 import { eventsOfType } from "@/lib/raw-data-view";
 import { configSection } from "@/lib/raw-data-view";
 
 /** Privacy / Data: one shared snapshot, with a memoized page-specific view. */
 export function PrivacyPage() {
-  const { raw, error, loading, refresh } = useUiSnapshot(true, ["capture_skipped","focus_unavailable"]);
+  const isActive = useIsActivePage();
+  const { raw, error, loading, refresh } = useUiSnapshot(isActive, ["capture_skipped","focus_unavailable"]);
   const panels = useMemo(
     () => [
         {

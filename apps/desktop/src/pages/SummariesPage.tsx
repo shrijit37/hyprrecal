@@ -1,13 +1,15 @@
 import { useMemo } from "react";
 
 import { RawPage } from "@/components/raw-data";
+import { useIsActivePage } from "@/App";
 import { useUiSnapshot } from "@/hooks/use-ui-snapshot";
 import { eventsOfType } from "@/lib/raw-data-view";
 import { configSection } from "@/lib/raw-data-view";
 
 /** Summaries: one shared snapshot, with a memoized page-specific view. */
 export function SummariesPage() {
-  const { raw, error, loading, refresh } = useUiSnapshot(true, ["summary"]);
+  const isActive = useIsActivePage();
+  const { raw, error, loading, refresh } = useUiSnapshot(isActive, ["summary"]);
   const panels = useMemo(
     () => [
         {

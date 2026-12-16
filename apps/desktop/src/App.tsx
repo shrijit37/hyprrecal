@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react";
+import { createContext, lazy, Suspense, useContext, useState } from "react";
 import {
   Sidebar,
   SidebarContent,
@@ -44,6 +44,8 @@ interface PageDefinition {
   component: React.LazyExoticComponent<() => React.JSX.Element>;
 }
 
+const ActivePageContext = createContext(true);
+
 const PAGES: PageDefinition[] = [
   { id: "dashboard", label: "Dashboard", icon: LayoutDashboardIcon, component: HomePage },
   { id: "timeline", label: "Timeline", icon: ChartNoAxesGanttIcon, component: TimelinePage },
@@ -83,9 +85,11 @@ function PageHost({
           aria-hidden={id !== activeId}
           inert={id !== activeId}
         >
-          <Suspense fallback={id === activeId ? <PageFallback /> : null}>
-            <Component />
-          </Suspense>
+          <ActivePageContext.Provider value={id === activeId}>
+            <Suspense fallback={id === activeId ? <PageFallback /> : null}>
+              <Component />
+            </Suspense>
+          </ActivePageContext.Provider>
         </div>
       ))}
     </>
@@ -147,6 +151,10 @@ function App() {
       </SidebarInset>
     </SidebarProvider>
   );
+}
+
+export function useIsActivePage(): boolean {
+  return useContext(ActivePageContext);
 }
 
 export default App;

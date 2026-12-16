@@ -1,12 +1,14 @@
 import { useMemo } from "react";
 
 import { RawPage } from "@/components/raw-data";
+import { useIsActivePage } from "@/App";
 import { useUiSnapshot } from "@/hooks/use-ui-snapshot";
 import { eventsOfType } from "@/lib/raw-data-view";
 
 /** Notes: one shared snapshot, with a memoized page-specific view. */
 export function NotesPage() {
-  const { raw, error, loading, refresh } = useUiSnapshot(true, ["note","note_created","note_updated"]);
+  const isActive = useIsActivePage();
+  const { raw, error, loading, refresh } = useUiSnapshot(isActive, ["note","note_created","note_updated"]);
   const panels = useMemo(
     () => [
         {
