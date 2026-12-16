@@ -38,21 +38,6 @@ function MenuHighlight({ className, ...props }: ComponentProps<'div'>) {
   )
 }
 
-/*
- * The gutter a list's rows keep for a tick: the icon's width and the gap, when
- * one of its own rows has a tick with no icon after it (a tick in a row with
- * its own icon, an svg or a `MenuItemIcon`, sits at the row's end). It goes on the element around the
- * rows. CSS takes no `:has()` inside `:has()`, so each case is its own
- * selector. Only rows a few levels down count, so a submenu, which renders inside
- * the list that opened it, keeps a gutter of its own.
- */
-const menuGutterClassName =
-  '[--menu-gutter:0px] has-[>[data-menu-row]>[data-menu-indicator]:last-child,>[data-menu-row]>[data-menu-indicator]+:not(svg,[data-menu-icon]),>*>[data-menu-row]>[data-menu-indicator]:last-child,>*>[data-menu-row]>[data-menu-indicator]+:not(svg,[data-menu-icon]),>*>*>[data-menu-row]>[data-menu-indicator]:last-child,>*>*>[data-menu-row]>[data-menu-indicator]+:not(svg,[data-menu-icon])]:[--menu-gutter:1.5rem]'
-
-/** A row with no icon of its own lines up with the others' text, past the list's tick gutter. */
-const menuInset =
-  'not-has-[>:is(svg,[data-menu-icon]):not([data-menu-chevron])]:ps-[calc(var(--control-padding)+var(--menu-gutter,0px))]'
-
 const menuRowVariants = cva(
   // overflow-wrap: anywhere lets a URL or an ID break, so a long label wraps
   // to the next line and is read in full.
@@ -84,13 +69,13 @@ const listIndicatorClassName =
   'grid place-items-center opacity-0 transition-[opacity,scale] duration-(--motion-exit-duration) ease-(--motion-exit-easing) motion-safe:scale-95 [&:is([data-selected],[data-checked])]:opacity-100 [&:is([data-selected],[data-checked])]:duration-(--motion-enter-duration) [&:is([data-selected],[data-checked])]:ease-(--motion-enter-easing) motion-safe:[&:is([data-selected],[data-checked])]:scale-100'
 
 /*
- * Where the tick sits: in the gutter, or at the end of the row when
- * the row has an icon of its own, which takes the gutter as on any other row.
- * One line tall, so it sits on the label's first line in a row that holds its
- * items to the top (the Tree's).
+ * Where the tick sits: last in its row, at the row's end, after any shortcut
+ * or text at the end, so no row keeps an empty gutter at its start. One line
+ * tall, so it sits on the label's first line in a row that holds its items to
+ * the top (the Tree's).
  */
 const menuIndicatorSlot =
-  'grid h-lh w-4 shrink-0 place-items-center group-has-[>:is(svg,[data-menu-icon])]/menu-row:order-last group-has-[>:is(svg,[data-menu-icon])]/menu-row:ms-auto'
+  'ms-auto grid h-lh w-4 shrink-0 place-items-center [[data-menu-shortcut]~&]:ms-0'
 
 /** The tick of a picked row. */
 function MenuTick() {
@@ -114,15 +99,9 @@ const menuPickedRowClassName = cn(
   'transition-[background-color] duration-(--motion-press-duration) ease-(--motion-press-fade-easing)',
 )
 
-/** Where a group's heading starts: the rows' text, past any tick's gutter. */
-const menuLabelInset =
-  'px-(--control-padding) ps-[calc(var(--control-padding)+var(--menu-gutter,0px))]'
-
-/** A group's heading, lined up with the rows' text past any tick's gutter. */
-const menuLabelClassName = cn(
-  'text-muted-foreground pt-2 pb-1 text-xs font-medium',
-  menuLabelInset,
-)
+/** A group's heading, lined up with the rows' text. */
+const menuLabelClassName =
+  'text-muted-foreground px-(--control-padding) pt-2 pb-1 text-xs font-medium'
 
 /*
  * A line in the box where the rows would be, for a list with nothing to
@@ -224,8 +203,6 @@ export {
   listIndicatorClassName,
   menuIndicatorClassName,
   menuIndicatorSlot,
-  menuInset,
-  menuGutterClassName,
   menuLabelClassName,
   menuNoticeClassName,
   menuPickedRowClassName,

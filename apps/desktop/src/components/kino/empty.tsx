@@ -1,3 +1,5 @@
+'use client'
+
 import { IconTile } from '@/components/kino/icon-tile'
 import { mergeProps, type PartProps, renderElement } from '@ui-sdk/react/primitive'
 import { cva, type VariantProps } from 'class-variance-authority'

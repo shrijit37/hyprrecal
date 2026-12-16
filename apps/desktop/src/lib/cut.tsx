@@ -3,6 +3,7 @@ import {
   TooltipContent,
   type TooltipContentProps,
   TooltipTrigger,
+  TooltipUngrouped,
 } from '@/components/kino/tooltip'
 import { overflows } from '@/lib/scroll'
 import { SwapTextTitleContext } from '@/lib/swap'
@@ -55,6 +56,14 @@ function cutsAcross(
 }
 
 /**
+ * Whether a label is folded away whole, such as a chip's name where its row is
+ * too narrow and only its icon stays: its words are hidden as a cut label's are.
+ */
+function foldedAway(text: string, style: { display: string }) {
+  return style.display === 'none' && text.trim() !== ''
+}
+
+/**
  * The text of each label marked `data-cut` in or on `owner`, while any of them
  * is cut; otherwise none. `hidden` counts a label drawn for the eye only, for
  * a tooltip whose words are its own, such as a mask that a screen reader hears
@@ -80,6 +89,7 @@ function cutLines(
   // A label may hold what cuts across, such as a name that truncates beside
   // an icon; one that says whether it is cut is taken at its word.
   const cut = (label: HTMLElement) =>
+    foldedAway(label.textContent ?? '', getComputedStyle(label)) ||
     isCut(label) ||
     (!label.matches(said) &&
       [...label.querySelectorAll<HTMLElement>('*')].some(
@@ -178,36 +188,83 @@ function CutTooltip({
   // What it said last, which it keeps showing as it closes once the text fits.
   const [said, setSaid] = useState(lines)
   if (lines.length > 0 && !sameLines(said, lines)) setSaid(lines)
-  return (
+  const plain = plainText(render)
+  const tooltip = (
     <SwapTextTitleContext value={false}>
       <Tooltip
         disabled={disabled || lines.length === 0}
+        // Plain text is read whole from its own words, so the tooltip neither names nor describes
+        // it (`undescribed` drops the label). Left to guess, ui-sdk would name it from a tooltip that
+        // is empty while nothing is cut, and its dev check would warn that it has no name.
+        type={plain ? 'label' : undefined}
         // Measured again as it opens, since a value just changed may not be measured yet.
         onOpenChange={(open, details) => {
           if (open && owner && cutLines(owner, labels, { hidden }).length === 0)
             details.cancel()
         }}
       >
-        <TooltipTrigger ref={setOwner} render={undescribed(render)} />
+        <TooltipTrigger ref={setOwner} render={undescribed(render, plain)} />
         <TooltipContent side={side} align={align}>
           <CutLines lines={lines.length > 0 ? lines : said} />
         </TooltipContent>
       </Tooltip>
     </SwapTextTitleContext>
   )
+  return plain ? <TooltipUngrouped>{tooltip}</TooltipUngrouped> : tooltip
+}
+
+/** Elements named by their own text or by what a person does with them, so a tooltip never names them. */
+const namedElements = new Set([
+  'a',
+  'button',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'input',
+  'select',
+  'summary',
+  'td',
+  'textarea',
+  'th',
+])
+
+/** Whether `render` is bare text, such as a heading's `span` or a quote, with no role or name of its own. */
+function plainText(render: ReactElement): boolean {
+  const props = render.props as Record<string, unknown>
+  return (
+    typeof render.type === 'string' &&
+    !namedElements.has(render.type) &&
+    props.role === undefined &&
+    props['aria-label'] === undefined &&
+    props['aria-labelledby'] === undefined
+  )
 }
 
 /**
  * `render` as a tooltip's trigger that the tooltip doesn't describe, for one
  * whose name already holds the whole text the tooltip shows: described too,
- * it would be read twice.
+ * it would be read twice. Plain text isn't named by it either, since its own
+ * words are read already.
  */
-function undescribed(render: ReactElement): RenderProp {
+function undescribed(render: ReactElement, plain = false): RenderProp {
   return (props) => {
     const own = { ...props }
     delete own['aria-describedby']
+    if (plain) delete own['aria-labelledby']
     return cloneElement(render, mergeProps(own, render.props as Record<string, unknown>))
   }
 }
 
-export { CutLines, CutTooltip, cutLines, cutsAcross, isCut, undescribed, useCut }
+export {
+  CutLines,
+  CutTooltip,
+  cutLines,
+  cutsAcross,
+  foldedAway,
+  isCut,
+  undescribed,
+  useCut,
+}

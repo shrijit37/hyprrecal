@@ -1,5 +1,3 @@
-'use client'
-
 import { Kbd } from '@/components/kino/kbd'
 import {
   GLIDE_GROUP_CLOSE_DELAY,
@@ -159,6 +157,15 @@ function TooltipGroup({ children }: { children: ReactNode }) {
 }
 
 /**
+ * Tooltips inside that stay their own, out of any `TooltipGroup` around them:
+ * a group's one tooltip names only the trigger it shows, so a trigger with no
+ * name of its own, such as a heading's text, needs a tooltip of its own.
+ */
+function TooltipUngrouped({ children }: { children: ReactNode }) {
+  return <GroupContext value={null}>{children}</GroupContext>
+}
+
+/**
  * One tooltip: a trigger and its content. It waits 200ms before it opens,
  * then the next one opens at once while the pointer moves on. Inside a
  * `TooltipGroup`, the group holds whether it is open, and its props are
@@ -213,6 +220,8 @@ function TooltipRoot({
       {...props}
       open={(openProp ?? ownOpen) && !disabled}
       onOpenChange={(open, details) => {
+        // ui-sdk still asks to open a disabled one on focus, which `open` above keeps closed: refused here, it stays closed by its own word.
+        if (open && disabled) details.cancel()
         onOpenChange?.(open, details)
         if (!details.canceled) setOwnOpen(open)
       }}
@@ -406,6 +415,7 @@ export {
   TooltipGroup,
   TooltipShortcut,
   TooltipTrigger,
+  TooltipUngrouped,
   repeatsName,
 }
 export type { TooltipContentProps }

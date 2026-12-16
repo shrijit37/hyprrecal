@@ -1,3 +1,4 @@
+'use client'
 import { gripClassName } from '@/lib/grip'
 import { followHeight } from '@/lib/resize'
 import {

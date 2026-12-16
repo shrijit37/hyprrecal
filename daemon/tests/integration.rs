@@ -107,7 +107,7 @@ async fn capture_is_skipped_when_focus_is_unavailable() {
     pipeline.shutdown().await.unwrap();
     store.close().await.unwrap();
 
-    let rows = query::query_logs(&db_path, None, None, None, 100).unwrap();
+    let rows = retry_while_locked(|| query::query_logs(&db_path, None, None, None, 100));
     assert!(rows.iter().any(|r| r["event_type"] == "focus_unavailable"));
     assert!(rows.iter().any(|r| r["event_type"] == "capture_skipped"));
     // Privacy fail-closed: no frame was captured or stored.

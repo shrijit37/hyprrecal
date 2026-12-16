@@ -1,5 +1,3 @@
-'use client'
-
 import { useClientValue } from '@/lib/client-value'
 import { ariaKeyshortcuts, isComposing } from '@ui-sdk/core'
 import { shortcuts } from '@ui-sdk/core/shortcuts'

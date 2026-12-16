@@ -1,3 +1,5 @@
+'use client'
+
 import type { ChangeDetails } from '@ui-sdk/core'
 import {
   type ComponentType,

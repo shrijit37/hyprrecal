@@ -1,12 +1,12 @@
+'use client'
+
 import { KbdGroup } from '@/components/kino/kbd'
 import { followRows, tintedRowTextClassName } from '@/lib/highlight'
 import { useAriaKeyshortcuts } from '@/lib/keys'
 import {
   listIndicatorClassName,
-  menuGutterClassName,
   MenuHighlight,
   menuIndicatorSlot,
-  menuInset,
   menuLabelClassName,
   menuPickedRowClassName,
   menuRowVariants,
@@ -74,6 +74,23 @@ import { ChevronRightIcon } from "lucide-react"
 
 /** Tells the presentation where the trigger is, to read the motion preference there. */
 const TriggerContext = createContext<((element: HTMLElement | null) => void) | null>(null)
+
+/** Whether the menu opened as a sheet, on a touch screen, where there are no keys to show. */
+const SheetContext = createContext(false)
+
+/*
+ * In a list with a ticked row, a row without a tick keeps the tick's room at
+ * its end (its 1rem and the row's 0.5rem gap), so every row's keys and
+ * chevron line up. It goes on the element around the rows. Only rows a few
+ * levels down count, so a submenu, which renders inside the list that opened
+ * it, decides for itself.
+ */
+const tickRoomClassName =
+  '[--menu-tick-room:0px] has-[>[data-menu-row]>[data-menu-indicator],>*>[data-menu-row]>[data-menu-indicator],>*>*>[data-menu-row]>[data-menu-indicator]]:[--menu-tick-room:1.5rem]'
+
+/** A row without a tick, which keeps the tick's room at its end; one in a pair keeps the pair's icon there instead. */
+const tickRoomRowClassName =
+  'not-in-data-menu-item-pair:pe-[calc(var(--control-padding)+var(--menu-tick-room,0px))]'
 
 /**
  * With `presentation='auto'`, a small touch screen opens it as a sheet,
@@ -166,9 +183,8 @@ function MenuBox({
         <div
           className={cn(
             'flex min-h-0 flex-1 flex-col',
-            // A sheet opens on a touch screen, where there are no keys to show.
             presentation === 'sheet'
-              ? cn(popupSheetPanelClassName, '**:data-menu-shortcut:hidden')
+              ? popupSheetPanelClassName
               : cn(
                   'relative rounded-(--list-radius)',
                   popupSurfaceClassName,
@@ -186,7 +202,7 @@ function MenuBox({
                 // surface's padding, so it stays the same at every density. The
                 // width follows the longest row, from 12rem.
                 'group/menu relative flex min-w-48 flex-col p-1',
-                menuGutterClassName,
+                tickRoomClassName,
                 // A sheet spans the screen: its rows take a control's height for a finger, and they and their lines sit inside its edges.
                 presentation === 'sheet'
                   ? 'px-2 pt-1 pb-3 **:data-menu-row:min-h-(--control-height) **:[[role=separator]]:mx-0'
@@ -195,9 +211,11 @@ function MenuBox({
               )}
             >
               <MenuHighlight />
-              <HeldAsItCloses open={open} settled={settled}>
-                {children}
-              </HeldAsItCloses>
+              <SheetContext value={presentation === 'sheet'}>
+                <HeldAsItCloses open={open} settled={settled}>
+                  {children}
+                </HeldAsItCloses>
+              </SheetContext>
             </div>
           </div>
         </div>
@@ -252,7 +270,7 @@ function MenuItem({
       ref={useShortcutRef(shortcut, ref)}
       className={cn(
         menuRowVariants({ variant: destructive ? 'destructive' : 'default' }),
-        menuInset,
+        tickRoomRowClassName,
         className,
       )}
       {...props}
@@ -264,7 +282,7 @@ function MenuItem({
 }
 
 /**
- * A row that turns a setting on and off, with a tick in the gutter. As
+ * A row that turns a setting on and off, with a tick at its end. As
  * `variant='icon'` it is the icon alone, at the end of a `MenuItemPair`, named by
  * its `aria-label`: faint until its row is highlighted, and full once on.
  */
@@ -293,6 +311,8 @@ function MenuCheckboxItem({
       )}
       {...props}
     >
+      {children}
+      {shortcut ? <MenuShortcut shortcut={shortcut} /> : null}
       {variant === 'icon' ? null : (
         <span data-menu-indicator='' className={menuIndicatorSlot}>
           <MenuItemIndicatorPrimitive keepMounted className={listIndicatorClassName}>
@@ -300,8 +320,6 @@ function MenuCheckboxItem({
           </MenuItemIndicatorPrimitive>
         </span>
       )}
-      {children}
-      {shortcut ? <MenuShortcut shortcut={shortcut} /> : null}
     </MenuCheckboxItemPrimitive>
   )
 }
@@ -387,8 +405,8 @@ function MenuRadioItem({
       className={cn(
         menuRowVariants(),
         'group/menu-row',
-        menuInset,
         menuPickedRowClassName,
+        tickRoomRowClassName,
         className,
       )}
       {...props}
@@ -403,7 +421,7 @@ function MenuGroup(props: ComponentProps<typeof MenuGroupPrimitive>) {
   return <MenuGroupPrimitive {...props} />
 }
 
-/** A group's heading, which names it, lined up with the rows' text past any tick's gutter. */
+/** A group's heading, which names it, lined up with the rows' text. */
 function MenuGroupLabel({
   className,
   ...props
@@ -447,7 +465,7 @@ function useShortcutRef<T extends Element>(shortcut: string | undefined, ref?: R
 
 /**
  * A row's keys at its end, hidden from screen readers, which hear the row's
- * `aria-keyshortcuts`. A row's `shortcut` draws it; use it yourself for a
+ * `aria-keyshortcuts`, and left out of a sheet, which opens on a touch screen. A row's `shortcut` draws it; use it yourself for a
  * hint of your own, such as a key you hold.
  */
 function MenuShortcut({
@@ -460,6 +478,7 @@ function MenuShortcut({
   shortcut?: string
   className?: string
 }) {
+  if (use(SheetContext)) return null
   return (
     <MenuShortcutPrimitive
       data-menu-shortcut=''
@@ -488,7 +507,12 @@ function MenuSubTrigger({
     <MenuSubTriggerPrimitive
       data-menu-row=''
       data-variant='default'
-      className={cn(menuRowVariants(), menuInset, tintedRowTextClassName, className)}
+      className={cn(
+        menuRowVariants(),
+        tintedRowTextClassName,
+        tickRoomRowClassName,
+        className,
+      )}
       {...props}
     >
       {children}

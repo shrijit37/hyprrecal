@@ -11,8 +11,8 @@ export { parseNumber } from '@ui-sdk/core/number'
  * they are passed anew, so every part that writes numbers (a rolling number,
  * a chart's axis and tooltip) writes them the same way without making a
  * formatter each render. ui-sdk's Number module makes each one once; this
- * adds what it lacks: the options a formatter was made with, as given, and
- * a file's size as a file manager writes it.
+ * adds what it lacks: the options a formatter was made with, as given, a
+ * file's size as a file manager writes it, and lists, made once the same way.
  */
 
 const optionsOf = new WeakMap<Intl.NumberFormat, Intl.NumberFormatOptions | undefined>()
@@ -30,6 +30,26 @@ export function numberFormatter(
   if (format && DURATION in format) return durationFormatter(tag, format)
   const formatter = madeOnce(tag, format)
   if (!optionsOf.has(formatter)) optionsOf.set(formatter, format)
+  return formatter
+}
+
+const listFormats = new Map<string, Intl.ListFormat>()
+
+/** The list formatter for `locale` and `options`, made once: "PDF, PNG or SVG", "Domain and Account". */
+export function listFormatter(
+  locale?: Intl.LocalesArgument,
+  options?: Intl.ListFormatOptions,
+): Intl.ListFormat {
+  const tag =
+    typeof locale === 'string' || locale === undefined
+      ? locale
+      : Intl.ListFormat.supportedLocalesOf(locale)[0]
+  const key = `${tag ?? ''}|${options?.type ?? ''}|${options?.style ?? ''}`
+  let formatter = listFormats.get(key)
+  if (!formatter) {
+    formatter = new Intl.ListFormat(tag, options)
+    listFormats.set(key, formatter)
+  }
   return formatter
 }
 
@@ -161,6 +181,22 @@ export function formatFileSize(bytes: number, locale?: string) {
 }
 
 /**
+ * A share from 0 to 1 as a whole percent: 0.6 is `60%`. `down` is for work
+ * under way, so 99.7% done never reads 100% before it ends.
+ */
+export function formatPercent(
+  share: number,
+  locale?: Intl.LocalesArgument,
+  round: 'nearest' | 'down' = 'nearest',
+) {
+  // Nudged up, so 29% worked out as 28.999… still reads as 29%.
+  const shown = round === 'down' ? Math.floor(share * 100 + 1e-9) / 100 : share
+  return numberFormatter(locale, { style: 'percent', maximumFractionDigits: 0 }).format(
+    shown,
+  )
+}
+
+/**
  * A time in seconds as a player's clock writes it, rounded down to the
  * second: `0:09`, `4:51`, `1:02:05`, and `-23:45` for a time left. The
  * minutes take two digits once there are hours, and the seconds always do.
@@ -194,5 +230,5 @@ export function spokenTime(seconds: number, locale?: string) {
       unitDisplay: 'long',
     }).format(count),
   )
-  return new Intl.ListFormat(locale, { type: 'unit', style: 'long' }).format(spans)
+  return listFormatter(locale, { type: 'unit', style: 'long' }).format(spans)
 }
