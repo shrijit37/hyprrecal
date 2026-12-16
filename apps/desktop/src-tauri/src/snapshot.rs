@@ -15,7 +15,7 @@ use tauri::async_runtime::spawn_blocking;
 
 use crate::{dashboard, ipc};
 
-const MAX_REQUESTED_EVENTS: usize = 5_000;
+const MAX_EVENTS: usize = 2_000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,7 +59,7 @@ pub fn build_snapshot(options: &SnapshotOptions) -> Result<UiSnapshot, String> {
     let config = local_config.clone().unwrap_or_default();
     let socket = hyprrecal_daemon::ipc::socket_path(&config);
 
-    let limit = options.limit.clamp(1, MAX_REQUESTED_EVENTS);
+    let limit = options.limit.clamp(1, MAX_EVENTS);
     let wanted = options.event_types.as_ref();
 
     let (config, pid, source, notice, events, dashboard) = if socket.exists() {
@@ -88,12 +88,15 @@ pub fn build_snapshot(options: &SnapshotOptions) -> Result<UiSnapshot, String> {
             }
             Err(_error) => {
                 let (config, config_notice) = fallback_config(local_config);
-                let (raw, available, source) = disk_events_raw(&config, limit);
+                let (raw, _available, source) = disk_events_raw(&config, limit);
+                // The daemon socket is unavailable regardless of disk state: report
+                // log_available = false so the dashboard shows the actionable
+                // socket-unavailable notice instead of pretending the daemon is healthy.
                 let dashboard = dashboard::snapshot_from(
                     config.clone(),
                     dashboard::daemon_pid(),
                     &raw,
-                    available,
+                    false,
                 );
                 let (events, truncated) = select_events(raw, wanted, limit);
                 let notice = config_notice.or(truncated).or_else(|| {
@@ -252,6 +255,29 @@ mod tests {
         assert_eq!(selected[0]["seq"], 3);
         assert_eq!(selected[2], serde_json::json!({}));
         assert!(truncated.is_some());
+    }
+
+    #[test]
+    fn empty_wanted_preserves_untyped_events() {
+        // Events without event_type/eventType must survive an unfiltered request.
+        let typed = event("capture", 1);
+        let mut untyped_map = Map::new();
+        untyped_map.insert("seq".into(), Value::from(2));
+        let untyped = Value::Object(untyped_map);
+        let (selected, _truncated) = select_events(vec![typed, untyped], &[], 10);
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().any(|e| e.get("seq").and_then(Value::as_u64) == Some(2)));
+    }
+
+    #[test]
+    fn empty_wanted_keeps_all_events_unfiltered() {
+        let events = vec![
+            event("capture", 1),
+            event("note", 2),
+            Value::Object(Map::new()),
+        ];
+        let (selected, _truncated) = select_events(events, &[], 10);
+        assert_eq!(selected.len(), 3);
     }
 
     #[test]

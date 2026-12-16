@@ -4,6 +4,7 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -102,17 +103,59 @@ const ContainerNode = memo(function ContainerNode({
   const [start, setStart] = useState(0);
   const scroller = useRef<HTMLDivElement | null>(null);
   const rows = useRef<HTMLDivElement | null>(null);
-  const rowHeight = useRef(22);
-  useEffect(() => setStart(0), [value]);
+  const heights = useRef<number[]>([]);
+  const prevStart = useRef(start);
+
+  // Clamp the window when the row count shrinks; keep position on identity-only refreshes.
+  useEffect(() => {
+    setStart((current) => Math.min(current, Math.max(0, entries.length - 1)));
+  }, [entries.length]);
+
+  useEffect(() => {
+    heights.current.length = entries.length;
+  }, [entries.length]);
+
   const toggle = useCallback(() => setUserOpen((current) => !(current ?? autoOpen)), [autoOpen]);
 
-  // Only mounted rows exist in the DOM; scroll extends the window in batches.
+  const visible = open ? entries.slice(start, start + TREE_WINDOW) : [];
+
+  const heightOf = useCallback((index: number) => heights.current[index] ?? 22, []);
+  const heightSum = useCallback(
+    (from: number, to: number) => {
+      let total = 0;
+      const end = Math.min(to, entries.length);
+      for (let i = Math.max(0, from); i < end; i++) total += heightOf(i);
+      return total;
+    },
+    [entries.length, heightOf],
+  );
+
+  useLayoutEffect(() => {
+    const rowEls = rows.current?.children;
+    if (!rowEls) return;
+    for (let i = 0; i < rowEls.length; i++) {
+      const el = rowEls[i];
+      if (el instanceof HTMLElement) heights.current[start + i] = el.getBoundingClientRect().height;
+    }
+  }, [start, visible.length, entries.length]);
+
+  // Keep the viewport on the same content when the window slides: growing the
+  // top spacer pushes rows down, so compensate scrollTop by the skipped height.
+  useLayoutEffect(() => {
+    const node = scroller.current;
+    if (!node || prevStart.current === start) return;
+    const delta = heightSum(prevStart.current, start);
+    prevStart.current = start;
+    node.scrollTop += delta;
+  }, [start, heightSum]);
+
+  // Only mounted rows exist in the DOM; scroll moves the window in batches.
   useEffect(() => {
     if (!open || entries.length <= TREE_WINDOW) return;
     const node = scroller.current;
     if (!node) return;
     const loadMore = () => {
-      if (node.scrollTop < (start - TREE_WINDOW) * rowHeight.current) {
+      if (node.scrollTop < heightSum(0, Math.max(0, start - TREE_WINDOW))) {
         setStart(Math.max(0, start - TREE_WINDOW));
         return;
       }
@@ -120,26 +163,16 @@ const ContainerNode = memo(function ContainerNode({
       if (remaining <= TREE_WINDOW || node.scrollTop + node.clientHeight < node.scrollHeight - 160) {
         return;
       }
-      setStart((current) => {
-        const next = Math.min(current + TREE_WINDOW, entries.length);
-        requestAnimationFrame(() => {
-          node.scrollTop += (next - current) * rowHeight.current;
-        });
-        return next;
-      });
+      setStart(Math.min(start + TREE_WINDOW, entries.length));
     };
     node.addEventListener("scroll", loadMore, { passive: true });
     return () => node.removeEventListener("scroll", loadMore);
-  }, [entries.length, open, start]);
+  }, [entries.length, open, start, heightSum]);
 
-  const visible = open ? entries.slice(start, start + TREE_WINDOW) : [];
   const openBracket = array ? "[" : "{";
   const closeBracket = array ? "]" : "}";
-  useEffect(() => {
-    const first = rows.current?.firstElementChild;
-    if (first instanceof HTMLElement) rowHeight.current = Math.max(1, first.getBoundingClientRect().height);
-  }, [visible.length]);
-
+  const topSpacer = heightSum(0, start);
+  const bottomSpacer = heightSum(start + visible.length, entries.length);
 
   return (
     <div className="min-w-0">
@@ -171,7 +204,7 @@ const ContainerNode = memo(function ContainerNode({
       </div>
       {open ? (
         <div ref={scroller} className="ml-1.5 max-h-96 overflow-auto border-l pl-2">
-          <div style={{ height: start * rowHeight.current }} aria-hidden />
+          <div style={{ height: topSpacer }} aria-hidden />
           <div ref={rows}>
           {visible.map(([childName, childValue]) => (
             <JsonNode
@@ -183,7 +216,7 @@ const ContainerNode = memo(function ContainerNode({
             />
           ))}
           </div>
-          <div style={{ height: Math.max(0, entries.length - start - visible.length) * rowHeight.current }} aria-hidden />
+          <div style={{ height: bottomSpacer }} aria-hidden />
           {entries.length > start + TREE_WINDOW ? (
             <div className="font-mono text-xs leading-5 text-muted-foreground">
               Showing {start + visible.length} of {entries.length}; scroll for more
@@ -236,10 +269,11 @@ export const DataPanel = memo(function DataPanel({ title, format, data, notice }
   const [showAllText, setShowAllText] = useState(false);
   const deferredData = useDeferredValue(data);
 
-  const text = useMemo(() => JSON.stringify(data, null, 2) ?? "null", [data]);
-  const bytes = useMemo(() => byteLength(text), [text]);
-  const long = text.length > MAX_PREVIEW_CHARS;
-  const preview = !showAllText && long ? `${text.slice(0, MAX_PREVIEW_CHARS)}\n… truncated` : text;
+  const serialized = useMemo(() => JSON.stringify(deferredData, null, 2) ?? "null", [deferredData]);
+  const text = view === "text" ? serialized : "";
+  const bytes = useMemo(() => byteLength(serialized), [serialized]);
+  const long = serialized.length > MAX_PREVIEW_CHARS;
+  const preview = !showAllText && long ? `${serialized.slice(0, MAX_PREVIEW_CHARS)}\n… truncated` : "";
   const count =
     Array.isArray(deferredData)
       ? `${deferredData.length} items`

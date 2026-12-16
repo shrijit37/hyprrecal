@@ -95,7 +95,7 @@ async function refreshCache(types: readonly string[], entry: CacheEntry): Promis
   entry.loading = true;
   entry.inFlight = (async () => {
     try {
-      const next = await fetchUiSnapshot({ eventTypes: [...types], limit: 5_000 });
+      const next = await fetchUiSnapshot({ eventTypes: [...types], limit: 2_000 });
       const { generatedAt: _generatedAt, ...data } = next;
       const { generatedAt: _dashboardGeneratedAt, ...dashboardData } = data.dashboard;
       const version = JSON.stringify({ ...data, dashboard: dashboardData });

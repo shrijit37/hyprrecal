@@ -538,4 +538,42 @@ mod tests {
         assert!(focus.skipped);
         assert_eq!(focus.skip_reason.as_deref(), Some("incognito window"));
     }
+
+    #[test]
+    fn snapshot_from_empty_today_sets_date_and_notice_branches() {
+        let today = Local::now().format("%Y-%m-%d").to_string();
+
+        // pid known, log unavailable → socket-unavailable notice
+        let s = snapshot_from(Config::default(), Some(1234), &[], false);
+        assert_eq!(s.today.date, today);
+        assert!(!s.log_available);
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("The daemon is running but its query socket is unavailable; restart it with scripts/start.sh.")
+        );
+
+        // pid known, log available → running daemon notice
+        let s = snapshot_from(Config::default(), Some(1234), &[], true);
+        assert_eq!(s.today.date, today);
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("No activity recorded yet. The daemon is running.")
+        );
+
+        // pid unknown, log available → no activity for today
+        let s = snapshot_from(Config::default(), None, &[], true);
+        assert_eq!(s.today.date, today);
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("No activity recorded for today yet.")
+        );
+
+        // pid unknown, log unavailable → start daemon
+        let s = snapshot_from(Config::default(), None, &[], false);
+        assert_eq!(s.today.date, today);
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("No recorded data yet — start the daemon to begin capturing.")
+        );
+    }
 }
