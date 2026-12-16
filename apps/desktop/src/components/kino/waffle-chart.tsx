@@ -405,7 +405,9 @@ function WaffleSquares() {
   // Which share holds each square, by its key, now and before the data last changed, so a lit
   // share's copies turn in the same wave as the squares below.
   const owners = waffle.squares
-    .map((square) => (square.owner === null ? '' : (stops[square.owner]?.key ?? '')))
+    .map((square) =>
+      square.owner === null ? OWNERLESS : stops[square.owner]?.key ?? OWNERLESS,
+    )
     .join(OWNER_SEPARATOR)
   const [held, setHeld] = useState({ now: owners, was: owners })
   if (held.now !== owners) setHeld({ now: owners, was: held.now })
@@ -492,9 +494,11 @@ const SquareLayer = memo(function SquareLayer({
         {squares.map((square, order) => {
           const look = waiting
             ? rest
-            : square.owner === null
+            : square.owner === null ||
+              square.owner < 0 ||
+              square.owner >= looks.length
               ? NOBODY
-              : (looks[square.owner] ?? NOBODY)
+              : looks[square.owner] ?? NOBODY
           return (
             <CellGridCell
               // oxlint-disable-next-line react/no-array-index-key -- a square is its place in the fill
@@ -521,6 +525,9 @@ const SquareLayer = memo(function SquareLayer({
 
 /** What separates the shares' keys in a list of the squares' owners. */
 const OWNER_SEPARATOR = '\u0001'
+
+/** Sentinel for squares owned by no share (remaining room or empty), so they never match a real share key in LitShare. */
+const OWNERLESS = '\u0000'
 
 /** A square of a lit share's copy that its share no longer holds: clear, in forced colours too. */
 const CLEAR: SquareLook = {
