@@ -6,7 +6,7 @@
 //! and the log tail stays bounded. No writes, no network calls, no fabrication.
 
 use chrono::Local;
-use hyprrecal_daemon::{config::Config, ipc::socket_path, query::query_logs};
+use hyprrecal_daemon::{config::Config, ipc::socket_path, query::query_logs_tail};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -63,8 +63,11 @@ pub fn raw_snapshot() -> RawSnapshot {
                 .db_path
                 .clone()
                 .unwrap_or_else(|| Config::data_dir().join("leveldb"));
+            // `query_logs` returns the *oldest* matches up to the limit; the
+            // live path serves the newest tail. Use the tail query here too so
+            // both sources show the same slice when the daemon is stopped.
             let events = if db_path.join("CURRENT").exists() {
-                query_logs(&db_path, None, None, None, EVENT_LIMIT).ok()
+                query_logs_tail(&db_path, None, EVENT_LIMIT).ok()
             } else {
                 None
             };

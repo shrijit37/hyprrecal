@@ -109,7 +109,7 @@ pub fn dashboard_snapshot() -> DashboardSnapshot {
             snapshot.config,
             None,
             Some(snapshot.pid).filter(|pid| *pid > 0).or(pid_file),
-            Some(snapshot.events),
+            Some(events_for_today(snapshot.events, &local_date)),
         ),
         None => {
             let (config, notice) = match local_config {
@@ -230,6 +230,16 @@ fn is_today(event: &Value, date: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The daemon's in-memory tail is unfiltered, so the live-socket path must
+/// apply the same local-day bound the on-disk query already uses. Without it,
+/// `timeline()` and `current_focus()` would read events from earlier days.
+fn events_for_today(events: Vec<Value>, date: &str) -> Vec<Value> {
+    events
+        .into_iter()
+        .filter(|event| is_today(event, date))
+        .collect()
+}
+
 fn str_at<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }
@@ -244,7 +254,6 @@ fn aggregate(events: &[Value], date: &str) -> TodayMetrics {
     for event in events.iter().filter(|e| is_today(e, date)) {
         let payload = event.get("payload");
         match str_at(event, "event_type") {
-            "focus_observation" => out.focus_unavailable += 1,
             "capture_run" => match payload
                 .and_then(|p| p.get("status"))
                 .and_then(Value::as_str)
@@ -457,6 +466,11 @@ mod tests {
             envelope("capture_run", now, json!({"status": "idle"})),
             envelope("capture_skipped", now, json!({"reason": "private window"})),
             envelope("ocr_result", now, json!({"language": "eng"})),
+            envelope(
+                "focus_unavailable",
+                now,
+                json!({"reason": "is Hyprland running?"}),
+            ),
         ];
 
         let metrics = aggregate(&events, &date);
@@ -467,6 +481,37 @@ mod tests {
         assert_eq!(metrics.ocr_results, 1);
         assert_eq!(metrics.active_minutes, 2);
         assert!((metrics.idle_ratio - 1.0 / 3.0).abs() < 1e-9);
+        // The ordinary focus_observation above must not inflate this count;
+        // only the dedicated focus_unavailable event does.
+        assert_eq!(metrics.focus_unavailable, 1);
+    }
+
+    #[test]
+    fn live_events_are_restricted_to_the_local_day() {
+        let now = Local::now();
+        let date = now.format("%Y-%m-%d").to_string();
+        let yesterday = now - Duration::days(1);
+        let events = vec![
+            envelope("daemon_start", yesterday, json!({})),
+            envelope(
+                "capture_run",
+                yesterday - Duration::hours(1),
+                json!({"status": "changed"}),
+            ),
+            envelope("capture_run", now, json!({"status": "idle"})),
+            envelope("focus_observation", now, json!({"focus": {}, "skips": []})),
+        ];
+
+        let today = events_for_today(events, &date);
+        assert_eq!(today.len(), 2);
+        assert!(
+            today
+                .iter()
+                .all(|event| str_at(event, "event_type") != "daemon_start")
+        );
+        let metrics = aggregate(&today, &date);
+        assert_eq!(metrics.captures, 1);
+        assert_eq!(metrics.idle, 1);
     }
 
     #[test]

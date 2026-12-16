@@ -148,3 +148,28 @@ async fn leveldb_logs_are_time_backed_and_ordered() {
         reopened.close().await.unwrap();
     };
 }
+
+#[tokio::test]
+async fn tail_query_keeps_only_the_newest_events() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("db");
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    store.init().await.unwrap();
+    let base = chrono::Utc::now().timestamp_millis();
+    for n in 0..5_i64 {
+        store
+            .append("capture_run", base + n, &serde_json::json!({"n": n}))
+            .await
+            .unwrap();
+    }
+    store.close().await.unwrap();
+
+    let tail = query::query_logs_tail(&db_path, None, 3).unwrap();
+    assert_eq!(tail.len(), 3);
+    assert_eq!(tail[0]["payload"]["n"], 2);
+    assert_eq!(tail[2]["payload"]["n"], 4);
+
+    let bounded = query::query_logs_tail(&db_path, None, 2).unwrap();
+    assert_eq!(bounded.len(), 2);
+    assert_eq!(bounded[0]["payload"]["n"], 3);
+}
