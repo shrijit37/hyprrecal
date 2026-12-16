@@ -131,7 +131,11 @@ impl Pipeline {
             return Ok(());
         }
 
-        let skips = self.focus.evaluate(&focus, &self.cfg);
+        let skips = if self.cfg.capture.enforce_skip_list {
+            self.focus.evaluate(&focus, &self.cfg)
+        } else {
+            Vec::new()
+        };
         let capture_skipped = skips
             .iter()
             .any(|s| s.phase == SkipPhase::Capture && s.skipped);
