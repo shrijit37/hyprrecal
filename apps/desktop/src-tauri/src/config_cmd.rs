@@ -106,8 +106,48 @@ fn save_config_at(input: SaveConfigInput, path: &Path, data_dir: &Path) -> Resul
     Ok(redact_config_value(&config))
 }
 
+/// A pid from a mutable file is only trusted once we have checked it names our
+/// daemon, so a replaced or stale file cannot deliver SIGUSR2 to a bystander.
+#[cfg(target_os = "linux")]
+fn verify_daemon_pid(pid: i32) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map_err(|e| format!("cannot verify daemon: {e}"))?;
+    let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or_default();
+    let name = Path::new(OsStr::from_bytes(argv0))
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if name != "hyprrecal-daemon" {
+        return Err("daemon.pid does not name hyprrecal-daemon".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_daemon_pid(_pid: i32) -> Result<(), String> {
+    Err("daemon reload signal requires Linux process verification".to_string())
+}
+
+/// Signal the daemon to reload, with no reliance on a check-then-kill window.
+/// A pidfd pins the exact process we verified; sending through it cannot be
+/// redirected by PID reuse between a liveness check and the signal.
 fn signal_daemon_reload(data_dir: &Path) -> Result<(), String> {
     let pid_path = data_dir.join("daemon.pid");
+
+    // Never follow a planted symlink or trust a file other users can write.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta =
+            std::fs::symlink_metadata(&pid_path).map_err(|e| format!("no daemon pid: {e}"))?;
+        if !meta.file_type().is_file() || meta.mode() & 0o022 != 0 {
+            return Err("unsafe daemon pid file".to_string());
+        }
+    }
+
     let pid = std::fs::read_to_string(&pid_path)
         .map_err(|e| format!("no daemon pid: {e}"))?
         .trim()
@@ -116,16 +156,53 @@ fn signal_daemon_reload(data_dir: &Path) -> Result<(), String> {
     if pid <= 0 {
         return Err("invalid pid".to_string());
     }
-    // SAFETY: signal 0 checks liveness; SIGUSR2 asks daemon to reload config.
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
-    if !alive {
-        return Err("daemon not running".to_string());
+
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: pidfd_open returns a new fd for pid, or -1; no memory is written.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err(format!(
+                "daemon not running: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let fd = fd as libc::c_int;
+        // Verify while the pidfd holds the process, so the pid cannot be reused.
+        let checked = verify_daemon_pid(pid);
+        // SAFETY: fd is an open pidfd, and a null siginfo asks for default delivery.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd,
+                libc::SIGUSR2,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        let failed = (rc != 0).then(std::io::Error::last_os_error);
+        // SAFETY: fd was returned by pidfd_open and has not been closed yet.
+        unsafe { libc::close(fd) };
+        checked?;
+        if let Some(error) = failed {
+            return Err(format!("could not signal daemon: {error}"));
+        }
+        Ok(())
     }
-    let rc = unsafe { libc::kill(pid, libc::SIGUSR2) };
-    if rc != 0 {
-        return Err("failed to signal daemon".to_string());
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        verify_daemon_pid(pid)?;
+        // SAFETY: kill with SIGUSR2 only reaches a process we just verified.
+        let rc = unsafe { libc::kill(pid, libc::SIGUSR2) };
+        if rc != 0 {
+            return Err(format!(
+                "could not signal daemon: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -189,6 +266,19 @@ mod tests {
         assert!(result.is_err());
         // The corrupt file is left intact so the user can recover their settings.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlinked_daemon_pid_file() {
+        let dir =
+            std::env::temp_dir().join(format!("hyprrecal-pid-symlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("real.pid"), b"1").unwrap();
+        std::os::unix::fs::symlink("real.pid", dir.join("daemon.pid")).unwrap();
+        assert!(signal_daemon_reload(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

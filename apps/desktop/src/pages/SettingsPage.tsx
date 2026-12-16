@@ -96,10 +96,12 @@ export function SettingsPage() {
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause);
         setSaveStatus({ ok: false, message: `Save failed: ${message}` });
-        // Surface backend validation errors on a relevant field when possible.
+        // Highlight only fields we can identify with confidence; the status
+        // banner already shows the full message, so never blame an unrelated
+        // field for an error we cannot attribute.
         if (message.includes("database")) return { "database.uri": message };
         if (message.includes("mcp") || message.includes("https")) return { "mcp.servers": message };
-        return { "capture.interval_secs": message };
+        return undefined;
       }
     },
     [config],

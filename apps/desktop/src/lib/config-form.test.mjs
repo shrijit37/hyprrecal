@@ -11,6 +11,7 @@ import {
 
 const base = {
   capture: {
+    capture_focused_window: true,
     idle_debounce_secs: 1,
     interval_secs: 1,
     screenshot_command: 'base.capture.screenshot_command',
@@ -52,6 +53,7 @@ const base = {
     dashboard_refresh_secs: 1,
     default_workspace_filter: 'base.gui_settings.default_workspace_filter',
     language: 'base.gui_settings.language',
+    notifications: true,
     theme: 'base.gui_settings.theme',
     timeline_days: 1,
   },
@@ -72,6 +74,7 @@ const base = {
     api_key_env: 'base.ocr.api_key_env',
     endpoint: 'base.ocr.endpoint',
     language: 'base.ocr.language',
+    enabled: true,
     max_retries: 1,
     model: 'base.ocr.model',
     timeout_ms: 1,
@@ -83,6 +86,7 @@ const base = {
     max_cropped_regions: 1,
     retention_days: 1,
     retention_mode: 'base.privacy.retention_mode',
+    require_focus: true,
   },
   project_tracking: {
     inference_interval_secs: 1,
@@ -140,6 +144,14 @@ describe('buildConfig', () => {
     expect(next.summaries.timezone_offset_minutes).toBe(330)
     expect(next.llm.temperature).toBe(1)
     expect(next.project_tracking.threshold).toBe(0.5)
+  })
+
+  test('absent booleans keep the loaded value', () => {
+    const next = buildConfig(base, {})
+    expect(next.capture.capture_focused_window).toBe(true)
+    expect(next.privacy.require_focus).toBe(true)
+    expect(next.ocr.enabled).toBe(true)
+    expect(next.gui_settings.notifications).toBe(true)
   })
 
   test('clamps numeric fields and reads checkbox values', () => {
