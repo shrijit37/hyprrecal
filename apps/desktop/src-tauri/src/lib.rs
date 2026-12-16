@@ -1,15 +1,14 @@
 mod config_cmd;
 mod dashboard;
 mod ipc;
-mod raw_data;
+mod snapshot;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
-            dashboard::dashboard_snapshot,
-            raw_data::raw_snapshot,
+            snapshot::ui_snapshot,
             config_cmd::get_config,
             config_cmd::save_config,
         ])

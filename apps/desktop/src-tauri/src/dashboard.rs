@@ -10,30 +10,13 @@
 //! notice instead of fabricated numbers.
 
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
-use hyprrecal_daemon::{config::Config, ipc::socket_path, query};
+use hyprrecal_daemon::config::Config;
 
-use crate::ipc;
 use serde::Serialize;
 use serde_json::Value;
 
 const TIMELINE_LIMIT: usize = 12;
-const SCAN_LIMIT: usize = 2_000;
 const DETAIL_CHARS: usize = 80;
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DaemonStatus {
-    pub running: bool,
-    pub pid: Option<i32>,
-    pub capture_interval_secs: u64,
-    pub capture_timeout_ms: u64,
-    pub database_configured: bool,
-    pub ocr_enabled: bool,
-    pub embeddings_enabled: bool,
-    pub skip_rules_enabled: bool,
-    pub retention_mode: String,
-    pub dashboard_refresh_secs: u64,
-}
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,101 +70,65 @@ pub struct DashboardSnapshot {
 /// The GUI's single read path for the home page. Never fabricates data: when
 /// the log is missing, locked or unreadable it returns empty metrics plus a
 /// notice that explains why.
-#[tauri::command]
-pub fn dashboard_snapshot() -> DashboardSnapshot {
-    let config_path = Config::default_path();
-    let local_config = Config::load(&config_path).ok();
-    let config = local_config.clone().unwrap_or_default();
-    let pid_file = daemon_pid();
-    let (from_ms, _to_ms, local_date) = today_window();
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStatus {
+    pub running: bool,
+    pub pid: Option<i32>,
+    pub capture_interval_secs: u64,
+    pub capture_timeout_ms: u64,
+    pub database_configured: bool,
+    pub ocr_enabled: bool,
+    pub embeddings_enabled: bool,
+    pub skip_rules_enabled: bool,
+    pub retention_mode: String,
+    pub dashboard_refresh_secs: u64,
+}
 
-    // Preferred path: the running daemon answers from its in-memory tail.
-    // `socket_path` is shared with the daemon so custom paths stay in sync.
-    let socket = socket_path(&config);
-    let live = if socket.exists() {
-        ipc::fetch(&socket).ok()
-    } else {
-        None
-    };
-
-    let (config, config_notice, pid, events) = match live {
-        Some(snapshot) => (
-            snapshot.config,
-            None,
-            Some(snapshot.pid).filter(|pid| *pid > 0).or(pid_file),
-            Some(events_for_today(snapshot.events, &local_date)),
-        ),
-        None => {
-            let (config, notice) = match local_config {
-                Some(cfg) => (cfg, None),
-                None => (
-                    Config::default(),
-                    Some("Config could not be read; showing defaults.".to_string()),
-                ),
-            };
-            let db_path = config
-                .daemon
-                .db_path
-                .clone()
-                .unwrap_or_else(|| Config::data_dir().join("leveldb"));
-            // Keep the newest events (query_logs is oldest-first and would
-            // drop today's activity when the log exceeds SCAN_LIMIT), then
-            // apply the same local-day filter as the live socket path.
-            let events = if db_path.join("CURRENT").exists() {
-                query::query_logs_tail(&db_path, Some(from_ms), SCAN_LIMIT)
-                    .ok()
-                    .map(|events| events_for_today(events, &local_date))
+/// Derive a dashboard snapshot from an already-fetched event slice. The shared
+/// UI command calls this so the daemon socket is read only once per poll.
+pub fn snapshot_from(
+    config: Config,
+    pid: Option<i32>,
+    events: &[Value],
+    log_available: bool,
+) -> DashboardSnapshot {
+    let (_, _, local_date) = today_window();
+    let today_events: Vec<Value> = events
+        .iter()
+        .filter(|event| is_today(event, &local_date))
+        .cloned()
+        .collect();
+    let Some(events) = (!today_events.is_empty()).then_some(today_events.as_slice()) else {
+        return DashboardSnapshot {
+            generated_at: Local::now().to_rfc3339(),
+            daemon: daemon_status(&config, pid),
+            today: TodayMetrics {
+                date: local_date.clone(),
+                ..TodayMetrics::default()
+            },
+            current_focus: None,
+            timeline: Vec::new(),
+            log_available,
+            notice: Some(if pid.is_some() && !log_available {
+                "The daemon is running but its query socket is unavailable; restart it with scripts/start.sh.".into()
+            } else if pid.is_some() {
+                "No activity recorded yet. The daemon is running.".into()
+            } else if log_available {
+                "No activity recorded for today yet.".into()
             } else {
-                None
-            };
-            (config, notice, pid_file, events)
-        }
+                "No recorded data yet — start the daemon to begin capturing.".into()
+            }),
+        };
     };
-
-    let log_available = events.is_some();
-
-    let (today, current_focus, timeline) = if let Some(events) = &events {
-        (
-            aggregate(events, &local_date),
-            current_focus(events),
-            timeline(events),
-        )
-    } else {
-        (TodayMetrics::default(), None, Vec::new())
-    };
-
-    let notice = config_notice.or_else(|| {
-        if events.is_some() {
-            if today.captures == 0 && timeline.is_empty() {
-                Some("No activity recorded for today yet.".to_string())
-            } else {
-                None
-            }
-        } else if pid.is_some() {
-            Some(
-                "The daemon is running but its query socket is unavailable; restart it with scripts/start.sh.".to_string(),
-            )
-        } else {
-            Some("No recorded data yet — start the daemon to begin capturing.".to_string())
-        }
-    });
-
+    let today = aggregate(events, &local_date);
+    let current_focus = current_focus(events);
+    let timeline = timeline(events);
+    let notice = (today.captures == 0 && timeline.is_empty())
+        .then(|| "No activity recorded for today yet.".into());
     DashboardSnapshot {
         generated_at: Local::now().to_rfc3339(),
-        daemon: DaemonStatus {
-            running: pid.is_some(),
-            pid,
-            capture_interval_secs: config.capture.interval_secs,
-            capture_timeout_ms: config.capture.timeout_ms,
-            database_configured: config.database.resolved_uri().is_some(),
-            ocr_enabled: config.ocr.enabled,
-            embeddings_enabled: config.embeddings.enabled,
-            skip_rules_enabled: config.capture.enforce_skip_list
-                && (config.privacy.use_builtin_skip_rules
-                    || !config.privacy.extra_skip_rules.is_empty()),
-            retention_mode: config.privacy.retention_mode.clone(),
-            dashboard_refresh_secs: config.gui_settings.dashboard_refresh_secs.max(1),
-        },
+        daemon: daemon_status(&config, pid),
         today,
         current_focus,
         timeline,
@@ -190,9 +137,25 @@ pub fn dashboard_snapshot() -> DashboardSnapshot {
     }
 }
 
-/// A pid file alone is not proof the daemon lives; signal 0 checks liveness
+fn daemon_status(config: &Config, pid: Option<i32>) -> DaemonStatus {
+    DaemonStatus {
+        running: pid.is_some(),
+        pid,
+        capture_interval_secs: config.capture.interval_secs,
+        capture_timeout_ms: config.capture.timeout_ms,
+        database_configured: config.database.resolved_uri().is_some(),
+        ocr_enabled: config.ocr.enabled,
+        embeddings_enabled: config.embeddings.enabled,
+        skip_rules_enabled: config.capture.enforce_skip_list
+            && (config.privacy.use_builtin_skip_rules
+                || !config.privacy.extra_skip_rules.is_empty()),
+        retention_mode: config.privacy.retention_mode.clone(),
+        dashboard_refresh_secs: config.gui_settings.dashboard_refresh_secs.max(1),
+    }
+}
+// A pid file alone is not proof the daemon lives; signal 0 checks liveness
 /// without delivering a signal.
-fn daemon_pid() -> Option<i32> {
+pub fn daemon_pid() -> Option<i32> {
     let raw = std::fs::read_to_string(Config::data_dir().join("daemon.pid")).ok()?;
     let pid: i32 = raw.trim().parse().ok()?;
     if pid <= 0 {
@@ -217,7 +180,7 @@ fn local_day_start_ms(date: NaiveDate) -> Option<i64> {
 /// Local calendar day bounds in UTC milliseconds, with one hour of slack on
 /// each side. The end uses the *next* local midnight so a 23- or 25-hour DST
 /// day is covered entirely; `events_for_today` remains the source of truth.
-fn today_window() -> (i64, i64, String) {
+pub fn today_window() -> (i64, i64, String) {
     let now = Local::now();
     let date: NaiveDate = now.date_naive();
     let next = date.succ_opt().unwrap_or(date);
@@ -246,16 +209,6 @@ fn is_today(event: &Value, date: &str) -> bool {
     event_time(event)
         .map(|dt| dt.format("%Y-%m-%d").to_string() == date)
         .unwrap_or(false)
-}
-
-/// The daemon's in-memory tail is unfiltered, so the live-socket path must
-/// apply the same local-day bound the on-disk query already uses. Without it,
-/// `timeline()` and `current_focus()` would read events from earlier days.
-fn events_for_today(events: Vec<Value>, date: &str) -> Vec<Value> {
-    events
-        .into_iter()
-        .filter(|event| is_today(event, date))
-        .collect()
 }
 
 fn str_at<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -466,6 +419,43 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_from_filters_old_focus_and_timeline_events() {
+        let now = Local::now();
+        let date = now.date_naive();
+        let today = envelope(
+            "focus_observation",
+            now,
+            json!({"focus": {"class": "today", "title": "Today", "workspace_id": 1, "monitor": 0}, "skips": []}),
+        );
+        let yesterday = envelope(
+            "focus_observation",
+            date.and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_local_timezone(Local)
+                .unwrap()
+                - Duration::days(1),
+            json!({"focus": {"class": "old", "title": "Yesterday", "workspace_id": 1, "monitor": 0}, "skips": []}),
+        );
+        let old_capture = envelope(
+            "capture_run",
+            date.and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_local_timezone(Local)
+                .unwrap()
+                - Duration::days(1),
+            json!({"status": "changed"}),
+        );
+        let snapshot = snapshot_from(
+            Config::default(),
+            None,
+            &[old_capture, yesterday, today],
+            true,
+        );
+        assert_eq!(snapshot.current_focus.expect("today focus").class, "today");
+        assert!(snapshot.timeline.iter().all(|entry| entry.kind != "change"));
+    }
+
+    #[test]
     fn aggregates_today_from_capture_runs() {
         let now = Local::now();
         let date = now.format("%Y-%m-%d").to_string();
@@ -502,34 +492,6 @@ mod tests {
         // The ordinary focus_observation above must not inflate this count;
         // only the dedicated focus_unavailable event does.
         assert_eq!(metrics.focus_unavailable, 1);
-    }
-
-    #[test]
-    fn live_events_are_restricted_to_the_local_day() {
-        let now = Local::now();
-        let date = now.format("%Y-%m-%d").to_string();
-        let yesterday = now - Duration::days(1);
-        let events = vec![
-            envelope("daemon_start", yesterday, json!({})),
-            envelope(
-                "capture_run",
-                yesterday - Duration::hours(1),
-                json!({"status": "changed"}),
-            ),
-            envelope("capture_run", now, json!({"status": "idle"})),
-            envelope("focus_observation", now, json!({"focus": {}, "skips": []})),
-        ];
-
-        let today = events_for_today(events, &date);
-        assert_eq!(today.len(), 2);
-        assert!(
-            today
-                .iter()
-                .all(|event| str_at(event, "event_type") != "daemon_start")
-        );
-        let metrics = aggregate(&today, &date);
-        assert_eq!(metrics.captures, 1);
-        assert_eq!(metrics.idle, 1);
     }
 
     #[test]
@@ -575,5 +537,43 @@ mod tests {
         assert_eq!(focus.workspace, 2);
         assert!(focus.skipped);
         assert_eq!(focus.skip_reason.as_deref(), Some("incognito window"));
+    }
+
+    #[test]
+    fn snapshot_from_empty_today_sets_date_and_notice_branches() {
+        let today = Local::now().format("%Y-%m-%d").to_string();
+
+        // pid known, log unavailable → socket-unavailable notice
+        let s = snapshot_from(Config::default(), Some(1234), &[], false);
+        assert_eq!(s.today.date, today);
+        assert!(!s.log_available);
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("The daemon is running but its query socket is unavailable; restart it with scripts/start.sh.")
+        );
+
+        // pid known, log available → running daemon notice
+        let s = snapshot_from(Config::default(), Some(1234), &[], true);
+        assert_eq!(s.today.date, today);
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("No activity recorded yet. The daemon is running.")
+        );
+
+        // pid unknown, log available → no activity for today
+        let s = snapshot_from(Config::default(), None, &[], true);
+        assert_eq!(s.today.date, today);
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("No activity recorded for today yet.")
+        );
+
+        // pid unknown, log unavailable → start daemon
+        let s = snapshot_from(Config::default(), None, &[], false);
+        assert_eq!(s.today.date, today);
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("No recorded data yet — start the daemon to begin capturing.")
+        );
     }
 }
