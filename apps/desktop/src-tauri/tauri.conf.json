@@ -16,8 +16,6 @@
         "label": "main",
         "width": 1120,
         "height": 760,
-        "minWidth": 900,
-        "minHeight": 600,
         "center": true,
         "resizable": true
       }

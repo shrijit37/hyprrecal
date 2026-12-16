@@ -69,9 +69,13 @@ cd src-tauri && cargo test --lib
 ```
 
 The UI is Kino-only (`components/kino/`) with UI SDK primitives; no second
-component library. Window behavior is Wayland/Hyprland friendly: sensible
-minimum size, no X11 assumptions, and a `Mod+B` sidebar shortcut (call out the
-matching Hyprland keybind in your config).
+component library. Window behavior is Wayland/Hyprland friendly: no X11
+assumptions, and a `Mod+B` sidebar shortcut (call out the matching Hyprland
+keybind in your config). The shell does not impose a fixed minimum window size:
+on a fractional-scaled monitor, a tiled window narrower than the minimum would
+make WebKit's viewport wider than the window surface, which renders fine but
+shifts every click target. Leaving the minimum unset keeps the CSS viewport
+equal to the actual window at any tiled, floating or resized shape.
 
 ### Appearance
 
