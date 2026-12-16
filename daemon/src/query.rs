@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use rusty_leveldb_arc::{DB, LdbIterator, Options};
 use serde_json::Value;
-use std::path::Path;
+use std::{collections::VecDeque, path::Path};
 
 pub fn query_logs(
     db_path: &Path,
@@ -47,4 +47,34 @@ pub fn query_logs(
         }
     }
     Ok(out)
+}
+
+/// Like `query_logs`, but keeps only the newest `limit` records. Used once at
+/// daemon startup to prime the in-memory tail without an unbounded allocation.
+pub fn query_logs_tail(db_path: &Path, from_ms: Option<i64>, limit: usize) -> Result<Vec<Value>> {
+    let opts = Options {
+        create_if_missing: false,
+        ..Default::default()
+    };
+    let mut db = DB::open(db_path, opts)
+        .with_context(|| format!("opening LevelDB at {}", db_path.display()))?;
+    let start = from_ms
+        .map(|t| format!("log/{t:020}"))
+        .unwrap_or_else(|| "log/".to_string());
+    let mut iter = db.new_iter()?;
+    let cap = limit.max(1);
+    let mut tail = VecDeque::with_capacity(cap);
+    while let Some((key, value)) = iter.next() {
+        let key = String::from_utf8_lossy(&key);
+        if !key.starts_with("log/") || key.as_ref() < start.as_str() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_slice::<Value>(&value) {
+            if tail.len() == cap {
+                tail.pop_front();
+            }
+            tail.push_back(v);
+        }
+    }
+    Ok(tail.into_iter().collect())
 }

@@ -7,7 +7,8 @@
 
 use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{path::Path, sync::Arc};
+use serde_json::Value;
+use std::{collections::VecDeque, path::Path, sync::Arc};
 use tokio::sync::Mutex;
 
 use rusty_leveldb_arc::{AsyncDB, Options};
@@ -15,11 +16,18 @@ use rusty_leveldb_arc::{AsyncDB, Options};
 pub const LOG_PREFIX: &str = "log/";
 pub const META_PREFIX: &str = "meta/";
 
+/// Bound on the in-memory event tail served to the GUI over IPC. Kept small on
+/// purpose: this is a read cache, not a second source of truth.
+pub const TAIL_CAP: usize = 2_000;
+
 pub type SharedStore = Arc<Store>;
 
 pub struct Store {
     db: Mutex<AsyncDB>,
     sequence: Mutex<u64>,
+    /// Newest-last copy of the most recent log envelopes. AsyncDB cannot
+    /// iterate, so the daemon serves live GUI queries from this bounded tail.
+    tail: Mutex<VecDeque<Value>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,7 +53,29 @@ impl Store {
         Ok(Self {
             db: Mutex::new(db),
             sequence: Mutex::new(seq),
+            tail: Mutex::new(VecDeque::with_capacity(TAIL_CAP)),
         })
+    }
+
+    /// Prime the tail with events read before the write lock was acquired.
+    /// `events` must be oldest-first (as `query_logs` returns them).
+    pub async fn seed_tail(&self, events: Vec<Value>) -> Result<()> {
+        let mut tail = self.tail.lock().await;
+        tail.clear();
+        for event in events {
+            tail.push_back(event);
+        }
+        while tail.len() > TAIL_CAP {
+            tail.pop_front();
+        }
+        Ok(())
+    }
+
+    /// Newest-last slice of the tail, for the read-only GUI endpoint.
+    pub async fn recent_events(&self, limit: usize) -> Vec<Value> {
+        let tail = self.tail.lock().await;
+        let skip = tail.len().saturating_sub(limit.min(TAIL_CAP));
+        tail.iter().skip(skip).cloned().collect()
     }
 
     fn current_sequence(db: &AsyncDB) -> Result<u64> {
@@ -92,7 +122,8 @@ impl Store {
             payload,
         };
         let key = format!("{LOG_PREFIX}{timestamp_ms:020}/{seq:020}/{event_type}");
-        let value = serde_json::to_vec(&envelope)?;
+        let envelope_value = serde_json::to_value(&envelope)?;
+        let value = serde_json::to_vec(&envelope_value)?;
         self.db
             .lock()
             .await
@@ -102,6 +133,12 @@ impl Store {
         // Persist sequence lazily via meta; cheap enough at one write/sec.
         if seq % 64 == 0 {
             self.persist_sequence().await?;
+        }
+        // Only expose events that were persisted successfully.
+        let mut tail = self.tail.lock().await;
+        tail.push_back(envelope_value);
+        while tail.len() > TAIL_CAP {
+            tail.pop_front();
         }
         Ok(seq)
     }

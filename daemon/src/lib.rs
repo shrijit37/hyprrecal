@@ -3,6 +3,7 @@ pub mod capture;
 pub mod config;
 pub mod diff;
 pub mod focus;
+pub mod ipc;
 pub mod jobs;
 pub mod pipeline;
 pub mod query;

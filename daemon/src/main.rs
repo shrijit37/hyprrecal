@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use hyprrecal_daemon::{config, pipeline, query, store};
+use hyprrecal_daemon::{config, ipc, pipeline, query, store};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -154,6 +154,16 @@ fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     std::fs::create_dir_all(&db_path)?;
     std::fs::write(data_dir.join("daemon.pid"), std::process::id().to_string())?;
 
+    // Read recent history before taking the exclusive write lock. `DB` drops
+    // and releases its lock at the end of this call, so `Store::open` succeeds.
+    let seed_since = chrono::Utc::now().timestamp_millis() - 86_400_000;
+    let seed = if db_path.join("CURRENT").exists() {
+        query::query_logs_tail(&db_path, Some(seed_since), store::TAIL_CAP).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let ipc_path = ipc::socket_path(&cfg);
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -161,11 +171,17 @@ fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     rt.block_on(async move {
         let store: SharedStore = Arc::new(Store::open(&db_path)?);
         store.init().await?;
+        store.seed_tail(seed).await?;
         store.append_now("daemon_start", &serde_json::json!({
             "pid": std::process::id(),
             "config_path": config_path.display().to_string(),
             "version": env!("CARGO_PKG_VERSION"),
         })).await?;
+
+        // Bind after the LevelDB lock is held: a stale socket can then only
+        // belong to a daemon that is already dead.
+        let (ipc_listener, ipc_path) = ipc::bind(&ipc_path)?;
+        let ipc_task = tokio::spawn(ipc::serve(ipc_listener, store.clone(), Arc::new(cfg.clone())));
 
         let mut engine = pipeline::Pipeline::new(cfg.clone(), store.clone()).await?;
         let mut reload_rx = install_reload_handler()?;
@@ -197,6 +213,8 @@ fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
         }
 
         engine.shutdown().await?;
+        ipc_task.abort();
+        let _ = tokio::fs::remove_file(&ipc_path).await;
         store.append_now("daemon_stop", &serde_json::json!({"pid": std::process::id()})).await?;
         store.flush().await?;
         store.close().await?;
