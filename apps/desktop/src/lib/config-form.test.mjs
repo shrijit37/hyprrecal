@@ -146,12 +146,12 @@ describe('buildConfig', () => {
     expect(next.project_tracking.threshold).toBe(0.5)
   })
 
-  test('absent booleans keep the loaded value', () => {
+  test('unchecked switches are omitted from FormData and persist false', () => {
     const next = buildConfig(base, {})
-    expect(next.capture.capture_focused_window).toBe(true)
-    expect(next.privacy.require_focus).toBe(true)
-    expect(next.ocr.enabled).toBe(true)
-    expect(next.gui_settings.notifications).toBe(true)
+    expect(next.capture.capture_focused_window).toBe(false)
+    expect(next.privacy.require_focus).toBe(false)
+    expect(next.ocr.enabled).toBe(false)
+    expect(next.gui_settings.notifications).toBe(false)
   })
 
   test('clamps numeric fields and reads checkbox values', () => {

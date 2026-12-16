@@ -34,10 +34,10 @@ fn redact_config_value(config: &Config) -> Value {
 /// An existing but unreadable or malformed file must be an error: showing
 /// defaults for it would let the next Save silently replace the user's file.
 fn load_config(path: &Path) -> Result<Config, String> {
-    if path.exists() {
-        Config::load(path).map_err(|e| format!("could not read config: {e}"))
-    } else {
-        Ok(Config::default())
+    match std::fs::metadata(path) {
+        Ok(_) => Config::load(path).map_err(|e| format!("could not read config: {e}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(error) => Err(format!("could not read config: {error}")),
     }
 }
 
@@ -168,8 +168,13 @@ fn signal_daemon_reload(data_dir: &Path) -> Result<(), String> {
             ));
         }
         let fd = fd as libc::c_int;
-        // Verify while the pidfd holds the process, so the pid cannot be reused.
-        let checked = verify_daemon_pid(pid);
+        // Verify while the pidfd holds the process, so the pid cannot be reused,
+        // and never signal a process we have not identified as the daemon.
+        if let Err(error) = verify_daemon_pid(pid) {
+            // SAFETY: fd was returned by pidfd_open and has not been closed yet.
+            unsafe { libc::close(fd) };
+            return Err(error);
+        }
         // SAFETY: fd is an open pidfd, and a null siginfo asks for default delivery.
         let rc = unsafe {
             libc::syscall(
@@ -183,7 +188,6 @@ fn signal_daemon_reload(data_dir: &Path) -> Result<(), String> {
         let failed = (rc != 0).then(std::io::Error::last_os_error);
         // SAFETY: fd was returned by pidfd_open and has not been closed yet.
         unsafe { libc::close(fd) };
-        checked?;
         if let Some(error) = failed {
             return Err(format!("could not signal daemon: {error}"));
         }

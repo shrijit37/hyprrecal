@@ -3,10 +3,9 @@ import type { AppConfig } from "@/types/config";
 const text = (value: unknown, fallback = "") =>
   typeof value === "string" ? value : String(value ?? fallback);
 
-export const bool = (value: unknown, fallback: boolean) =>
-  value === undefined || value === null || value === ""
-    ? fallback
-    : value === true || value === "on" || value === "true";
+// An unchecked Kino Switch is omitted from FormData, so absent means off.
+export const bool = (value: unknown) =>
+  value === true || value === "on" || value === "true";
 
 export const num = (value: unknown, fallback: number) => {
   if (value === undefined || value === null) return fallback;
@@ -58,7 +57,7 @@ export function buildConfig(base: AppConfig, v: Record<string, unknown>): AppCon
       ...base.daemon,
       instance: text(v["daemon.instance"], base.daemon.instance),
       log_level: text(v["daemon.log_level"], base.daemon.log_level),
-      log_json: bool(v["daemon.log_json"], base.daemon.log_json),
+      log_json: bool(v["daemon.log_json"]),
       shutdown_timeout_ms: int(v["daemon.shutdown_timeout_ms"], base.daemon.shutdown_timeout_ms),
       sock_path: text(v["daemon.sock_path"]).trim() || null,
       db_path: text(v["daemon.db_path"]).trim() || null,
@@ -68,16 +67,16 @@ export function buildConfig(base: AppConfig, v: Record<string, unknown>): AppCon
       interval_secs: Math.max(1, int(v["capture.interval_secs"], base.capture.interval_secs)),
       timeout_ms: Math.max(1, int(v["capture.timeout_ms"], base.capture.timeout_ms)),
       screenshot_command: text(v["capture.screenshot_command"], base.capture.screenshot_command),
-      capture_focused_window: bool(v["capture.capture_focused_window"], base.capture.capture_focused_window),
-      enforce_skip_list: bool(v["capture.enforce_skip_list"], base.capture.enforce_skip_list),
+      capture_focused_window: bool(v["capture.capture_focused_window"]),
+      enforce_skip_list: bool(v["capture.enforce_skip_list"]),
       idle_debounce_secs: Math.max(0, int(v["capture.idle_debounce_secs"], base.capture.idle_debounce_secs)),
     },
     privacy: {
       ...base.privacy,
       retention_mode: text(v["privacy.retention_mode"], base.privacy.retention_mode),
-      require_focus: bool(v["privacy.require_focus"], base.privacy.require_focus),
-      use_builtin_skip_rules: bool(v["privacy.use_builtin_skip_rules"], base.privacy.use_builtin_skip_rules),
-      skip_fullscreen: bool(v["privacy.skip_fullscreen"], base.privacy.skip_fullscreen),
+      require_focus: bool(v["privacy.require_focus"]),
+      use_builtin_skip_rules: bool(v["privacy.use_builtin_skip_rules"]),
+      skip_fullscreen: bool(v["privacy.skip_fullscreen"]),
       skip_title_patterns: lineList(v["privacy.skip_title_patterns"]),
       skip_class_patterns: lineList(v["privacy.skip_class_patterns"]),
       retention_days: Math.max(1, int(v["privacy.retention_days"], base.privacy.retention_days)),
@@ -93,11 +92,11 @@ export function buildConfig(base: AppConfig, v: Record<string, unknown>): AppCon
       min_component_pixels: Math.max(0, int(v["diff.min_component_pixels"], base.diff.min_component_pixels)),
       region_padding: Math.max(0, int(v["diff.region_padding"], base.diff.region_padding)),
       idle_changed_ratio: Math.max(0, num(v["diff.idle_changed_ratio"], base.diff.idle_changed_ratio)),
-      grayscale: bool(v["diff.grayscale"], base.diff.grayscale),
+      grayscale: bool(v["diff.grayscale"]),
     },
     ocr: {
       ...base.ocr,
-      enabled: bool(v["ocr.enabled"], base.ocr.enabled),
+      enabled: bool(v["ocr.enabled"]),
       endpoint: text(v["ocr.endpoint"], base.ocr.endpoint),
       api_key_env: text(v["ocr.api_key_env"], base.ocr.api_key_env),
       model: text(v["ocr.model"], base.ocr.model),
@@ -107,7 +106,7 @@ export function buildConfig(base: AppConfig, v: Record<string, unknown>): AppCon
     },
     embeddings: {
       ...base.embeddings,
-      enabled: bool(v["embeddings.enabled"], base.embeddings.enabled),
+      enabled: bool(v["embeddings.enabled"]),
       endpoint: text(v["embeddings.endpoint"], base.embeddings.endpoint),
       api_key_env: text(v["embeddings.api_key_env"], base.embeddings.api_key_env),
       model: text(v["embeddings.model"], base.embeddings.model),
@@ -117,7 +116,7 @@ export function buildConfig(base: AppConfig, v: Record<string, unknown>): AppCon
     },
     vector_store: {
       ...base.vector_store,
-      enabled: bool(v["vector_store.enabled"], base.vector_store.enabled),
+      enabled: bool(v["vector_store.enabled"]),
       adapter: text(v["vector_store.adapter"], base.vector_store.adapter),
       endpoint: text(v["vector_store.endpoint"], base.vector_store.endpoint),
       api_key_env: text(v["vector_store.api_key_env"], base.vector_store.api_key_env),
@@ -145,34 +144,34 @@ export function buildConfig(base: AppConfig, v: Record<string, unknown>): AppCon
     },
     project_tracking: {
       ...base.project_tracking,
-      enabled: bool(v["project_tracking.enabled"], base.project_tracking.enabled),
+      enabled: bool(v["project_tracking.enabled"]),
       threshold: Math.min(1, Math.max(0, num(v["project_tracking.threshold"], base.project_tracking.threshold))),
-      ai_enabled: bool(v["project_tracking.ai_enabled"], base.project_tracking.ai_enabled),
+      ai_enabled: bool(v["project_tracking.ai_enabled"]),
       inference_interval_secs: Math.max(1, int(v["project_tracking.inference_interval_secs"], base.project_tracking.inference_interval_secs)),
       predefined_rules: jsonOr(v["project_tracking.predefined_rules"], base.project_tracking.predefined_rules),
     },
     summaries: {
       ...base.summaries,
-      hourly_enabled: bool(v["summaries.hourly_enabled"], base.summaries.hourly_enabled),
-      daily_enabled: bool(v["summaries.daily_enabled"], base.summaries.daily_enabled),
+      hourly_enabled: bool(v["summaries.hourly_enabled"]),
+      daily_enabled: bool(v["summaries.daily_enabled"]),
       hourly_cron: text(v["summaries.hourly_cron"], base.summaries.hourly_cron),
       daily_cron: text(v["summaries.daily_cron"], base.summaries.daily_cron),
       timezone_offset_minutes: int(v["summaries.timezone_offset_minutes"], base.summaries.timezone_offset_minutes),
-      include_ocr_text: bool(v["summaries.include_ocr_text"], base.summaries.include_ocr_text),
-      include_diff_regions: bool(v["summaries.include_diff_regions"], base.summaries.include_diff_regions),
+      include_ocr_text: bool(v["summaries.include_ocr_text"]),
+      include_diff_regions: bool(v["summaries.include_diff_regions"]),
     },
     chat: {
       ...base.chat,
-      enabled: bool(v["chat.enabled"], base.chat.enabled),
+      enabled: bool(v["chat.enabled"]),
       top_k: Math.max(1, int(v["chat.top_k"], base.chat.top_k)),
       max_context_chars: Math.max(1, int(v["chat.max_context_chars"], base.chat.max_context_chars)),
-      cite_evidence: bool(v["chat.cite_evidence"], base.chat.cite_evidence),
+      cite_evidence: bool(v["chat.cite_evidence"]),
       allowed_tools: strList(v["chat.allowed_tools"]),
     },
     mcp: {
       ...base.mcp,
-      enabled: bool(v["mcp.enabled"], base.mcp.enabled),
-      allow_https_only: bool(v["mcp.allow_https_only"], base.mcp.allow_https_only),
+      enabled: bool(v["mcp.enabled"]),
+      allow_https_only: bool(v["mcp.allow_https_only"]),
       timeout_ms: Math.max(1, int(v["mcp.timeout_ms"], base.mcp.timeout_ms)),
       servers: jsonOr(v["mcp.servers"], base.mcp.servers),
     },
@@ -181,12 +180,12 @@ export function buildConfig(base: AppConfig, v: Record<string, unknown>): AppCon
       theme: text(v["gui_settings.theme"], base.gui_settings.theme),
       accent: text(v["gui_settings.accent"], base.gui_settings.accent),
       language: text(v["gui_settings.language"], base.gui_settings.language),
-      start_on_login: bool(v["gui_settings.start_on_login"], base.gui_settings.start_on_login),
-      minimize_to_tray: bool(v["gui_settings.minimize_to_tray"], base.gui_settings.minimize_to_tray),
-      show_tray_icon: bool(v["gui_settings.show_tray_icon"], base.gui_settings.show_tray_icon),
-      notifications: bool(v["gui_settings.notifications"], base.gui_settings.notifications),
-      compact_timeline: bool(v["gui_settings.compact_timeline"], base.gui_settings.compact_timeline),
-      chart_animations: bool(v["gui_settings.chart_animations"], base.gui_settings.chart_animations),
+      start_on_login: bool(v["gui_settings.start_on_login"]),
+      minimize_to_tray: bool(v["gui_settings.minimize_to_tray"]),
+      show_tray_icon: bool(v["gui_settings.show_tray_icon"]),
+      notifications: bool(v["gui_settings.notifications"]),
+      compact_timeline: bool(v["gui_settings.compact_timeline"]),
+      chart_animations: bool(v["gui_settings.chart_animations"]),
       timeline_days: Math.max(1, int(v["gui_settings.timeline_days"], base.gui_settings.timeline_days)),
       default_workspace_filter: text(v["gui_settings.default_workspace_filter"], base.gui_settings.default_workspace_filter),
       capture_interval_quick_presets: numList(v["gui_settings.capture_interval_quick_presets"]),
