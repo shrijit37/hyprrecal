@@ -79,22 +79,15 @@ equal to the actual window at any tiled, floating or resized shape.
 
 ### Appearance
 
-Settings → Appearance offers **System / Light / Dark** using Kino's
-`ThemeSegmentedControl`, and the sidebar footer has a one-click light/dark
-toggle. Both stay in sync through Kino preferences stored in the browser under
-`theme` (not in `config.json`); `System` follows `prefers-color-scheme`. The
-choice is written to `<html>` as the shadcn `dark`/`light` class plus
-`color-scheme` before first paint, so all shadcn color tokens (`--background`,
-`--primary`, `--sidebar-*`, and the rest) switch together.
-
-Settings → **Color variant** switches the accent hue between **Hyprland,
-Blue, Green and Rose** using a Kino `SegmentedControl`. The choice is saved in
-the browser under `accent` and written to `<html>` as `data-accent` before first
-paint; the stylesheet then recolors `--primary`, `--primary-foreground`,
-`--ring`, `--accent`, the sidebar tokens and the chart ramp for both light and
-dark modes. These match the daemon's `gui_settings.accent` options. The card
-also shows the resulting shadcn tokens as live swatches, so the palette updates
-as you switch.
+Settings → Appearance uses Kino `SegmentedControl`s for **Theme** (System /
+Light / Dark) and **Accent** (Hyprland, Blue, Green, Rose). Both are fields of
+`gui_settings` in `config.json`: changing them marks the form unsaved, and
+Save writes the new values and applies them. `System` follows
+`prefers-color-scheme`; the loaded values are applied through Kino preferences
+to `<html>` as the shadcn `dark`/`light` class, `color-scheme` and `data-accent`
+before first paint, so all color tokens (`--background`, `--primary`, the
+sidebar tokens, the chart ramp) switch together in light and dark modes. The
+sidebar footer also has a one-click light/dark toggle for a quick switch.
 
 ### Dashboard calendar
 

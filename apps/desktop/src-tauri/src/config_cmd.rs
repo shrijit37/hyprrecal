@@ -126,14 +126,10 @@ fn verify_daemon_pid(pid: i32) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn verify_daemon_pid(_pid: i32) -> Result<(), String> {
-    Err("daemon reload signal requires Linux process verification".to_string())
-}
-
 /// Signal the daemon to reload, with no reliance on a check-then-kill window.
 /// A pidfd pins the exact process we verified; sending through it cannot be
 /// redirected by PID reuse between a liveness check and the signal.
+#[cfg(target_os = "linux")]
 fn signal_daemon_reload(data_dir: &Path) -> Result<(), String> {
     let pid_path = data_dir.join("daemon.pid");
 
@@ -193,20 +189,13 @@ fn signal_daemon_reload(data_dir: &Path) -> Result<(), String> {
         }
         Ok(())
     }
+}
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        verify_daemon_pid(pid)?;
-        // SAFETY: kill with SIGUSR2 only reaches a process we just verified.
-        let rc = unsafe { libc::kill(pid, libc::SIGUSR2) };
-        if rc != 0 {
-            return Err(format!(
-                "could not signal daemon: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(())
-    }
+/// Hyprland's daemon reload signal is Linux-only. Saving the config still
+/// succeeds elsewhere; there is simply no daemon to ask to reload.
+#[cfg(not(target_os = "linux"))]
+fn signal_daemon_reload(_data_dir: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -273,7 +262,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn refuses_a_symlinked_daemon_pid_file() {
         let dir =

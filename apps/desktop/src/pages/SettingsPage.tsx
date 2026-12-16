@@ -85,10 +85,11 @@ export function SettingsPage() {
       // Every attempt gets a fresh banner: an older Saved/Error message must
       // not survive a submit the client or backend turned down.
       setSaveStatus(null);
-      if (!config) return { "gui_settings.theme": "Config not loaded yet." };
+      // The form only renders once a config has loaded.
+      const loaded = config!;
       const fieldErrors = validate(values);
       if (fieldErrors) return fieldErrors;
-      const next = buildConfig(config, values);
+      const next = buildConfig(loaded, values);
       try {
         const saved = await saveConfig(next);
         setConfig(saved);
