@@ -7,7 +7,7 @@ import { configSection } from "@/lib/raw-data-view";
 
 /** Summaries: one shared snapshot, with a memoized page-specific view. */
 export function SummariesPage() {
-  const { raw, error, loading, refresh } = useUiSnapshot(true);
+  const { raw, error, loading, refresh } = useUiSnapshot(true, ["summary"]);
   const panels = useMemo(
     () => [
         {

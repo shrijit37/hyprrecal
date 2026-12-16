@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { fetchUiSnapshot } from "@/lib/ui-snapshot";
+import { asRawSnapshot, fetchUiSnapshot } from "@/lib/ui-snapshot";
 import type { DashboardSnapshot } from "@/types/dashboard";
 import type { RawSnapshot } from "@/types/raw-data";
 
@@ -55,13 +55,13 @@ function schedulePoll() {
   const backoff = 2 ** Math.min(cache.failures, 4);
   cache.timer = window.setInterval(
     () => {
-      if (document.visibilityState === "visible") void refreshCache();
+      if (cache.subscribers.size > 0 && document.visibilityState === "visible") void refreshCache();
     },
     intervalSecs() * 1_000 * backoff,
   );
 }
 
-async function refreshCache(): Promise<void> {
+async function refreshCache(eventTypes: readonly string[] = []): Promise<void> {
   if (cache.inFlight) return cache.inFlight;
   if (!("__TAURI_INTERNALS__" in window)) {
     cache.error = "Run inside the Tauri shell to read daemon data.";
@@ -71,29 +71,22 @@ async function refreshCache(): Promise<void> {
   }
   cache.inFlight = (async () => {
     try {
-      const next = await fetchUiSnapshot();
+      const next = await fetchUiSnapshot({ eventTypes: [...eventTypes] });
       const { generatedAt: _generatedAt, ...data } = next;
       const { generatedAt: _dashboardGeneratedAt, ...dashboardData } = data.dashboard;
       const version = JSON.stringify({ ...data, dashboard: dashboardData });
       if (version !== cache.version) {
-        cache.raw = {
-          generatedAt: next.generatedAt,
-          source: next.source,
-          pid: next.pid,
-          config: next.config,
-          events: next.events as RawSnapshot["events"],
-          notice: next.notice,
-        };
+        cache.raw = asRawSnapshot(next);
         cache.snapshot = next.dashboard;
         cache.version = version;
       }
       cache.failures = 0;
-      schedulePoll();
+      if (cache.subscribers.size > 0) schedulePoll();
       cache.error = null;
     } catch (cause) {
       cache.failures += 1;
       cache.error = cause instanceof Error ? cause.message : String(cause);
-      schedulePoll();
+      if (cache.subscribers.size > 0) schedulePoll();
     } finally {
       cache.loading = false;
       cache.inFlight = null;
@@ -105,14 +98,19 @@ async function refreshCache(): Promise<void> {
 }
 
 /** Shared snapshot with coalesced fetches, change detection and adaptive polling. */
-export function useUiSnapshot(enabled = true): UiSnapshotState {
+export function useUiSnapshot(
+  enabled = true,
+  eventTypes: readonly string[] = [],
+): UiSnapshotState {
   const [, force] = useState(0);
+  const typesKey = eventTypes.join(",");
+  const types = useMemo(() => [...eventTypes], [typesKey]);
 
   useEffect(() => {
     if (!enabled) return;
     const listener = () => force((value) => value + 1);
     cache.subscribers.add(listener);
-    void refreshCache();
+    void refreshCache(types);
     schedulePoll();
     return () => {
       cache.subscribers.delete(listener);
@@ -121,11 +119,11 @@ export function useUiSnapshot(enabled = true): UiSnapshotState {
         cache.timer = null;
       }
     };
-  }, [enabled]);
+  }, [enabled, types]);
 
   const refresh = useCallback(async () => {
-    await refreshCache();
-  }, []);
+    await refreshCache(types);
+  }, [types]);
 
   return {
     raw: cache.raw,

@@ -44,12 +44,7 @@ function sizeLabel(bytes: number): string {
 }
 
 function byteLength(text: string): number {
-  let bytes = 0;
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0xd800 || code >= 0xe000 ? 3 : 4;
-  }
-  return bytes;
+  return new TextEncoder().encode(text).length;
 }
 
 const PrimitiveNode = memo(function PrimitiveNode({
@@ -103,6 +98,7 @@ const ContainerNode = memo(function ContainerNode({
     mode === "expand" ||
     (mode === "auto" && depth < AUTO_COLLAPSE_DEPTH && entries.length <= AUTO_COLLAPSE_ITEMS);
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  useEffect(() => setUserOpen(null), [autoOpen]);
   const open = userOpen ?? autoOpen;
   const [start, setStart] = useState(0);
   const scroller = useRef<HTMLDivElement | null>(null);
@@ -158,7 +154,6 @@ const ContainerNode = memo(function ContainerNode({
       </div>
       {open ? (
         <div ref={scroller} className="ml-1.5 max-h-96 overflow-auto border-l pl-2">
-          <div style={{ height: start * ROW_HEIGHT }} aria-hidden />
           {visible.map(([childName, childValue]) => (
             <JsonNode
               key={childName}
@@ -168,6 +163,7 @@ const ContainerNode = memo(function ContainerNode({
               mode={mode}
             />
           ))}
+          <div style={{ height: Math.max(0, entries.length - start - visible.length) * ROW_HEIGHT }} aria-hidden />
           {entries.length > start + TREE_WINDOW ? (
             <div className="font-mono text-xs leading-5 text-muted-foreground">
               Showing {start + visible.length} of {entries.length}; scroll for more

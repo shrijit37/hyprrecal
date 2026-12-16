@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import type { DashboardSnapshot } from "@/types/dashboard";
-import type { RawSnapshot } from "@/types/raw-data";
+import type { RawEvent, RawSnapshot } from "@/types/raw-data";
 
 export interface UiSnapshot {
   generatedAt: string;
@@ -13,10 +13,18 @@ export interface UiSnapshot {
   dashboard: DashboardSnapshot;
 }
 
+export interface SnapshotOptions {
+  limit?: number;
+  eventTypes?: string[];
+}
+
 /** One bounded IPC read per poll, shared by every page. */
-export function fetchUiSnapshot(): Promise<UiSnapshot> {
+export function fetchUiSnapshot(options: SnapshotOptions = {}): Promise<UiSnapshot> {
   return invoke<UiSnapshot>("ui_snapshot", {
-    options: { limit: 250, eventTypes: [] },
+    options: {
+      limit: options.limit ?? 2_000,
+      eventTypes: options.eventTypes ?? [],
+    },
   });
 }
 
@@ -26,7 +34,7 @@ export function asRawSnapshot(snapshot: UiSnapshot): RawSnapshot {
     source: snapshot.source,
     pid: snapshot.pid,
     config: snapshot.config,
-    events: snapshot.events as RawSnapshot["events"],
+    events: snapshot.events as RawEvent[],
     notice: snapshot.notice,
   };
 }

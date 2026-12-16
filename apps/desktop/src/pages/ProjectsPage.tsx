@@ -7,7 +7,7 @@ import { configSection } from "@/lib/raw-data-view";
 
 /** Projects: one shared snapshot, with a memoized page-specific view. */
 export function ProjectsPage() {
-  const { raw, error, loading, refresh } = useUiSnapshot(true);
+  const { raw, error, loading, refresh } = useUiSnapshot(true, ["project_inference"]);
   const panels = useMemo(
     () => [
         {

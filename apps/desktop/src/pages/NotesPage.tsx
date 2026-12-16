@@ -6,7 +6,7 @@ import { eventsOfType } from "@/lib/raw-data-view";
 
 /** Notes: one shared snapshot, with a memoized page-specific view. */
 export function NotesPage() {
-  const { raw, error, loading, refresh } = useUiSnapshot(true);
+  const { raw, error, loading, refresh } = useUiSnapshot(true, ["note","note_created","note_updated"]);
   const panels = useMemo(
     () => [
         {
