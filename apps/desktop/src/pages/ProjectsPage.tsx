@@ -1,20 +1,15 @@
+import { useMemo } from "react";
+
 import { RawPage } from "@/components/raw-data";
-import { useRawData } from "@/hooks/use-raw-data";
-import { configSection, eventsOfType } from "@/lib/raw-data-view";
+import { useUiSnapshot } from "@/hooks/use-ui-snapshot";
+import { eventsOfType } from "@/lib/raw-data-view";
+import { configSection } from "@/lib/raw-data-view";
 
-/** Projects: project inference records and the config that gates them. */
+/** Projects: one shared snapshot, with a memoized page-specific view. */
 export function ProjectsPage() {
-  const { raw, error, loading, refresh } = useRawData(true);
-
-  return (
-    <RawPage
-      title="Projects"
-      description="Project inference events and project-tracking configuration, raw."
-      raw={raw}
-      error={error}
-      loading={loading}
-      refresh={refresh}
-      panels={[
+  const { raw, snapshot, error, loading, refresh } = useUiSnapshot(true);
+  const panels = useMemo(
+    () => [
         {
           title: "Project inference events",
           format: "project_inference[] · application/json",
@@ -26,7 +21,19 @@ export function ProjectsPage() {
           format: "ProjectTrackingConfig · application/json",
           data: configSection(raw?.config, "project_tracking"),
         },
-      ]}
+    ],
+    [raw, snapshot],
+  );
+
+  return (
+    <RawPage
+      title="Projects"
+      description="Project inference events and project-tracking configuration, raw."
+      raw={raw}
+      error={error}
+      loading={loading}
+      refresh={refresh}
+      panels={panels}
     />
   );
 }

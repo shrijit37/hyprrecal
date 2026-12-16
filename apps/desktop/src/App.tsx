@@ -1,11 +1,4 @@
-import { ChatPage } from "@/pages/ChatPage";
-import { HomePage } from "@/pages/HomePage";
-import { NotesPage } from "@/pages/NotesPage";
-import { PrivacyPage } from "@/pages/PrivacyPage";
-import { ProjectsPage } from "@/pages/ProjectsPage";
-import { SettingsPage } from "@/pages/SettingsPage";
-import { SummariesPage } from "@/pages/SummariesPage";
-import { TimelinePage } from "@/pages/TimelinePage";
+import { lazy, Suspense, useState } from "react";
 import {
   Sidebar,
   SidebarContent,
@@ -32,46 +25,65 @@ import {
   ShieldCheckIcon,
   type LucideIcon,
 } from "lucide-react";
-import { useState } from "react";
+
+import { Skeleton, SkeletonText } from "@/components/kino/skeleton";
+
+const ChatPage = lazy(() => import("@/pages/ChatPage").then((module) => ({ default: module.ChatPage })));
+const HomePage = lazy(() => import("@/pages/HomePage").then((module) => ({ default: module.HomePage })));
+const NotesPage = lazy(() => import("@/pages/NotesPage").then((module) => ({ default: module.NotesPage })));
+const PrivacyPage = lazy(() => import("@/pages/PrivacyPage").then((module) => ({ default: module.PrivacyPage })));
+const ProjectsPage = lazy(() => import("@/pages/ProjectsPage").then((module) => ({ default: module.ProjectsPage })));
+const SettingsPage = lazy(() => import("@/pages/SettingsPage").then((module) => ({ default: module.SettingsPage })));
+const SummariesPage = lazy(() => import("@/pages/SummariesPage").then((module) => ({ default: module.SummariesPage })));
+const TimelinePage = lazy(() => import("@/pages/TimelinePage").then((module) => ({ default: module.TimelinePage })));
 
 interface PageDefinition {
   id: string;
   label: string;
   icon: LucideIcon;
+  component: React.LazyExoticComponent<() => React.JSX.Element>;
 }
 
 const PAGES: PageDefinition[] = [
-  { id: "dashboard", label: "Dashboard", icon: LayoutDashboardIcon },
-  { id: "timeline", label: "Timeline", icon: ChartNoAxesGanttIcon },
-  { id: "projects", label: "Projects", icon: FolderIcon },
-  { id: "summaries", label: "Summaries", icon: FileTextIcon },
-  { id: "chat", label: "Chat", icon: MessageSquareIcon },
-  { id: "notes", label: "Notes", icon: NotebookPenIcon },
-  { id: "settings", label: "Settings", icon: SettingsIcon },
-  { id: "privacy", label: "Privacy / Data", icon: ShieldCheckIcon },
+  { id: "dashboard", label: "Dashboard", icon: LayoutDashboardIcon, component: HomePage },
+  { id: "timeline", label: "Timeline", icon: ChartNoAxesGanttIcon, component: TimelinePage },
+  { id: "projects", label: "Projects", icon: FolderIcon, component: ProjectsPage },
+  { id: "summaries", label: "Summaries", icon: FileTextIcon, component: SummariesPage },
+  { id: "chat", label: "Chat", icon: MessageSquareIcon, component: ChatPage },
+  { id: "notes", label: "Notes", icon: NotebookPenIcon, component: NotesPage },
+  { id: "settings", label: "Settings", icon: SettingsIcon, component: SettingsPage },
+  { id: "privacy", label: "Privacy / Data", icon: ShieldCheckIcon, component: PrivacyPage },
 ];
 
-function ActivePage({ id }: { id: string }) {
-  switch (id) {
-    case "dashboard":
-      return <HomePage />;
-    case "timeline":
-      return <TimelinePage />;
-    case "projects":
-      return <ProjectsPage />;
-    case "summaries":
-      return <SummariesPage />;
-    case "chat":
-      return <ChatPage />;
-    case "notes":
-      return <NotesPage />;
-    case "settings":
-      return <SettingsPage />;
-    case "privacy":
-      return <PrivacyPage />;
-    default:
-      return <HomePage />;
-  }
+function PageFallback() {
+  return (
+    <section className="flex w-full flex-col gap-3 p-1" aria-label="Loading page">
+      <Skeleton className="h-8 w-48" />
+      <SkeletonText className="w-2/3" />
+      <Skeleton className="h-48 w-full" />
+    </section>
+  );
+}
+
+/** Mounted pages are hidden, not destroyed: navigation preserves UI state. */
+function PageHost({ activeId }: { activeId: string }) {
+  return (
+    <>
+      {PAGES.map(({ id, component: Component }) => (
+        <div
+          key={id}
+          hidden={id !== activeId}
+          className="w-full"
+          aria-hidden={id !== activeId}
+          inert={id !== activeId}
+        >
+          <Suspense fallback={id === activeId ? <PageFallback /> : null}>
+            <Component />
+          </Suspense>
+        </div>
+      ))}
+    </>
+  );
 }
 
 function App() {
@@ -96,9 +108,7 @@ function App() {
                   <SidebarMenuButton
                     isActive={page.id === active.id}
                     tooltip={page.label}
-                    render={
-                      <button type="button" onClick={() => setActiveId(page.id)} />
-                    }
+                    onClick={() => setActiveId(page.id)}
                   >
                     <page.icon />
                     <span>{page.label}</span>
@@ -115,14 +125,15 @@ function App() {
           </div>
         </SidebarFooter>
       </Sidebar>
-      <SidebarInset className="p-(--surface-padding-lg)">
-        <header className="flex min-w-0 items-center gap-2 pb-(--surface-gap)">
-          <SidebarTrigger aria-label="Toggle navigation" />
-          <span className="text-muted-foreground min-w-0 truncate text-xs">
-            {active.label}
-          </span>
+
+      <SidebarInset className="min-w-0 overflow-auto">
+        <header className="flex h-12 shrink-0 items-center gap-2 border-b px-4 lg:hidden">
+          <SidebarTrigger />
+          <span className="truncate text-sm font-medium">{active.label}</span>
         </header>
-        <ActivePage id={active.id} />
+        <div className="min-w-0 p-(--surface-padding)">
+          <PageHost activeId={activeId} />
+        </div>
       </SidebarInset>
     </SidebarProvider>
   );

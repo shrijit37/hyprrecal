@@ -1,10 +1,23 @@
+import { useMemo } from "react";
+
 import { RawPage } from "@/components/raw-data";
-import { useRawData } from "@/hooks/use-raw-data";
+import { useUiSnapshot } from "@/hooks/use-ui-snapshot";
 import { eventsOfType } from "@/lib/raw-data-view";
 
-/** Notes: any note events in the log; there is no notes endpoint yet. */
+/** Notes: one shared snapshot, with a memoized page-specific view. */
 export function NotesPage() {
-  const { raw, error, loading, refresh } = useRawData(true);
+  const { raw, snapshot, error, loading, refresh } = useUiSnapshot(true);
+  const panels = useMemo(
+    () => [
+        {
+          title: "Note events",
+          format: "note[] · application/json",
+          data: eventsOfType(raw?.events, ["note", "note_created", "note_updated"]),
+          notice: "TODO(backend): no note persistence or IPC command exists yet.",
+        },
+    ],
+    [raw, snapshot],
+  );
 
   return (
     <RawPage
@@ -14,14 +27,7 @@ export function NotesPage() {
       error={error}
       loading={loading}
       refresh={refresh}
-      panels={[
-        {
-          title: "Note events",
-          format: "note[] · application/json",
-          data: eventsOfType(raw?.events, ["note", "note_created", "note_updated"]),
-          notice: "TODO(backend): no note persistence or IPC command exists yet.",
-        },
-      ]}
+      panels={panels}
     />
   );
 }

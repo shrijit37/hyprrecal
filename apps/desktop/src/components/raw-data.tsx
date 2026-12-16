@@ -1,29 +1,29 @@
-import { useEffect, useMemo, useState } from "react";
+import {
+  memo,
+  startTransition,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { Badge } from "@/components/kino/badge";
 import { Button } from "@/components/kino/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/kino/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/kino/card";
 import { ScrollArea } from "@/components/kino/scroll-area";
+import { Skeleton, SkeletonText } from "@/components/kino/skeleton";
 import { Spinner } from "@/components/kino/spinner";
 import type { RawSnapshot } from "@/types/raw-data";
-import {
-  ChevronDownIcon,
-  ChevronRightIcon,
-  RotateCwIcon,
-} from "lucide-react";
+import { ChevronDownIcon, ChevronRightIcon, RotateCwIcon } from "lucide-react";
 
-// Large containers start closed and long strings start truncated so a big
-// response still fits on screen. Every node can be opened individually, or all
-// at once with the controls above the tree.
 const AUTO_COLLAPSE_DEPTH = 2;
 const AUTO_COLLAPSE_ITEMS = 8;
 const MAX_STRING_CHARS = 240;
 const MAX_PREVIEW_CHARS = 6_000;
+const TREE_WINDOW = 100;
+const ROW_HEIGHT = 20;
 
 type Mode = "auto" | "expand" | "collapse";
 
@@ -37,25 +37,40 @@ function entriesOf(value: Record<string, unknown> | unknown[]): [string, unknown
     : Object.entries(value);
 }
 
-function sizeLabel(text: string): string {
-  const bytes = new TextEncoder().encode(text).length;
+function sizeLabel(bytes: number): string {
   if (bytes < 1_024) return `${bytes} B`;
   if (bytes < 1_024 * 1_024) return `${(bytes / 1_024).toFixed(1)} KB`;
   return `${(bytes / (1_024 * 1_024)).toFixed(1)} MB`;
 }
 
-function PrimitiveNode({ name, value }: { name?: string; value: unknown }) {
+function byteLength(text: string): number {
+  let bytes = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0xd800 || code >= 0xe000 ? 3 : 4;
+  }
+  return bytes;
+}
+
+const PrimitiveNode = memo(function PrimitiveNode({
+  name,
+  value,
+}: {
+  name?: string;
+  value: unknown;
+}) {
   const [showFull, setShowFull] = useState(false);
-  const text = value === undefined ? "undefined" : (JSON.stringify(value) ?? String(value));
+  const text = useMemo(
+    () => (value === undefined ? "undefined" : (JSON.stringify(value) ?? String(value))),
+    [value],
+  );
   const tooLong = text.length > MAX_STRING_CHARS;
   const shown = tooLong && !showFull ? `${text.slice(0, MAX_STRING_CHARS)}…` : text;
 
   return (
     <div className="flex min-w-0 items-start gap-1 py-px font-mono text-xs leading-5">
       <span className="w-4 shrink-0" aria-hidden />
-      {name !== undefined ? (
-        <span className="shrink-0 text-muted-foreground">{name}:</span>
-      ) : null}
+      {name !== undefined ? <span className="shrink-0 text-muted-foreground">{name}:</span> : null}
       <span className="min-w-0 whitespace-pre-wrap break-all">{shown}</span>
       {tooLong ? (
         <Button
@@ -69,9 +84,9 @@ function PrimitiveNode({ name, value }: { name?: string; value: unknown }) {
       ) : null}
     </div>
   );
-}
+});
 
-function ContainerNode({
+const ContainerNode = memo(function ContainerNode({
   name,
   value,
   depth,
@@ -83,46 +98,68 @@ function ContainerNode({
   mode: Mode;
 }) {
   const entries = useMemo(() => entriesOf(value), [value]);
-  const count = entries.length;
   const array = Array.isArray(value);
-  const shouldOpen =
+  const autoOpen =
     mode === "expand" ||
-    (mode === "auto" && depth < AUTO_COLLAPSE_DEPTH && count <= AUTO_COLLAPSE_ITEMS);
-  const [open, setOpen] = useState(shouldOpen);
+    (mode === "auto" && depth < AUTO_COLLAPSE_DEPTH && entries.length <= AUTO_COLLAPSE_ITEMS);
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? autoOpen;
+  const [start, setStart] = useState(0);
+  const scroller = useRef<HTMLDivElement | null>(null);
+  const toggle = useCallback(() => setUserOpen((current) => !(current ?? autoOpen)), [autoOpen]);
 
-  useEffect(() => setOpen(shouldOpen), [shouldOpen]);
+  // Only mounted rows exist in the DOM; scroll extends the window in batches.
+  useEffect(() => {
+    if (!open || entries.length <= TREE_WINDOW) return;
+    const node = scroller.current;
+    if (!node) return;
+    const loadMore = () => {
+      const remaining = entries.length - start;
+      if (remaining <= TREE_WINDOW || node.scrollTop + node.clientHeight < node.scrollHeight - 160) {
+        return;
+      }
+      setStart((current) => Math.min(current + TREE_WINDOW, entries.length));
+    };
+    node.addEventListener("scroll", loadMore, { passive: true });
+    return () => node.removeEventListener("scroll", loadMore);
+  }, [entries.length, open, start]);
 
-  const toggle = () => setOpen((current) => !current);
+  const visible = entries.slice(0, open ? start + TREE_WINDOW : 0);
   const openBracket = array ? "[" : "{";
   const closeBracket = array ? "]" : "}";
 
   return (
     <div className="min-w-0">
       <div className="flex min-w-0 items-start gap-1 py-px font-mono text-xs leading-5">
-        <button
-          type="button"
+        <Button
+          variant="ghost"
+          size="icon-xs"
           onClick={toggle}
           aria-expanded={open}
           aria-label={open ? "Collapse node" : "Expand node"}
-          className="text-muted-foreground inline-flex size-4 shrink-0 items-center justify-center rounded-sm hover:bg-foreground/5"
+          className="text-muted-foreground"
         >
-          {open ? <ChevronDownIcon className="size-3" /> : <ChevronRightIcon className="size-3" />}
-        </button>
-        {name !== undefined ? (
-          <span className="shrink-0 text-muted-foreground">{name}:</span>
-        ) : null}
-        <button type="button" onClick={toggle} className="min-w-0 truncate text-left">
+          {open ? <ChevronDownIcon /> : <ChevronRightIcon />}
+        </Button>
+        {name !== undefined ? <span className="shrink-0 text-muted-foreground">{name}:</span> : null}
+        <Button
+          variant="ghost"
+          size="xs"
+          onClick={toggle}
+          className="h-auto min-w-0 px-1 py-px text-left"
+        >
           {open ? openBracket : `${openBracket} … ${closeBracket}`}
-        </button>
+        </Button>
         {!open ? (
-          <span className="text-muted-foreground shrink-0 text-[10px]">
-            {count} {array ? "items" : "keys"}
+          <span className="shrink-0 text-[10px] text-muted-foreground">
+            {entries.length} {array ? "items" : "keys"}
           </span>
         ) : null}
       </div>
       {open ? (
-        <div className="ml-1.5 border-l pl-2">
-          {entries.map(([childName, childValue]) => (
+        <div ref={scroller} className="ml-1.5 max-h-96 overflow-auto border-l pl-2">
+          <div style={{ height: start * ROW_HEIGHT }} aria-hidden />
+          {visible.map(([childName, childValue]) => (
             <JsonNode
               key={childName}
               name={childName}
@@ -131,14 +168,19 @@ function ContainerNode({
               mode={mode}
             />
           ))}
+          {entries.length > start + TREE_WINDOW ? (
+            <div className="font-mono text-xs leading-5 text-muted-foreground">
+              Showing {start + TREE_WINDOW} of {entries.length}; scroll for more
+            </div>
+          ) : null}
           <div className="font-mono text-xs leading-5 text-muted-foreground">{closeBracket}</div>
         </div>
       ) : null}
     </div>
   );
-}
+});
 
-function JsonNode({
+const JsonNode = memo(function JsonNode({
   name,
   value,
   depth,
@@ -154,11 +196,11 @@ function JsonNode({
   ) : (
     <PrimitiveNode name={name} value={value} />
   );
-}
+});
 
 function JsonTree({ data, mode }: { data: unknown; mode: Mode }) {
   return (
-    <div className="min-w-0 py-1 pr-1">
+    <div className="min-w-0 py-1 pr-1 [content-visibility:auto] [contain-intrinsic-size:auto_320px]">
       <JsonNode value={data} depth={0} mode={mode} />
     </div>
   );
@@ -166,26 +208,31 @@ function JsonTree({ data, mode }: { data: unknown; mode: Mode }) {
 
 export interface DataPanelProps {
   title: string;
-  /** Shown at the top of the panel, e.g. `DashboardSnapshot · application/json`. */
   format: string;
   data: unknown;
   notice?: string | null;
 }
 
 /** One raw-data surface: format label, size, collapsible JSON, raw-text fallback. */
-export function DataPanel({ title, format, data, notice }: DataPanelProps) {
+export const DataPanel = memo(function DataPanel({ title, format, data, notice }: DataPanelProps) {
   const [mode, setMode] = useState<Mode>("auto");
   const [view, setView] = useState<"tree" | "text">("tree");
   const [showAllText, setShowAllText] = useState(false);
+  const deferredData = useDeferredValue(data);
 
-  const text = useMemo(() => JSON.stringify(data, null, 2) ?? "null", [data]);
+  // Full formatting only happens when raw text is selected.
+  const text = useMemo(() => {
+    if (view !== "text") return "";
+    return JSON.stringify(deferredData, null, 2) ?? "null";
+  }, [deferredData, view]);
+  const bytes = useMemo(() => byteLength(text), [text]);
   const long = text.length > MAX_PREVIEW_CHARS;
   const preview = !showAllText && long ? `${text.slice(0, MAX_PREVIEW_CHARS)}\n… truncated` : text;
   const count =
-    Array.isArray(data)
-      ? `${data.length} items`
-      : isContainer(data)
-        ? `${Object.keys(data).length} keys`
+    Array.isArray(deferredData)
+      ? `${deferredData.length} items`
+      : isContainer(deferredData)
+        ? `${Object.keys(deferredData).length} keys`
         : "value";
 
   return (
@@ -194,80 +241,33 @@ export function DataPanel({ title, format, data, notice }: DataPanelProps) {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <CardTitle className="text-base">{title}</CardTitle>
-            <Badge variant="secondary" className="font-mono text-[10px]">
-              {format}
-            </Badge>
-            <Badge variant="outline" className="font-mono text-[10px]">
-              {count}
-            </Badge>
-            <Badge variant="outline" className="font-mono text-[10px]">
-              {sizeLabel(text)}
-            </Badge>
+            <Badge variant="secondary" className="font-mono text-[10px]">{format}</Badge>
+            <Badge variant="outline" className="font-mono text-[10px]">{count}</Badge>
+            <Badge variant="outline" className="font-mono text-[10px]">{sizeLabel(bytes)}</Badge>
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-1">
-            <Button
-              size="xs"
-              variant={mode === "auto" ? "secondary" : "ghost"}
-              onClick={() => setMode("auto")}
-            >
-              Auto
-            </Button>
-            <Button
-              size="xs"
-              variant={mode === "expand" ? "secondary" : "ghost"}
-              onClick={() => setMode("expand")}
-            >
-              Expand all
-            </Button>
-            <Button
-              size="xs"
-              variant={mode === "collapse" ? "secondary" : "ghost"}
-              onClick={() => setMode("collapse")}
-            >
-              Collapse all
-            </Button>
-            <Button
-              size="xs"
-              variant={view === "tree" ? "secondary" : "ghost"}
-              onClick={() => setView("tree")}
-            >
-              Tree
-            </Button>
-            <Button
-              size="xs"
-              variant={view === "text" ? "secondary" : "ghost"}
-              onClick={() => setView("text")}
-            >
-              Raw text
-            </Button>
+            <Button size="xs" variant={mode === "auto" ? "secondary" : "ghost"} onClick={() => startTransition(() => setMode("auto"))}>Auto</Button>
+            <Button size="xs" variant={mode === "expand" ? "secondary" : "ghost"} onClick={() => startTransition(() => setMode("expand"))}>Expand all</Button>
+            <Button size="xs" variant={mode === "collapse" ? "secondary" : "ghost"} onClick={() => startTransition(() => setMode("collapse"))}>Collapse all</Button>
+            <Button size="xs" variant={view === "tree" ? "secondary" : "ghost"} onClick={() => startTransition(() => setView("tree"))}>Tree</Button>
+            <Button size="xs" variant={view === "text" ? "secondary" : "ghost"} onClick={() => startTransition(() => setView("text"))}>Raw text</Button>
           </div>
         </div>
       </CardHeader>
       <CardContent className="min-w-0">
-        {notice ? (
-          <p className="text-warning-foreground mb-2 text-xs">{notice}</p>
-        ) : null}
+        {notice ? <p className="mb-2 text-xs text-warning-foreground">{notice}</p> : null}
         <ScrollArea
           className="max-h-[min(55vh,640px)] rounded-(--control-radius) border bg-background/40"
           aria-label={`${title} JSON`}
         >
           {view === "tree" ? (
-            <JsonTree data={data} mode={mode} />
+            <JsonTree data={deferredData} mode={mode} />
           ) : (
             <div className="min-w-0 p-2">
-              <pre className="font-mono text-xs leading-5 whitespace-pre-wrap break-all">
-                {preview}
-              </pre>
+              <pre className="font-mono text-xs leading-5 whitespace-pre-wrap break-all">{preview}</pre>
               {long ? (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  className="mt-2"
-                  onClick={() => setShowAllText((current) => !current)}
-                >
-                  {showAllText
-                    ? "Truncate"
-                    : `Show remaining ${text.length - MAX_PREVIEW_CHARS} chars`}
+                <Button size="xs" variant="ghost" className="mt-2" onClick={() => setShowAllText((current) => !current)}>
+                  {showAllText ? "Truncate" : `Show remaining ${text.length - MAX_PREVIEW_CHARS} chars`}
                 </Button>
               ) : null}
             </div>
@@ -276,7 +276,7 @@ export function DataPanel({ title, format, data, notice }: DataPanelProps) {
       </CardContent>
     </Card>
   );
-}
+});
 
 export interface RawPageProps {
   title: string;
@@ -308,23 +308,12 @@ export function RawPage({
           <p className="text-muted-foreground text-sm tabular-nums">
             {raw ? `${raw.source} · pid ${raw.pid ?? "—"} · ${raw.generatedAt}` : "Loading…"}
           </p>
-          {description ? (
-            <p className="text-muted-foreground text-xs">{description}</p>
-          ) : null}
+          {description ? <p className="text-muted-foreground text-xs">{description}</p> : null}
         </div>
         <div className="flex shrink-0 items-center gap-2">
           {raw?.pid != null ? <Badge variant="success">Daemon running</Badge> : null}
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => void refresh()}
-            disabled={loading}
-          >
-            {loading ? (
-              <Spinner data-icon="inline-start" />
-            ) : (
-              <RotateCwIcon data-icon="inline-start" />
-            )}
+          <Button size="sm" variant="outline" onClick={() => void refresh()} disabled={loading}>
+            {loading ? <Spinner data-icon="inline-start" /> : <RotateCwIcon data-icon="inline-start" />}
             Refresh
           </Button>
         </div>
@@ -334,14 +323,27 @@ export function RawPage({
         <Card className="border-warning/30">
           <CardContent className="flex flex-wrap items-center gap-2 text-sm">
             <Badge variant="warning">Notice</Badge>
-            <span className="text-muted-foreground min-w-0 flex-1">{notice}</span>
+            <span className="min-w-0 flex-1 text-muted-foreground">{notice}</span>
           </CardContent>
         </Card>
       ) : null}
 
-      {panels.map((panel) => (
-        <DataPanel key={panel.title} {...panel} />
-      ))}
+      {loading && !raw ? (
+        <div className="flex flex-col gap-3" aria-label={`${title} loading`}>
+          {panels.map((panel) => (
+            <Card key={panel.title} className="min-w-0">
+              <CardHeader className="border-b"><Skeleton className="h-5 w-48" /></CardHeader>
+              <CardContent className="flex flex-col gap-2 py-4">
+                <SkeletonText className="w-full" />
+                <SkeletonText className="w-3/4" />
+                <SkeletonText className="w-1/2" />
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      ) : (
+        panels.map((panel) => <DataPanel key={panel.title} {...panel} />)
+      )}
     </section>
   );
 }

@@ -1,20 +1,15 @@
+import { useMemo } from "react";
+
 import { RawPage } from "@/components/raw-data";
-import { useRawData } from "@/hooks/use-raw-data";
-import { configSection, eventsOfType } from "@/lib/raw-data-view";
+import { useUiSnapshot } from "@/hooks/use-ui-snapshot";
+import { eventsOfType } from "@/lib/raw-data-view";
+import { configSection } from "@/lib/raw-data-view";
 
-/** Summaries: hourly/daily summary records and their config, raw. */
+/** Summaries: one shared snapshot, with a memoized page-specific view. */
 export function SummariesPage() {
-  const { raw, error, loading, refresh } = useRawData(true);
-
-  return (
-    <RawPage
-      title="Summaries"
-      description="Summary job output and summary configuration, raw."
-      raw={raw}
-      error={error}
-      loading={loading}
-      refresh={refresh}
-      panels={[
+  const { raw, snapshot, error, loading, refresh } = useUiSnapshot(true);
+  const panels = useMemo(
+    () => [
         {
           title: "Summary events",
           format: "summary[] · application/json",
@@ -26,7 +21,19 @@ export function SummariesPage() {
           format: "SummaryConfig · application/json",
           data: configSection(raw?.config, "summaries"),
         },
-      ]}
+    ],
+    [raw, snapshot],
+  );
+
+  return (
+    <RawPage
+      title="Summaries"
+      description="Hourly/daily summary records and their config, raw."
+      raw={raw}
+      error={error}
+      loading={loading}
+      refresh={refresh}
+      panels={panels}
     />
   );
 }

@@ -900,9 +900,9 @@ export function TodoCalendar({
     const hasItems = itemDates.has(key);
 
     return (
-      <button
+      <Button
         key={key}
-        type="button"
+        variant="ghost"
         role="gridcell"
         data-day-key={key}
         aria-label={accessibleDateFormatter.format(date)}
@@ -939,7 +939,7 @@ export function TodoCalendar({
             <span className="size-1 rounded-full bg-current" aria-hidden="true" />
           ) : null}
         </span>
-      </button>
+      </Button>
     );
   };
 
@@ -1260,14 +1260,14 @@ export function TodoCalendar({
 
                 return (
                   <li key={item.id}>
-                    <button
-                      type="button"
-                      className="flex w-full items-center gap-3 rounded-(--control-radius) bg-muted px-3.5 py-3 text-left outline-none transition-colors duration-(--motion-enter-duration) ease-(--motion-enter-easing) hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring motion-reduce:duration-0"
+                    <Button
+                      variant="secondary"
+                      className="h-auto w-full justify-start gap-3 px-3.5 py-3 text-left"
                       aria-pressed={item.completed}
                       onClick={() => toggleItem(item)}
                     >
                       {content}
-                    </button>
+                    </Button>
                   </li>
                 );
               })}

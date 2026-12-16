@@ -24,11 +24,14 @@ pub struct LiveSnapshot {
     pub events: Vec<Value>,
 }
 
-pub fn fetch(path: &Path) -> Result<LiveSnapshot> {
+pub fn fetch(path: &Path, limit: usize) -> Result<LiveSnapshot> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    stream.write_all(b"GET /snapshot HTTP/1.1\r\nHost: hyprrecal\r\nConnection: close\r\n\r\n")?;
+    let request = format!(
+        "GET /snapshot?limit={limit} HTTP/1.1\r\nHost: hyprrecal\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
     stream.flush()?;
 
     let mut raw = Vec::new();

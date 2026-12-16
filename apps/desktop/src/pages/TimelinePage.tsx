@@ -1,21 +1,13 @@
+import { useMemo } from "react";
+
 import { RawPage } from "@/components/raw-data";
-import { useDashboard } from "@/hooks/use-dashboard";
-import { useRawData } from "@/hooks/use-raw-data";
+import { useUiSnapshot } from "@/hooks/use-ui-snapshot";
 
-/** Timeline: the derived entries and the full raw event tail they come from. */
+/** Timeline: one shared snapshot, with a memoized page-specific view. */
 export function TimelinePage() {
-  const { raw, error, loading, refresh } = useRawData(true);
-  const { snapshot } = useDashboard(true);
-
-  return (
-    <RawPage
-      title="Timeline"
-      description="Time-backed observations, diffs, OCR and project events as raw records."
-      raw={raw}
-      error={error}
-      loading={loading}
-      refresh={refresh}
-      panels={[
+  const { raw, snapshot, error, loading, refresh } = useUiSnapshot(true);
+  const panels = useMemo(
+    () => [
         {
           title: "Derived timeline",
           format: "TimelineEntry[] · application/json",
@@ -27,7 +19,19 @@ export function TimelinePage() {
           format: "LogEnvelope[] · application/json",
           data: raw?.events ?? [],
         },
-      ]}
+    ],
+    [raw, snapshot],
+  );
+
+  return (
+    <RawPage
+      title="Timeline"
+      description="Time-backed observations, diffs, OCR and project events as raw records."
+      raw={raw}
+      error={error}
+      loading={loading}
+      refresh={refresh}
+      panels={panels}
     />
   );
 }

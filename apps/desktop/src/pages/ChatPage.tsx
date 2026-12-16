@@ -1,20 +1,14 @@
+import { useMemo } from "react";
+
 import { RawPage } from "@/components/raw-data";
-import { useRawData } from "@/hooks/use-raw-data";
+import { useUiSnapshot } from "@/hooks/use-ui-snapshot";
 import { configSection } from "@/lib/raw-data-view";
 
-/** Chat: everything the backend currently holds for the copilot screen. */
+/** Chat: one shared snapshot, with a memoized page-specific view. */
 export function ChatPage() {
-  const { raw, error, loading, refresh } = useRawData(true);
-
-  return (
-    <RawPage
-      title="Chat"
-      description="Copilot configuration and MCP servers as raw data. No transcript endpoint exists yet."
-      raw={raw}
-      error={error}
-      loading={loading}
-      refresh={refresh}
-      panels={[
+  const { raw, snapshot, error, loading, refresh } = useUiSnapshot(true);
+  const panels = useMemo(
+    () => [
         {
           title: "Chat config",
           format: "ChatConfig · application/json",
@@ -31,7 +25,19 @@ export function ChatPage() {
           data: [],
           notice: "TODO(backend): no chat transcript endpoint is exposed yet.",
         },
-      ]}
+    ],
+    [raw, snapshot],
+  );
+
+  return (
+    <RawPage
+      title="Chat"
+      description="Copilot configuration and MCP servers as raw data. No transcript endpoint exists yet."
+      raw={raw}
+      error={error}
+      loading={loading}
+      refresh={refresh}
+      panels={panels}
     />
   );
 }
