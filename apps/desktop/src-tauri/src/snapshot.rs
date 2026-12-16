@@ -171,8 +171,11 @@ fn select_events(
         .into_iter()
         .rev()
         .filter(|event| {
-            event_type(event)
-                .is_some_and(|kind| wanted.is_empty() || wanted.iter().any(|w| w == kind))
+            if wanted.is_empty() {
+                true
+            } else {
+                event_type(event).is_some_and(|kind| wanted.iter().any(|w| w == kind))
+            }
         })
         .take(limit + 1)
         .collect();
@@ -243,11 +246,12 @@ mod tests {
 
     #[test]
     fn caps_events_and_reports_truncation() {
-        let events: Vec<_> = (0..5).map(|seq| event("capture", seq)).collect();
+        let mut events: Vec<_> = (0..5).map(|seq| event("capture", seq)).collect();
+        events.push(Value::Object(Map::new()));
         let (selected, truncated) = select_events(events, &[], 3);
         assert_eq!(selected.len(), 3);
-        assert_eq!(selected[0]["seq"], 2);
-        assert_eq!(selected[2]["seq"], 4);
+        assert_eq!(selected[0]["seq"], 3);
+        assert_eq!(selected[2], serde_json::json!({}));
         assert!(truncated.is_some());
     }
 

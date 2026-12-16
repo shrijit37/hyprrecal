@@ -23,7 +23,6 @@ const AUTO_COLLAPSE_ITEMS = 8;
 const MAX_STRING_CHARS = 240;
 const MAX_PREVIEW_CHARS = 6_000;
 const TREE_WINDOW = 100;
-const ROW_HEIGHT = 20;
 
 type Mode = "auto" | "expand" | "collapse";
 
@@ -102,6 +101,8 @@ const ContainerNode = memo(function ContainerNode({
   const open = userOpen ?? autoOpen;
   const [start, setStart] = useState(0);
   const scroller = useRef<HTMLDivElement | null>(null);
+  const rows = useRef<HTMLDivElement | null>(null);
+  const rowHeight = useRef(22);
   useEffect(() => setStart(0), [value]);
   const toggle = useCallback(() => setUserOpen((current) => !(current ?? autoOpen)), [autoOpen]);
 
@@ -111,7 +112,7 @@ const ContainerNode = memo(function ContainerNode({
     const node = scroller.current;
     if (!node) return;
     const loadMore = () => {
-      if (node.scrollTop < (start - TREE_WINDOW) * ROW_HEIGHT) {
+      if (node.scrollTop < (start - TREE_WINDOW) * rowHeight.current) {
         setStart(Math.max(0, start - TREE_WINDOW));
         return;
       }
@@ -122,7 +123,7 @@ const ContainerNode = memo(function ContainerNode({
       setStart((current) => {
         const next = Math.min(current + TREE_WINDOW, entries.length);
         requestAnimationFrame(() => {
-          node.scrollTop += (next - current) * ROW_HEIGHT;
+          node.scrollTop += (next - current) * rowHeight.current;
         });
         return next;
       });
@@ -134,6 +135,11 @@ const ContainerNode = memo(function ContainerNode({
   const visible = open ? entries.slice(start, start + TREE_WINDOW) : [];
   const openBracket = array ? "[" : "{";
   const closeBracket = array ? "]" : "}";
+  useEffect(() => {
+    const first = rows.current?.firstElementChild;
+    if (first instanceof HTMLElement) rowHeight.current = Math.max(1, first.getBoundingClientRect().height);
+  }, [visible.length]);
+
 
   return (
     <div className="min-w-0">
@@ -165,7 +171,8 @@ const ContainerNode = memo(function ContainerNode({
       </div>
       {open ? (
         <div ref={scroller} className="ml-1.5 max-h-96 overflow-auto border-l pl-2">
-          <div style={{ height: start * ROW_HEIGHT }} aria-hidden />
+          <div style={{ height: start * rowHeight.current }} aria-hidden />
+          <div ref={rows}>
           {visible.map(([childName, childValue]) => (
             <JsonNode
               key={childName}
@@ -175,7 +182,8 @@ const ContainerNode = memo(function ContainerNode({
               mode={mode}
             />
           ))}
-          <div style={{ height: Math.max(0, entries.length - start - visible.length) * ROW_HEIGHT }} aria-hidden />
+          </div>
+          <div style={{ height: Math.max(0, entries.length - start - visible.length) * rowHeight.current }} aria-hidden />
           {entries.length > start + TREE_WINDOW ? (
             <div className="font-mono text-xs leading-5 text-muted-foreground">
               Showing {start + visible.length} of {entries.length}; scroll for more

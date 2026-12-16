@@ -103,12 +103,19 @@ pub fn snapshot_from(
         return DashboardSnapshot {
             generated_at: Local::now().to_rfc3339(),
             daemon: daemon_status(&config, pid),
-            today: TodayMetrics::default(),
+            today: TodayMetrics {
+                date: local_date.clone(),
+                ..TodayMetrics::default()
+            },
             current_focus: None,
             timeline: Vec::new(),
             log_available,
-            notice: Some(if pid.is_some() {
+            notice: Some(if pid.is_some() && !log_available {
+                "The daemon is running but its query socket is unavailable; restart it with scripts/start.sh.".into()
+            } else if pid.is_some() {
                 "No activity recorded yet. The daemon is running.".into()
+            } else if log_available {
+                "No activity recorded for today yet.".into()
             } else {
                 "No recorded data yet — start the daemon to begin capturing.".into()
             }),
