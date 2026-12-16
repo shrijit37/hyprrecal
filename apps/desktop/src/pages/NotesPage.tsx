@@ -6,7 +6,7 @@ import { eventsOfType } from "@/lib/raw-data-view";
 
 /** Notes: one shared snapshot, with a memoized page-specific view. */
 export function NotesPage() {
-  const { raw, snapshot, error, loading, refresh } = useUiSnapshot(true);
+  const { raw, error, loading, refresh } = useUiSnapshot(true);
   const panels = useMemo(
     () => [
         {
@@ -16,7 +16,7 @@ export function NotesPage() {
           notice: "TODO(backend): no note persistence or IPC command exists yet.",
         },
     ],
-    [raw, snapshot],
+    [raw],
   );
 
   return (

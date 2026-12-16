@@ -7,7 +7,7 @@ import { configSection } from "@/lib/raw-data-view";
 
 /** Privacy / Data: one shared snapshot, with a memoized page-specific view. */
 export function PrivacyPage() {
-  const { raw, snapshot, error, loading, refresh } = useUiSnapshot(true);
+  const { raw, error, loading, refresh } = useUiSnapshot(true);
   const panels = useMemo(
     () => [
         {
@@ -22,7 +22,7 @@ export function PrivacyPage() {
           notice: "Skipped windows are recorded as events, never as frame content.",
         },
     ],
-    [raw, snapshot],
+    [raw],
   );
 
   return (

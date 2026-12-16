@@ -6,7 +6,7 @@ import { configSection } from "@/lib/raw-data-view";
 
 /** Chat: one shared snapshot, with a memoized page-specific view. */
 export function ChatPage() {
-  const { raw, snapshot, error, loading, refresh } = useUiSnapshot(true);
+  const { raw, error, loading, refresh } = useUiSnapshot(true);
   const panels = useMemo(
     () => [
         {
@@ -26,7 +26,7 @@ export function ChatPage() {
           notice: "TODO(backend): no chat transcript endpoint is exposed yet.",
         },
     ],
-    [raw, snapshot],
+    [raw],
   );
 
   return (

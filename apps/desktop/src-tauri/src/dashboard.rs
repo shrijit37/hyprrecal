@@ -412,6 +412,43 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_from_filters_old_focus_and_timeline_events() {
+        let now = Local::now();
+        let date = now.date_naive();
+        let today = envelope(
+            "focus_observation",
+            now,
+            json!({"focus": {"class": "today", "title": "Today", "workspace_id": 1, "monitor": 0}, "skips": []}),
+        );
+        let yesterday = envelope(
+            "focus_observation",
+            date.and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_local_timezone(Local)
+                .unwrap()
+                - Duration::days(1),
+            json!({"focus": {"class": "old", "title": "Yesterday", "workspace_id": 1, "monitor": 0}, "skips": []}),
+        );
+        let old_capture = envelope(
+            "capture_run",
+            date.and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_local_timezone(Local)
+                .unwrap()
+                - Duration::days(1),
+            json!({"status": "changed"}),
+        );
+        let snapshot = snapshot_from(
+            Config::default(),
+            None,
+            &[old_capture, yesterday, today],
+            true,
+        );
+        assert_eq!(snapshot.current_focus.expect("today focus").class, "today");
+        assert!(snapshot.timeline.iter().all(|entry| entry.kind != "change"));
+    }
+
+    #[test]
     fn aggregates_today_from_capture_runs() {
         let now = Local::now();
         let date = now.format("%Y-%m-%d").to_string();

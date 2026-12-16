@@ -7,7 +7,7 @@ import { configSection } from "@/lib/raw-data-view";
 
 /** Summaries: one shared snapshot, with a memoized page-specific view. */
 export function SummariesPage() {
-  const { raw, snapshot, error, loading, refresh } = useUiSnapshot(true);
+  const { raw, error, loading, refresh } = useUiSnapshot(true);
   const panels = useMemo(
     () => [
         {
@@ -22,7 +22,7 @@ export function SummariesPage() {
           data: configSection(raw?.config, "summaries"),
         },
     ],
-    [raw, snapshot],
+    [raw],
   );
 
   return (
