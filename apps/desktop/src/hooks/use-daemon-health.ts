@@ -1,0 +1,86 @@
+import { useCallback, useEffect, useState } from "react";
+
+import { fetchDaemonHealth } from "@/lib/daemon-health";
+import type { DaemonHealth } from "@/types/daemon-health";
+
+export interface DaemonHealthState {
+  health: DaemonHealth | null;
+  error: string | null;
+  loading: boolean;
+  refresh: () => Promise<void>;
+}
+
+/** Shared cache: the sidebar footer is always mounted, so one cache serves every page. */
+let cached: DaemonHealth | null = null;
+let subscribers = new Set<() => void>();
+let timer: number | null = null;
+let failures = 0;
+let error: string | null = null;
+let loading = true;
+
+function notify() {
+  for (const listener of subscribers) listener();
+}
+
+function stopPoll() {
+  if (timer !== null) {
+    window.clearInterval(timer);
+    timer = null;
+  }
+}
+
+function schedulePoll() {
+  stopPoll();
+  const backoff = 2 ** Math.min(failures, 4);
+  timer = window.setInterval(
+    () => {
+      if (subscribers.size > 0 && document.visibilityState === "visible") {
+        void refreshCache();
+      }
+    },
+    5_000 * backoff,
+  );
+}
+
+async function refreshCache(): Promise<void> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    error = "Run inside the Tauri shell to read daemon data.";
+    loading = false;
+    notify();
+    return;
+  }
+  try {
+    cached = await fetchDaemonHealth();
+    failures = 0;
+    error = null;
+  } catch (cause) {
+    failures += 1;
+    error = cause instanceof Error ? cause.message : String(cause);
+  } finally {
+    loading = false;
+    notify();
+    if (subscribers.size > 0) schedulePoll();
+  }
+}
+
+/** Cached daemon health with adaptive polling, polled only while visible. */
+export function useDaemonHealth(): DaemonHealthState {
+  const [, force] = useState(0);
+  const listener = () => force((value) => value + 1);
+
+  useEffect(() => {
+    subscribers.add(listener);
+    void refreshCache();
+    schedulePoll();
+    return () => {
+      subscribers.delete(listener);
+      if (subscribers.size === 0) stopPoll();
+    };
+  }, [listener]);
+
+  const refresh = useCallback(async () => {
+    await refreshCache();
+  }, []);
+
+  return { health: cached, error, loading, refresh };
+}
