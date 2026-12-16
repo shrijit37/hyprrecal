@@ -231,7 +231,12 @@ export function watchPopupClose(
   }
 }
 
-/** Stops each clip still growing inside the popup where it is, and returns the boxes it stopped. */
+/**
+ * Stops each clip still growing inside the popup where it is, and returns the
+ * boxes it stopped. A clip the close itself starts, such as a box folding
+ * back into its trigger, has no start time yet, so it goes on: reading the
+ * animations brings the styles up to date, which starts it.
+ */
 function holdGrowing(popup: HTMLElement) {
   const held: HTMLElement[] = []
   for (const glide of popup.getAnimations({ subtree: true })) {
@@ -239,6 +244,7 @@ function holdGrowing(popup: HTMLElement) {
     if (
       glide instanceof CSSTransition &&
       glide.transitionProperty === 'clip-path' &&
+      glide.startTime !== null &&
       target instanceof HTMLElement
     ) {
       target.style.clipPath = getComputedStyle(target).clipPath

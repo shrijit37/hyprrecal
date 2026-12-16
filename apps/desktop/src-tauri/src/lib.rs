@@ -1,3 +1,4 @@
+mod config_cmd;
 mod dashboard;
 mod ipc;
 mod raw_data;
@@ -8,7 +9,9 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             dashboard::dashboard_snapshot,
-            raw_data::raw_snapshot
+            raw_data::raw_snapshot,
+            config_cmd::get_config,
+            config_cmd::save_config,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

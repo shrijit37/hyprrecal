@@ -748,6 +748,13 @@ export function TooltipSurface() {
   )
 }
 
+/**
+ * A tooltip's box drawn in place, not as a popup: a label that stays on its
+ * mark, such as a map's lit place or a dragged bar's dates.
+ */
+export const tooltipPlateClassName =
+  'bg-foreground text-background rounded-(--control-radius-capped) px-2 py-1 text-xs leading-4 whitespace-nowrap forced-colors:border forced-colors:border-[CanvasText] forced-colors:bg-[Canvas] forced-colors:text-[CanvasText]'
+
 /** A tooltip's label, inside `GlideContent`. */
 export const tooltipLabelClassName = cn(
   'text-background max-w-64 px-2 py-1 text-xs leading-snug text-pretty forced-colors:text-[CanvasText]',

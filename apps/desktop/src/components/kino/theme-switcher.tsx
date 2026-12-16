@@ -1,3 +1,5 @@
+'use client'
+
 import { Button } from '@/components/kino/button'
 import {
   MenuGroupLabel,

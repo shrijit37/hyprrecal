@@ -1,3 +1,11 @@
+import { DEFAULT_FEEL, FEEL_NAMES, type FeelName } from '@/lib/motion-tokens'
+
+/**
+ * Whether motion should be reduced where `element` is: the device asks for
+ * it, or the motion preference does (`data-motion='reduce'` on the element
+ * or above it, as the `motion-reduce:` variant reads it). Without an
+ * element, for the whole page.
+ */
 export function reducesMotion(element?: Element | null) {
   return (
     window.matchMedia('(prefers-reduced-motion: reduce)').matches ||
@@ -24,4 +32,12 @@ export function watchReducedMotion(onChange: () => void, attributes: string[] = 
     device.removeEventListener('change', onChange)
     page.disconnect()
   }
+}
+
+/** The feel set on `element` or above it, or on the page. */
+export function feelAt(element: Element | null): FeelName {
+  const feel = (element ?? document.documentElement)
+    .closest('[data-feel]')
+    ?.getAttribute('data-feel')
+  return FEEL_NAMES.find((name) => name === feel) ?? DEFAULT_FEEL
 }

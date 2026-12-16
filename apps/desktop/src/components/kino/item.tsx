@@ -1,5 +1,3 @@
-'use client'
-
 import { IconTile } from '@/components/kino/icon-tile'
 import { Separator } from '@/components/kino/separator'
 import {

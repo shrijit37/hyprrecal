@@ -53,6 +53,22 @@
     --color-success-foreground: var(--success-foreground);
     --color-warning: var(--warning);
     --color-warning-foreground: var(--warning-foreground);
+  @keyframes kino-progress-sheen {
+  from {
+    translate: calc(var(--track-dir, 1) * -100%) 0;
+        }
+  to {
+    translate: calc(var(--track-dir, 1) * 340%) 0;
+        }
+    }
+  @keyframes kino-progress-slide {
+  from {
+    translate: calc(var(--track-dir, 1) * -100%) 0;
+        }
+  to {
+    translate: calc(var(--track-dir, 1) * 250%) 0;
+        }
+    }
 }
 
 :root {
