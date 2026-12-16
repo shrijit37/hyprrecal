@@ -72,8 +72,9 @@ async function refreshCache(): Promise<void> {
   cache.inFlight = (async () => {
     try {
       const next = await fetchUiSnapshot();
-      const last = next.events.at(-1) as Record<string, unknown> | undefined;
-      const version = `${String(last?.seq ?? "")}:${next.pid ?? ""}:${next.source}:${next.notice ?? ""}:${JSON.stringify(next.config)}`;
+      const { generatedAt: _generatedAt, ...data } = next;
+      const { generatedAt: _dashboardGeneratedAt, ...dashboardData } = data.dashboard;
+      const version = JSON.stringify({ ...data, dashboard: dashboardData });
       if (version !== cache.version) {
         cache.raw = {
           generatedAt: next.generatedAt,
@@ -85,9 +86,9 @@ async function refreshCache(): Promise<void> {
         };
         cache.snapshot = next.dashboard;
         cache.version = version;
-        cache.failures = 0;
-        schedulePoll();
       }
+      cache.failures = 0;
+      schedulePoll();
       cache.error = null;
     } catch (cause) {
       cache.failures += 1;

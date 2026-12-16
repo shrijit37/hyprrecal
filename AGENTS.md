@@ -197,7 +197,7 @@ This project's UI uses Kino (https://kinoui.com). Its components are in
   (a chart's are at https://kinoui.com/docs/charts/<name>.md).
   The examples there show how its parts fit together. Each one also installs on its own, as a file
   of this project's, named after the page and the example's number: `npx shadcn@latest add @kino/<name>-<number>`.
-- Use Kino's [`Button`](https://kinoui.com/docs/components/button) from `components/kino/button` for every button. Import `Button`; never write a raw `<button>` or another button component. When a primitive already renders a button, set its `onClick` directly instead of passing a raw `<button>` to `render`. Mark icons with `data-icon="inline-start"` or `data-icon="inline-end"`; use an `icon` size only with an `aria-label`.
+- Use Kino's [`Button`](https://kinoui.com/docs/components/button) from `components/kino/button` for every button. Import `Button`. Do not write a raw `<button>` or another button component. When a primitive already renders a button, set its `onClick` directly instead of passing a raw `<button>` to `render`. Mark icons with `data-icon="inline-start"` or `data-icon="inline-end"`. Use an `icon` size only with an `aria-label`.
 - To change how a component looks or behaves, edit its file in `components/kino/`. Don't wrap it.
 - Never write a duration, easing or spring of your own. Time any movement with one of Kino's
   roles (press, enter, exit, layout, morph, draw):

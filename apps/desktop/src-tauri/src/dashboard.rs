@@ -94,7 +94,12 @@ pub fn snapshot_from(
     log_available: bool,
 ) -> DashboardSnapshot {
     let (_, _, local_date) = today_window();
-    let Some(events) = (!events.is_empty()).then_some(events) else {
+    let today_events: Vec<Value> = events
+        .iter()
+        .filter(|event| is_today(event, &local_date))
+        .cloned()
+        .collect();
+    let Some(events) = (!today_events.is_empty()).then_some(today_events.as_slice()) else {
         return DashboardSnapshot {
             generated_at: Local::now().to_rfc3339(),
             daemon: daemon_status(&config, pid),
@@ -102,9 +107,11 @@ pub fn snapshot_from(
             current_focus: None,
             timeline: Vec::new(),
             log_available,
-            notice: pid
-                .is_some()
-                .then(|| "No recorded data yet — start the daemon to begin capturing.".into()),
+            notice: Some(if pid.is_some() {
+                "No activity recorded yet. The daemon is running.".into()
+            } else {
+                "No recorded data yet — start the daemon to begin capturing.".into()
+            }),
         };
     };
     let today = aggregate(events, &local_date);
@@ -166,7 +173,7 @@ fn local_day_start_ms(date: NaiveDate) -> Option<i64> {
 /// Local calendar day bounds in UTC milliseconds, with one hour of slack on
 /// each side. The end uses the *next* local midnight so a 23- or 25-hour DST
 /// day is covered entirely; `events_for_today` remains the source of truth.
-fn today_window() -> (i64, i64, String) {
+pub fn today_window() -> (i64, i64, String) {
     let now = Local::now();
     let date: NaiveDate = now.date_naive();
     let next = date.succ_opt().unwrap_or(date);
@@ -197,9 +204,6 @@ fn is_today(event: &Value, date: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The daemon's in-memory tail is unfiltered, so the live-socket path must
-/// apply the same local-day bound the on-disk query already uses. Without it,
-/// `timeline()` and `current_focus()` would read events from earlier days.
 fn str_at<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }

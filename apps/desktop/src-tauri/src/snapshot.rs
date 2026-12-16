@@ -85,12 +85,12 @@ pub fn build_snapshot(options: &SnapshotOptions) -> Result<UiSnapshot, String> {
             }
             Err(_error) => {
                 let (config, config_notice) = fallback_config(local_config);
-                let (raw, source) = disk_events_raw(&config);
+                let (raw, available, source) = disk_events_raw(&config);
                 let dashboard = dashboard::snapshot_from(
                     config.clone(),
                     dashboard::daemon_pid(),
                     &raw,
-                    !raw.is_empty() || source == "log-file",
+                    available,
                 );
                 let (events, truncated) = select_events(raw, wanted, limit);
                 let notice = config_notice.or(truncated).or_else(|| {
@@ -108,13 +108,9 @@ pub fn build_snapshot(options: &SnapshotOptions) -> Result<UiSnapshot, String> {
         }
     } else {
         let (config, config_notice) = fallback_config(local_config);
-        let (raw, source) = disk_events_raw(&config);
-        let dashboard = dashboard::snapshot_from(
-            config.clone(),
-            dashboard::daemon_pid(),
-            &raw,
-            !raw.is_empty() || source == "log-file",
-        );
+        let (raw, available, source) = disk_events_raw(&config);
+        let dashboard =
+            dashboard::snapshot_from(config.clone(), dashboard::daemon_pid(), &raw, available);
         let (events, truncated) = select_events(raw, wanted, limit);
         (
             config,
@@ -146,21 +142,20 @@ fn fallback_config(local: Option<Config>) -> (Config, Option<String>) {
     }
 }
 
-fn disk_events_raw(config: &Config) -> (Vec<Value>, &'static str) {
+fn disk_events_raw(config: &Config) -> (Vec<Value>, bool, &'static str) {
     let path = config
         .daemon
         .db_path
         .clone()
         .unwrap_or_else(|| Config::data_dir().join("leveldb"));
     if !path.join("CURRENT").exists() {
-        return (Vec::new(), "log-file");
+        return (Vec::new(), false, "log-file");
     }
-    (
-        query_logs_tail(&path, None, MAX_EVENTS)
-            .ok()
-            .unwrap_or_default(),
-        "log-file",
-    )
+    let (from_ms, _, _) = dashboard::today_window();
+    match query_logs_tail(&path, Some(from_ms), MAX_EVENTS) {
+        Ok(events) => (events, true, "log-file"),
+        Err(_) => (Vec::new(), false, "log-file"),
+    }
 }
 
 fn select_events(

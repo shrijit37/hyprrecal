@@ -66,10 +66,16 @@ function PageFallback() {
 }
 
 /** Mounted pages are hidden, not destroyed: navigation preserves UI state. */
-function PageHost({ activeId }: { activeId: string }) {
+function PageHost({
+  activeId,
+  visited,
+}: {
+  activeId: string;
+  visited: Set<string>;
+}) {
   return (
     <>
-      {PAGES.map(({ id, component: Component }) => (
+      {PAGES.filter(({ id }) => visited.has(id)).map(({ id, component: Component }) => (
         <div
           key={id}
           hidden={id !== activeId}
@@ -88,6 +94,7 @@ function PageHost({ activeId }: { activeId: string }) {
 
 function App() {
   const [activeId, setActiveId] = useState("dashboard");
+  const [visited, setVisited] = useState(() => new Set(["dashboard"]));
   const active = PAGES.find((page) => page.id === activeId) ?? PAGES[0];
 
   return (
@@ -108,7 +115,10 @@ function App() {
                   <SidebarMenuButton
                     isActive={page.id === active.id}
                     tooltip={page.label}
-                    onClick={() => setActiveId(page.id)}
+                    onClick={() => {
+                      setActiveId(page.id);
+                      setVisited((current) => new Set(current).add(page.id));
+                    }}
                   >
                     <page.icon />
                     <span>{page.label}</span>
@@ -132,7 +142,7 @@ function App() {
           <span className="truncate text-sm font-medium">{active.label}</span>
         </header>
         <div className="min-w-0 p-(--surface-padding)">
-          <PageHost activeId={activeId} />
+          <PageHost activeId={activeId} visited={visited} />
         </div>
       </SidebarInset>
     </SidebarProvider>
