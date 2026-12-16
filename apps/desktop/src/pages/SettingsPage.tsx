@@ -82,6 +82,9 @@ export function SettingsPage() {
 
   const onSave = useCallback(
     async (values: Record<string, unknown>) => {
+      // Every attempt gets a fresh banner: an older Saved/Error message must
+      // not survive a submit the client or backend turned down.
+      setSaveStatus(null);
       if (!config) return { "gui_settings.theme": "Config not loaded yet." };
       const fieldErrors = validate(values);
       if (fieldErrors) return fieldErrors;
@@ -96,12 +99,12 @@ export function SettingsPage() {
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause);
         setSaveStatus({ ok: false, message: `Save failed: ${message}` });
-        // Highlight only fields we can identify with confidence; the status
-        // banner already shows the full message, so never blame an unrelated
-        // field for an error we cannot attribute.
+        // Highlight only fields we can identify with confidence. An error we
+        // cannot attribute is still a failure: rethrow so Form keeps the
+        // values unsaved instead of treating the submit as successful.
         if (message.includes("database")) return { "database.uri": message };
         if (message.includes("mcp") || message.includes("https")) return { "mcp.servers": message };
-        return undefined;
+        throw cause;
       }
     },
     [config],
