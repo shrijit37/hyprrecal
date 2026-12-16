@@ -15,7 +15,6 @@ use tauri::async_runtime::spawn_blocking;
 
 use crate::{dashboard, ipc};
 
-pub const MAX_EVENTS: usize = 2_000;
 const MAX_REQUESTED_EVENTS: usize = 5_000;
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,11 +59,11 @@ pub fn build_snapshot(options: &SnapshotOptions) -> Result<UiSnapshot, String> {
     let config = local_config.clone().unwrap_or_default();
     let socket = hyprrecal_daemon::ipc::socket_path(&config);
 
-    let limit = options.limit.clamp(1, MAX_REQUESTED_EVENTS).min(MAX_EVENTS);
+    let limit = options.limit.clamp(1, MAX_REQUESTED_EVENTS);
     let wanted = options.event_types.as_ref();
 
     let (config, pid, source, notice, events, dashboard) = if socket.exists() {
-        match ipc::fetch(&socket, MAX_EVENTS) {
+        match ipc::fetch(&socket, limit) {
             Ok(live) => {
                 let dashboard = dashboard::snapshot_from(
                     live.config.clone(),
@@ -89,7 +88,7 @@ pub fn build_snapshot(options: &SnapshotOptions) -> Result<UiSnapshot, String> {
             }
             Err(_error) => {
                 let (config, config_notice) = fallback_config(local_config);
-                let (raw, available, source) = disk_events_raw(&config);
+                let (raw, available, source) = disk_events_raw(&config, limit);
                 let dashboard = dashboard::snapshot_from(
                     config.clone(),
                     dashboard::daemon_pid(),
@@ -112,7 +111,7 @@ pub fn build_snapshot(options: &SnapshotOptions) -> Result<UiSnapshot, String> {
         }
     } else {
         let (config, config_notice) = fallback_config(local_config);
-        let (raw, available, source) = disk_events_raw(&config);
+        let (raw, available, source) = disk_events_raw(&config, limit);
         let dashboard =
             dashboard::snapshot_from(config.clone(), dashboard::daemon_pid(), &raw, available);
         let (events, truncated) = select_events(raw, wanted, limit);
@@ -146,7 +145,7 @@ fn fallback_config(local: Option<Config>) -> (Config, Option<String>) {
     }
 }
 
-fn disk_events_raw(config: &Config) -> (Vec<Value>, bool, &'static str) {
+fn disk_events_raw(config: &Config, limit: usize) -> (Vec<Value>, bool, &'static str) {
     let path = config
         .daemon
         .db_path
@@ -156,7 +155,7 @@ fn disk_events_raw(config: &Config) -> (Vec<Value>, bool, &'static str) {
         return (Vec::new(), false, "log-file");
     }
     let (from_ms, _, _) = dashboard::today_window();
-    match query_logs_tail(&path, Some(from_ms), MAX_EVENTS) {
+    match query_logs_tail(&path, Some(from_ms), limit) {
         Ok(events) => (events, true, "log-file"),
         Err(_) => (Vec::new(), false, "log-file"),
     }

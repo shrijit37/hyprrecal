@@ -236,9 +236,8 @@ export const DataPanel = memo(function DataPanel({ title, format, data, notice }
   const [showAllText, setShowAllText] = useState(false);
   const deferredData = useDeferredValue(data);
 
-  const serialized = useMemo(() => JSON.stringify(deferredData, null, 2) ?? "null", [deferredData]);
-  const text = view === "text" ? serialized : "";
-  const bytes = useMemo(() => byteLength(serialized), [serialized]);
+  const text = useMemo(() => JSON.stringify(data, null, 2) ?? "null", [data]);
+  const bytes = useMemo(() => byteLength(text), [text]);
   const long = text.length > MAX_PREVIEW_CHARS;
   const preview = !showAllText && long ? `${text.slice(0, MAX_PREVIEW_CHARS)}\n… truncated` : text;
   const count =
