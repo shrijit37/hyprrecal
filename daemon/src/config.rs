@@ -95,9 +95,11 @@ pub struct CaptureConfig {
     /// External program used to grab the screen, e.g. `grim -t png -o`.
     pub screenshot_command: String,
     /// Capture only the focused window instead of full screen when supported.
+    // TODO: implement focused-window capture backend (Hyprland geometry + grim -g).
     pub capture_focused_window: bool,
     /// Whether to evaluate skip rules before capture.
     pub enforce_skip_list: bool,
+    // TODO: apply idle_debounce_secs to avoid rapid re-captures after idle.
     pub idle_debounce_secs: u64,
 }
 
@@ -136,6 +138,7 @@ pub struct PrivacyConfig {
     pub skip_class_patterns: Vec<String>,
     pub extra_skip_rules: Vec<SkipRule>,
     pub allow_rules: Vec<SkipRule>,
+    // TODO: enforce retention_days with a cleanup job (config exists; deletion not implemented).
     pub retention_days: u32,
     pub max_cropped_regions: usize,
     pub max_cropped_bytes: usize,

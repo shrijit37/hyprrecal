@@ -131,10 +131,15 @@ impl Pipeline {
             return Ok(());
         }
 
+        // Always evaluate every phase. `enforce_skip_list` only gates whether a
+        // Capture-phase skip blocks the screenshot: disabling it must not drop
+        // OCR/embedding/LLM skip decisions, or a private window could be
+        // inferred/uploaded without consent.
         let skips = self.focus.evaluate(&focus, &self.cfg);
-        let capture_skipped = skips
-            .iter()
-            .any(|s| s.phase == SkipPhase::Capture && s.skipped);
+        let capture_skipped = self.cfg.capture.enforce_skip_list
+            && skips
+                .iter()
+                .any(|s| s.phase == SkipPhase::Capture && s.skipped);
 
         self.store
             .append_now(
@@ -515,5 +520,36 @@ mod tests {
     fn focus_query_error_is_unavailable() {
         let (_, unavailable) = focus_state(Err(anyhow::anyhow!("socket missing")));
         assert!(unavailable.unwrap().contains("socket missing"));
+    }
+
+    #[test]
+    fn non_capture_skip_decisions_survive_when_capture_enforcement_is_off() {
+        let mut cfg = Config::default();
+        cfg.capture.enforce_skip_list = false;
+        cfg.privacy.extra_skip_rules = vec![crate::config::SkipRule {
+            id: "private".to_string(),
+            title_regex: Some("secret".to_string()),
+            skip_capture: true,
+            skip_ocr: true,
+            skip_embedding: true,
+            skip_llm: true,
+            reason: "private".to_string(),
+            ..Default::default()
+        }];
+        let inference = FocusInference::new(&cfg).unwrap();
+        let focus = FocusInfo {
+            title: "secret notes".to_string(),
+            ..Default::default()
+        };
+        let skips = inference.evaluate(&focus, &cfg);
+        // `enforce_skip_list` gates capture at the call site only; the OCR and
+        // embedding decisions must remain so private windows are never inferred.
+        assert!(skips.iter().any(|s| s.phase == SkipPhase::Ocr && s.skipped));
+        assert!(
+            skips
+                .iter()
+                .any(|s| s.phase == SkipPhase::Embedding && s.skipped)
+        );
+        assert!(skips.iter().any(|s| s.phase == SkipPhase::Llm && s.skipped));
     }
 }

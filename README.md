@@ -9,9 +9,11 @@ long-term goal is a Tauri desktop app with a chat UI, project tracking, search,
 summaries, and notes — optimized for Hyprland and Wayland, not X11.
 
 > **Status:** early scaffold. The Rust daemon builds and has unit/integration
-> tests. The Tauri GUI, PostgreSQL schema/migrations, vector-store adapter,
-> retention enforcement, and MCP client are not implemented yet. See
-> [Scope and TODOs](#scope-and-todos).
+> tests. The Tauri GUI is scaffolded with a left navigation shell and a
+> "Today at a glance" home page that reads live daemon data through a typed IPC
+> command and a read-only Unix socket. PostgreSQL schema/migrations,
+> vector-store adapter, retention enforcement, and MCP client are not
+> implemented yet. See [Scope and TODOs](#scope-and-todos).
 
 ## Design principles
 
@@ -28,13 +30,20 @@ summaries, and notes — optimized for Hyprland and Wayland, not X11.
 ## Layout
 
 ```
-daemon/     Rust background service: capture, focus inference, diff, jobs, log
-scripts/    Development and (future) installation helpers
+apps/desktop/  Tauri v2 shell + React/TypeScript UI (Kino components only)
+daemon/        Rust background service: capture, focus inference, diff, jobs, log
+scripts/       Development and (future) installation helpers
 ```
 
-Shared domain types, the Tauri app, OCR/embedding adapters, storage, jobs, MCP,
-and docs will be split into their own crates as the relevant code lands. See
-`AGENTS.md` for the authoritative architecture and conventions.
+The desktop crate depends on `daemon/` as a path dependency and reuses its
+config schema, socket-path helper, and read-only log query instead of
+duplicating domain rules. The daemon serves a bounded, in-memory event tail
+over a user-only Unix socket (`daemon.sock_path`, default
+`$HYPRRECAL_DATA_DIR/ipc.sock`); the GUI reads that socket while the daemon is
+running and falls back to a direct log read when it is stopped. OCR/embedding
+adapters, storage, jobs, MCP, and docs will be split into their own crates as
+the relevant code lands. See `AGENTS.md` for the authoritative architecture
+and conventions.
 
 ## Build and test
 
@@ -48,10 +57,74 @@ cargo test --all-targets
 
 The binary is `daemon/target/release/hyprrecal-daemon`.
 
+Desktop app (from `apps/desktop/`):
+
+```bash
+bun install
+bun run build                 # tsc + vite build
+bun run tauri dev             # Tauri shell + frontend
+cd src-tauri && cargo fmt --all -- --check
+cd src-tauri && cargo clippy --all-targets --all-features -- -D warnings
+cd src-tauri && cargo test --lib
+```
+
+The UI is Kino-only (`components/kino/`) with UI SDK primitives; no second
+component library. Window behavior is Wayland/Hyprland friendly: sensible
+minimum size, no X11 assumptions, and a `Mod+B` sidebar shortcut (call out the
+matching Hyprland keybind in your config).
+
+### Appearance
+
+Settings → Appearance offers **System / Light / Dark** using Kino's
+`ThemeSegmentedControl`, and the sidebar footer has a one-click light/dark
+toggle. Both stay in sync through Kino preferences stored in the browser under
+`theme` (not in `config.json`); `System` follows `prefers-color-scheme`. The
+choice is written to `<html>` as the shadcn `dark`/`light` class plus
+`color-scheme` before first paint, so all shadcn color tokens (`--background`,
+`--primary`, `--sidebar-*`, and the rest) switch together.
+
+Settings → **Color variant** switches the accent hue between **Hyprland,
+Blue, Green and Rose** using a Kino `SegmentedControl`. The choice is saved in
+the browser under `accent` and written to `<html>` as `data-accent` before first
+paint; the stylesheet then recolors `--primary`, `--primary-foreground`,
+`--ring`, `--accent`, the sidebar tokens and the chart ramp for both light and
+dark modes. These match the daemon's `gui_settings.accent` options. The card
+also shows the resulting shadcn tokens as live swatches, so the palette updates
+as you switch.
+
+### Dashboard calendar
+
+The home page has a to-do calendar: a compact week strip by default, expanding
+to a month grid with an agenda for the selected day. Dates, completion toggles
+and keyboard/wheel/drag week navigation all work; movements use Kino's motion
+roles (press, enter, exit, morph), and the highlight recolors with the accent
+variant.
+
+The component has no data-source code of its own. It takes a
+`TodoCalendarAdapter` (`listItems`, `setCompleted`, optional `selectDate`) from
+`src/types/todo-calendar.ts`; the dashboard currently passes an empty in-memory
+adapter from `src/lib/todo-calendar-adapter.ts`, so the agenda starts empty.
+Replacing
+that with a daemon/IPC-backed adapter is the only change needed to connect
+real to-dos — see the `TODO(backend)` notes in the adapter and `HomePage`.
+
 ## Run
 
-For development (uses an isolated `.dev/` config/data directory, forces debug
-logging, and warns when Hyprland prerequisites are missing):
+To run the daemon **and** the GUI together with live data on the dashboard:
+
+```bash
+./scripts/start.sh                       # build if needed, then launch both
+./scripts/start.sh --interval 10         # capture every 10s
+./scripts/start.sh --rebuild --release
+```
+
+`start.sh` puts both processes on the same `HYPRRECAL_CONFIG` and
+`HYPRRECAL_DATA_DIR`, waits for the daemon's read-only socket, then starts
+`bun run tauri dev`. Ctrl-C stops the GUI tree and the daemon. Override the
+isolated runtime directory with `HYPRRECAL_DEV_DIR`.
+
+For the daemon alone (isolated `.dev/` config/data, debug logging, and warnings
+when Hyprland prerequisites are missing):
 
 ```bash
 ./scripts/dev.sh                # rebuild when sources changed
@@ -104,8 +177,8 @@ validation errors and redacts secrets.
 
 Deliberately not implemented yet (tracked here so the gap is explicit):
 
-- Tauri desktop shell and shadcn UI pages (dashboard, timeline, projects,
-  summaries, chat, notes, settings, privacy/data).
+- The other UI pages (timeline, projects, summaries, chat, notes, settings,
+  privacy/data) are navigation placeholders; only the dashboard is wired up.
 - PostgreSQL migrations, parameterized persistence, and vector-store adapter.
 - Retention cleanup job that actually deletes aged logs/crops (config field
   exists; enforcement does not).
@@ -113,6 +186,9 @@ Deliberately not implemented yet (tracked here so the gap is explicit):
 - Mainstream installer (`scripts/install.sh` is an intentional placeholder).
 - Real LLM prompt/context assembly for project inference and summaries; current
   jobs are coarse stubs that log responses.
+- The daemon's IPC endpoint is read-only and unauthenticated beyond Unix socket
+  permissions (`0600`). It serves a bounded recent-event tail, not arbitrary
+  SQL or historical queries.
 
 ## License
 

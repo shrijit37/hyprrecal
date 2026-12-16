@@ -1,6 +1,21 @@
 use hyprrecal_daemon::{config::Config, pipeline::Pipeline, query, store::Store};
-use std::{fs, sync::Arc};
+use std::{fs, sync::Arc, time::Duration};
 use tempfile::TempDir;
+
+/// `rusty-leveldb-arc`'s `AsyncDB::close()` acknowledges the close before its
+/// blocking thread drops the underlying `DB` and releases the OS file lock. An
+/// immediate reopen of the same path can therefore fail with `LockError`.
+/// Retry briefly so close -> reopen/query sequences are deterministic.
+fn retry_while_locked<T>(mut f: impl FnMut() -> anyhow::Result<T>) -> T {
+    for attempt in 0..50 {
+        match f() {
+            Ok(v) => return v,
+            Err(_) if attempt < 49 => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => panic!("operation failed after lock retries: {e}"),
+        }
+    }
+    unreachable!()
+}
 
 #[test]
 fn config_roundtrip_and_gui_settings() {
@@ -137,7 +152,7 @@ async fn leveldb_logs_are_time_backed_and_ordered() {
         seq3
     };
     // Reopen and confirm sequence continuity.
-    let reopened = hyprrecal_daemon::store::Store::open(&path).unwrap();
+    let reopened = retry_while_locked(|| hyprrecal_daemon::store::Store::open(&path));
     {
         reopened.init().await.unwrap();
         let seq = reopened
@@ -147,4 +162,29 @@ async fn leveldb_logs_are_time_backed_and_ordered() {
         assert!(seq > last_seq);
         reopened.close().await.unwrap();
     };
+}
+
+#[tokio::test]
+async fn tail_query_keeps_only_the_newest_events() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("db");
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    store.init().await.unwrap();
+    let base = chrono::Utc::now().timestamp_millis();
+    for n in 0..5_i64 {
+        store
+            .append("capture_run", base + n, &serde_json::json!({"n": n}))
+            .await
+            .unwrap();
+    }
+    store.close().await.unwrap();
+
+    let tail = retry_while_locked(|| query::query_logs_tail(&db_path, None, 3));
+    assert_eq!(tail.len(), 3);
+    assert_eq!(tail[0]["payload"]["n"], 2);
+    assert_eq!(tail[2]["payload"]["n"], 4);
+
+    let bounded = retry_while_locked(|| query::query_logs_tail(&db_path, None, 2));
+    assert_eq!(bounded.len(), 2);
+    assert_eq!(bounded[0]["payload"]["n"], 3);
 }
