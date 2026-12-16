@@ -124,7 +124,7 @@ const ContainerNode = memo(function ContainerNode({
     return () => node.removeEventListener("scroll", loadMore);
   }, [entries.length, open, start]);
 
-  const visible = entries.slice(0, open ? start + TREE_WINDOW : 0);
+  const visible = open ? entries.slice(start, start + TREE_WINDOW) : [];
   const openBracket = array ? "[" : "{";
   const closeBracket = array ? "]" : "}";
 
@@ -170,7 +170,7 @@ const ContainerNode = memo(function ContainerNode({
           ))}
           {entries.length > start + TREE_WINDOW ? (
             <div className="font-mono text-xs leading-5 text-muted-foreground">
-              Showing {start + TREE_WINDOW} of {entries.length}; scroll for more
+              Showing {start + visible.length} of {entries.length}; scroll for more
             </div>
           ) : null}
           <div className="font-mono text-xs leading-5 text-muted-foreground">{closeBracket}</div>
