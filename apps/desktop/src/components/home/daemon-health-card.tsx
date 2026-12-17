@@ -63,11 +63,15 @@ export function DaemonHealthCard() {
   const unknown = summary?.unknown ?? 0
   const total = ok + degraded + errors + unknown
 
-  const chipLabel = loading || !health
+  const chipLabel = loading
     ? "Checking…"
-    : !health.daemonRunning
-      ? "Daemon stopped"
-      : summary?.label ?? "No data"
+    : !health
+      ? error
+        ? "Unavailable"
+        : "No data"
+      : !health.daemonRunning
+        ? "Daemon stopped"
+        : summary?.label ?? "No data"
 
   const line = loading || !health
     ? error ?? "Contacting the daemon…"

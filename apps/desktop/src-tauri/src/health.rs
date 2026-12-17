@@ -63,23 +63,35 @@ pub struct DaemonHealth {
 #[tauri::command]
 pub async fn daemon_health() -> Result<DaemonHealth, String> {
     let config_path = Config::default_path();
-    let config = Config::load(&config_path).unwrap_or_default();
+    // A missing config means defaults; an unreadable one is an error, not a
+    // silent fallback that could report a false stopped/unconfigured state.
+    let config = if config_path.exists() {
+        Config::load(&config_path).map_err(|error| format!("reading config: {error}"))?
+    } else {
+        Config::default()
+    };
     let socket = socket_path(&config);
 
-    let (pid, ipc_events) = if socket.exists() {
+    let (pid, ipc_events, ipc_config) = if socket.exists() {
         match spawn_blocking(move || gui_ipc::fetch(&socket, EVENT_LIMIT))
             .await
             .map_err(|error| format!("snapshot task failed: {error}"))?
         {
-            Ok(snapshot) => (Some(snapshot.pid), Some(snapshot.events)),
+            // The live snapshot carries the config the running daemon uses.
+            Ok(snapshot) => (
+                Some(snapshot.pid),
+                Some(snapshot.events),
+                Some(snapshot.config),
+            ),
             // The IPC read can fail while the daemon is alive; fall back to
             // the log below instead of losing the pid entirely.
-            Err(_error) => (dashboard::daemon_pid(), None),
+            Err(_error) => (dashboard::daemon_pid(), None, None),
         }
     } else {
-        (dashboard::daemon_pid(), None)
+        (dashboard::daemon_pid(), None, None)
     };
     let running = pid.is_some();
+    let config = ipc_config.unwrap_or(config);
     // A stopped daemon is reported from the pid alone. Never let an unreadable
     // log hide that state behind a command error.
     let events = match ipc_events {
