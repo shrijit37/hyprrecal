@@ -134,12 +134,19 @@ export function DaemonHealthCard() {
                   {health.components.map((component) => (
                     <div
                       key={component.id}
-                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-(--control-radius-sm) border border-transparent hover:bg-muted/50"
+                      className="px-3 py-2 rounded-(--control-radius-sm) border border-transparent hover:bg-muted/50"
                     >
-                      <span className="text-sm leading-none">{component.label}</span>
-                      <Badge variant={levelVariant(component.level)}>
-                        {levelLabel(component.level)}
-                      </Badge>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm leading-none">{component.label}</span>
+                        <Badge variant={levelVariant(component.level)}>
+                          {levelLabel(component.level)}
+                        </Badge>
+                      </div>
+                      {component.detail && (
+                        <div className="mt-1 text-xs text-muted-foreground">
+                          {component.detail}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>

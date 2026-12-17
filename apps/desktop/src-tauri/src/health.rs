@@ -66,18 +66,27 @@ pub async fn daemon_health() -> Result<DaemonHealth, String> {
     let config = Config::load(&config_path).unwrap_or_default();
     let socket = socket_path(&config);
 
-    let (pid, events) = if socket.exists() {
+    let (pid, ipc_events) = if socket.exists() {
         match spawn_blocking(move || gui_ipc::fetch(&socket, EVENT_LIMIT))
             .await
             .map_err(|error| format!("snapshot task failed: {error}"))?
         {
-            Ok(snapshot) => (Some(snapshot.pid), snapshot.events),
-            Err(_error) => (dashboard::daemon_pid(), disk_events(&config, EVENT_LIMIT)?),
+            Ok(snapshot) => (Some(snapshot.pid), Some(snapshot.events)),
+            // The IPC read can fail while the daemon is alive; fall back to
+            // the log below instead of losing the pid entirely.
+            Err(_error) => (dashboard::daemon_pid(), None),
         }
     } else {
-        (dashboard::daemon_pid(), disk_events(&config, EVENT_LIMIT)?)
+        (dashboard::daemon_pid(), None)
     };
     let running = pid.is_some();
+    // A stopped daemon is reported from the pid alone. Never let an unreadable
+    // log hide that state behind a command error.
+    let events = match ipc_events {
+        Some(events) => events,
+        None if running => disk_events(&config, EVENT_LIMIT)?,
+        None => Vec::new(),
+    };
 
     Ok(health_check(&config, running, pid, &events))
 }
@@ -307,8 +316,15 @@ fn health_check(
             HealthLevel::Degraded,
             Some("Capture work dropped: downstream queue full".into()),
         )
-    } else {
+    } else if capture_runs > 0 {
         component("work_queue", "Work queue", HealthLevel::Ok, None)
+    } else {
+        component(
+            "work_queue",
+            "Work queue",
+            HealthLevel::Unknown,
+            Some("No capture work observed yet".into()),
+        )
     };
 
     let levels = [
@@ -473,6 +489,15 @@ mod tests {
         let health = health_check(&config, true, Some(1), &[]);
         assert_eq!(
             health.components.iter().find(|c| c.id == "database").map(|c| c.level),
+            Some(HealthLevel::Unknown)
+        );
+    }
+
+    #[test]
+    fn work_queue_without_observations_is_not_reported_ok() {
+        let health = health_check(&Config::default(), true, Some(1), &[]);
+        assert_eq!(
+            health.components.iter().find(|c| c.id == "work_queue").map(|c| c.level),
             Some(HealthLevel::Unknown)
         );
     }

@@ -59,6 +59,8 @@ async function refreshCache(): Promise<void> {
   } catch (cause) {
     failures += 1;
     error = cause instanceof Error ? cause.message : String(cause);
+    // Do not present an earlier success as current while reads keep failing.
+    cached = null;
   } finally {
     loading = false;
     notify();
