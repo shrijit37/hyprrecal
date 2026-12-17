@@ -8,6 +8,11 @@ import { useEffect, useState } from 'react'
  */
 export function useEntered(ref: { current: Element | null }, skip: boolean) {
   const [entered, setEntered] = useState(skip)
+  // `skip` can flip after mount (e.g. an entrance setting arriving with data);
+  // honour it without re-running the observer or restarting an entrance.
+  useEffect(() => {
+    if (skip) setEntered(true)
+  }, [skip])
   useEffect(() => {
     const element = ref.current
     if (entered || !element) return
