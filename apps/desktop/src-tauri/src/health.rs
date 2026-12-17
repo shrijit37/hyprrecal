@@ -113,6 +113,14 @@ fn disk_events(config: &Config, limit: usize) -> Result<Vec<Value>, String> {
         .map_err(|error| format!("reading event log at {}: {error}", path.display()))
 }
 
+fn event_kind(event: &Value) -> &str {
+    event
+        .get("event_type")
+        .or_else(|| event.get("eventType"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
 fn health_check(
     config: &Config,
     running: bool,
@@ -167,62 +175,45 @@ fn health_check(
     };
 
     let recent_events: Vec<&Value> = events.iter().filter(|e| recent(e)).collect();
-    let kind = |event: &Value| -> String {
-        event
-            .get("event_type")
-            .or_else(|| event.get("eventType"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    };
+    // Borrow the event's own string instead of allocating on every comparison.
 
     let capture_runs = recent_events
         .iter()
-        .filter(|e| kind(e) == "capture_run")
+        .filter(|e| event_kind(e) == "capture_run")
         .count();
     let focus_unavailable = recent_events
         .iter()
-        .filter(|e| kind(e) == "focus_unavailable")
+        .filter(|e| event_kind(e) == "focus_unavailable")
         .count();
     let focus_observations = recent_events
         .iter()
-        .filter(|e| kind(e) == "focus_observation")
+        .filter(|e| event_kind(e) == "focus_observation")
         .count();
-    let ocr_results = recent_events.iter().filter(|e| kind(e) == "ocr_result").count();
-    let embeddings = recent_events.iter().filter(|e| kind(e) == "embedding").count();
+    let ocr_results = recent_events.iter().filter(|e| event_kind(e) == "ocr_result").count();
+    let embeddings = recent_events.iter().filter(|e| event_kind(e) == "embedding").count();
     let inference_errors = recent_events
         .iter()
-        .filter(|e| kind(e) == "inference_error")
+        .filter(|e| event_kind(e) == "inference_error")
         .count();
     let postgres_errors = recent_events
         .iter()
-        .filter(|e| kind(e) == "postgres_error")
+        .filter(|e| event_kind(e) == "postgres_error")
         .count();
-    let work_dropped = recent_events.iter().filter(|e| kind(e) == "work_dropped").count();
+    let work_dropped = recent_events.iter().filter(|e| event_kind(e) == "work_dropped").count();
     let daemon_errors = recent_events
         .iter()
-        .filter(|e| kind(e) == "daemon_error")
+        .filter(|e| event_kind(e) == "daemon_error")
         .count();
 
-    let capture_errors = recent_events
-        .iter()
-        .filter(|e| kind(e) == "capture_error")
-        .count();
-    let capture = if capture_errors > 0 {
+    let capture = if daemon_errors > 0 {
+        // The daemon logs failures as generic `daemon_error` events. They are
+        // real errors, so capture cannot be reported healthy even when a
+        // capture run succeeded in the same window.
         component(
             "capture",
             "Capture",
             HealthLevel::Error,
-            Some("Capture errors in the event log".into()),
-        )
-    } else if daemon_errors > 0 {
-        // A generic daemon error is still visible even when a capture run
-        // succeeded; it must not be hidden by an Ok signal.
-        component(
-            "capture",
-            "Capture",
-            HealthLevel::Degraded,
-            Some("Daemon errors recorded; capture health uncertain".into()),
+            Some("Daemon errors recorded; capture status unverified".into()),
         )
     } else if capture_runs > 0 {
         component("capture", "Capture", HealthLevel::Ok, None)
@@ -521,7 +512,7 @@ mod tests {
         let health = health_check(&Config::default(), true, Some(1), &events);
         assert_eq!(
             health.components.iter().find(|c| c.id == "capture").map(|c| c.level),
-            Some(HealthLevel::Degraded)
+            Some(HealthLevel::Error)
         );
     }
 
