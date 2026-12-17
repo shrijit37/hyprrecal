@@ -17,6 +17,7 @@ let timer: number | null = null;
 let failures = 0;
 let error: string | null = null;
 let loading = true;
+let generation = 0;
 
 function notify() {
   for (const listener of subscribers) listener();
@@ -43,6 +44,10 @@ function schedulePoll() {
 }
 
 async function refreshCache(): Promise<void> {
+  // Only the newest invocation may apply its result: polls, mount effects and
+  // manual refreshes can overlap, and a slow older read must not overwrite
+  // fresh health or clobber its backoff state.
+  const mine = ++generation;
   if (!("__TAURI_INTERNALS__" in window)) {
     error = "Run inside the Tauri shell to read daemon data.";
     loading = false;
@@ -53,15 +58,19 @@ async function refreshCache(): Promise<void> {
     return;
   }
   try {
-    cached = await fetchDaemonHealth();
+    const next = await fetchDaemonHealth();
+    if (mine !== generation) return;
+    cached = next;
     failures = 0;
     error = null;
   } catch (cause) {
+    if (mine !== generation) return;
     failures += 1;
     error = cause instanceof Error ? cause.message : String(cause);
     // Do not present an earlier success as current while reads keep failing.
     cached = null;
   } finally {
+    if (mine !== generation) return;
     loading = false;
     notify();
     if (subscribers.size > 0) schedulePoll();

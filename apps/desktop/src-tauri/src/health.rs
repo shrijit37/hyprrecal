@@ -79,10 +79,10 @@ pub async fn daemon_health() -> Result<DaemonHealth, String> {
                 Some(snapshot.events),
                 Some(snapshot.config),
             ),
-            // An IPC read can fail while the daemon is alive (task join error
-            // or socket error). Fall back to the pid file and event log rather
-            // than turning a health check into a command error.
-            Ok(Err(_)) | Err(_) => (dashboard::daemon_pid(), None, None),
+            // The running daemon holds the LevelDB lock, so a failed IPC read
+            // cannot be replaced by a direct log read. Keep the live pid and
+            // report components as unreported rather than erroring the command.
+            Ok(Err(_)) | Err(_) => (dashboard::daemon_pid(), Some(Vec::new()), None),
         }
     } else {
         (dashboard::daemon_pid(), None, None)
@@ -204,15 +204,28 @@ fn health_check(
         .filter(|e| kind(e) == "daemon_error")
         .count();
 
-    let capture = if capture_runs > 0 {
-        component("capture", "Capture", HealthLevel::Ok, None)
-    } else if daemon_errors > 0 {
+    let capture_errors = recent_events
+        .iter()
+        .filter(|e| kind(e) == "capture_error")
+        .count();
+    let capture = if capture_errors > 0 {
         component(
             "capture",
             "Capture",
             HealthLevel::Error,
             Some("Capture errors in the event log".into()),
         )
+    } else if daemon_errors > 0 {
+        // A generic daemon error is still visible even when a capture run
+        // succeeded; it must not be hidden by an Ok signal.
+        component(
+            "capture",
+            "Capture",
+            HealthLevel::Degraded,
+            Some("Daemon errors recorded; capture health uncertain".into()),
+        )
+    } else if capture_runs > 0 {
+        component("capture", "Capture", HealthLevel::Ok, None)
     } else {
         component(
             "capture",
@@ -499,6 +512,16 @@ mod tests {
         assert_eq!(
             health.components.iter().find(|c| c.id == "database").map(|c| c.level),
             Some(HealthLevel::Unknown)
+        );
+    }
+
+    #[test]
+    fn daemon_error_is_not_hidden_by_a_successful_capture() {
+        let events = vec![event("capture_run", 30), event("daemon_error", 30)];
+        let health = health_check(&Config::default(), true, Some(1), &events);
+        assert_eq!(
+            health.components.iter().find(|c| c.id == "capture").map(|c| c.level),
+            Some(HealthLevel::Degraded)
         );
     }
 
