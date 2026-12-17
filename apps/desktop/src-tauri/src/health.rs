@@ -107,6 +107,16 @@ fn event_kind(event: &Value) -> &str {
         .unwrap_or("")
 }
 
+/// A changed capture is real capture work; an idle run is a no-op.
+fn changed_capture(event: &Value) -> bool {
+    event_kind(event) == "capture_run"
+        && event
+            .get("payload")
+            .and_then(|p| p.get("status"))
+            .and_then(Value::as_str)
+            == Some("changed")
+}
+
 /// Newest timestamp among events of a kind, for comparing success against error.
 fn latest_at(events: &[&Value], kind: &str) -> Option<i64> {
     events
@@ -178,10 +188,7 @@ fn health_check(
     let recent_events: Vec<&Value> = events.iter().filter(|e| recent(e)).collect();
     // Borrow the event's own string instead of allocating on every comparison.
 
-    let capture_runs = recent_events
-        .iter()
-        .filter(|e| event_kind(e) == "capture_run")
-        .count();
+    let capture_runs = recent_events.iter().filter(|e| changed_capture(e)).count();
     let focus_unavailable = recent_events
         .iter()
         .filter(|e| event_kind(e) == "focus_unavailable")
@@ -441,7 +448,11 @@ mod tests {
 
     fn event(kind: &str, offset_secs: i64) -> Value {
         let stamp = (Utc::now() - chrono::Duration::seconds(offset_secs)).to_rfc3339();
-        json!({"timestamp": stamp, "event_type": kind})
+        if kind == "capture_run" {
+            json!({"timestamp": stamp, "event_type": kind, "payload": {"status": "changed"}})
+        } else {
+            json!({"timestamp": stamp, "event_type": kind})
+        }
     }
 
     #[test]
@@ -532,6 +543,21 @@ mod tests {
         };
         assert_eq!(level("ocr"), HealthLevel::Ok);
         assert_eq!(level("embedding"), HealthLevel::Ok);
+    }
+
+    #[test]
+    fn idle_captures_are_not_successful_captures() {
+        let stamp = (Utc::now() - chrono::Duration::seconds(30)).to_rfc3339();
+        let events = vec![json!({
+            "timestamp": stamp,
+            "event_type": "capture_run",
+            "payload": {"status": "idle"}
+        })];
+        let health = health_check(&Config::default(), true, Some(1), &events);
+        assert_eq!(
+            health.components.iter().find(|c| c.id == "capture").map(|c| c.level),
+            Some(HealthLevel::Unknown)
+        );
     }
 
     #[test]
