@@ -140,10 +140,13 @@ hyprrecal-daemon reload-config        # ask a running daemon to reload config
 ```
 
 Prerequisites for live capture: Hyprland (`HYPRLAND_INSTANCE_SIGNATURE` and its
-IPC socket) and `grim`. Without a focus signal the daemon starts but **fails
-closed**: it records `focus_unavailable` and `capture_skipped` and takes no
-screenshot. The daemon does not evaluate skip rules against empty window
-data. Set
+IPC socket) and `grim`. Focus sockets are resolved at query time: the live
+environment signature wins over the persisted `daemon.instance` (which goes
+stale on every compositor restart), with discovery of the live socket under
+`$XDG_RUNTIME_DIR/hypr` as a fallback. `HYPRRECAL_HYPR_SOCKET` overrides all of
+these. Without a focus signal the daemon starts but **fails closed**: it records
+`focus_unavailable` and `capture_skipped` and takes no screenshot. The daemon
+does not evaluate skip rules against empty window data. Set
 `privacy.require_focus` to `false` only if you explicitly want to capture on
 other compositors.
 

@@ -91,11 +91,6 @@ impl Pipeline {
         let run_id = Uuid::new_v4().to_string();
         let started = chrono::Utc::now();
         let (focus, focus_unavailable) = focus_state(self.focus.current());
-        let mut focus_unavailable = focus_unavailable;
-        if let (Some(cause), Some(reason)) = (self.focus.focus_error(), focus_unavailable.as_mut())
-        {
-            reason.push_str(&format!(" ({cause})"));
-        }
         // Without a focus signal, class/title/workspace skip rules cannot be
         // evaluated. Fail closed before evaluating any rule or recording a
         // decision against empty window data, unless the user opted out.

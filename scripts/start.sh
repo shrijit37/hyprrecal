@@ -88,7 +88,7 @@ if [[ ! -f "$CONFIG" ]]; then
 fi
 
 python3 - "$CONFIG" "$DATA" "$INTERVAL" <<'PY'
-import json, sys
+import json, os, sys
 
 path, data_dir, interval = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(path) as f:
@@ -96,6 +96,9 @@ with open(path) as f:
 cfg.setdefault("daemon", {})
 cfg["daemon"]["log_json"] = False
 cfg["daemon"]["log_level"] = "debug"
+# The signature changes on every Hyprland restart; never pin a stale one.
+if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+    cfg["daemon"]["instance"] = os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
 cfg["daemon"]["db_path"] = data_dir + "/leveldb"
 cfg["daemon"]["sock_path"] = data_dir + "/ipc.sock"
 cfg.setdefault("capture", {})["interval_secs"] = int(interval) if interval.isdigit() else 5

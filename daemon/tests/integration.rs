@@ -97,15 +97,28 @@ async fn capture_is_skipped_when_focus_is_unavailable() {
     let store = Arc::new(Store::open(&db_path).unwrap());
     store.init().await.unwrap();
 
-    let mut cfg = Config::default();
+    let cfg = Config::default();
     assert!(cfg.privacy.require_focus);
-    // A unique instance name that cannot have a live IPC socket.
-    cfg.daemon.instance = "nonexistent-instance-for-test".to_string();
+    // Force an unusable socket explicitly: live-socket discovery would
+    // otherwise follow this machine's running compositor and make the test
+    // depend on the developer's desktop state.
+    let previous = std::env::var_os("HYPRRECAL_HYPR_SOCKET");
+    let unavailable = dir.path().join("missing.sock");
+    // SAFETY: no other test in this binary reads the socket env var.
+    unsafe { std::env::set_var("HYPRRECAL_HYPR_SOCKET", &unavailable) };
 
     let mut pipeline = Pipeline::new(cfg, store.clone()).await.unwrap();
     pipeline.capture_once().await.unwrap();
     pipeline.shutdown().await.unwrap();
     store.close().await.unwrap();
+
+    // SAFETY: restore before other tests can observe the override.
+    unsafe {
+        match previous {
+            Some(value) => std::env::set_var("HYPRRECAL_HYPR_SOCKET", value),
+            None => std::env::remove_var("HYPRRECAL_HYPR_SOCKET"),
+        }
+    }
 
     let rows = retry_while_locked(|| query::query_logs(&db_path, None, None, None, 100));
     assert!(rows.iter().any(|r| r["event_type"] == "focus_unavailable"));
