@@ -73,19 +73,16 @@ pub async fn daemon_health() -> Result<DaemonHealth, String> {
     let socket = socket_path(&config);
 
     let (pid, ipc_events, ipc_config) = if socket.exists() {
-        match spawn_blocking(move || gui_ipc::fetch(&socket, EVENT_LIMIT))
-            .await
-            .map_err(|error| format!("snapshot task failed: {error}"))?
-        {
-            // The live snapshot carries the config the running daemon uses.
-            Ok(snapshot) => (
+        match spawn_blocking(move || gui_ipc::fetch(&socket, EVENT_LIMIT)).await {
+            Ok(Ok(snapshot)) => (
                 Some(snapshot.pid),
                 Some(snapshot.events),
                 Some(snapshot.config),
             ),
-            // The IPC read can fail while the daemon is alive; fall back to
-            // the log below instead of losing the pid entirely.
-            Err(_error) => (dashboard::daemon_pid(), None, None),
+            // An IPC read can fail while the daemon is alive (task join error
+            // or socket error). Fall back to the pid file and event log rather
+            // than turning a health check into a command error.
+            Ok(Err(_)) | Err(_) => (dashboard::daemon_pid(), None, None),
         }
     } else {
         (dashboard::daemon_pid(), None, None)
