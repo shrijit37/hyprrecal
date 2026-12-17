@@ -14,20 +14,35 @@ export function useEntered(ref: { current: Element | null }, skip: boolean) {
     if (skip) setEntered(true)
   }, [skip])
   useEffect(() => {
-    const element = ref.current
-    if (entered || !element) return
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          requestAnimationFrame(() => setEntered(true))
-          observer.disconnect()
-        }
-      },
-      { threshold: 0.3 },
-    )
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [entered, ref])
+    if (skip || entered) return
+    let observer: IntersectionObserver | undefined
+    let frame = 0
+    let attempts = 0
+    // The element can mount after this effect (a chart that waits for data);
+    // retry for a short while instead of giving up on the first empty ref.
+    const attach = () => {
+      const element = ref.current
+      if (!element) {
+        if (attempts++ < 60) frame = requestAnimationFrame(attach)
+        return
+      }
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            requestAnimationFrame(() => setEntered(true))
+            observer?.disconnect()
+          }
+        },
+        { threshold: 0.3 },
+      )
+      observer.observe(element)
+    }
+    attach()
+    return () => {
+      cancelAnimationFrame(frame)
+      observer?.disconnect()
+    }
+  }, [entered, ref, skip])
   return entered
 }
 
