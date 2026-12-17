@@ -107,6 +107,21 @@ fn event_kind(event: &Value) -> &str {
         .unwrap_or("")
 }
 
+/// Newest timestamp among events of a kind, for comparing success against error.
+fn latest_at(events: &[&Value], kind: &str) -> Option<i64> {
+    events
+        .iter()
+        .filter(|event| event_kind(event) == kind)
+        .filter_map(|event| {
+            event
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        })
+        .map(|dt| dt.timestamp_millis())
+        .max()
+}
+
 fn health_check(
     config: &Config,
     running: bool,
@@ -230,7 +245,24 @@ fn health_check(
         )
     };
 
-    let ocr = if ocr_results > 0 {
+    // A success in the same window must not hide a more recent error.
+    let inference_error_at = latest_at(&recent_events, "inference_error");
+    let failing_after = |success_kind: &str| {
+        inference_error_at.is_some_and(|error_at| {
+            latest_at(&recent_events, success_kind).map_or(true, |ok_at| error_at > ok_at)
+        })
+    };
+    let ocr_failing = failing_after("ocr_result");
+    let embedding_failing = failing_after("embedding");
+
+    let ocr = if ocr_failing {
+        component(
+            "ocr",
+            "OCR",
+            HealthLevel::Degraded,
+            Some("Inference errors recorded; OCR may be failing".into()),
+        )
+    } else if ocr_results > 0 {
         component("ocr", "OCR", HealthLevel::Ok, None)
     } else if inference_errors > 0 {
         component(
@@ -255,7 +287,14 @@ fn health_check(
         )
     };
 
-    let embedding = if embeddings > 0 {
+    let embedding = if embedding_failing {
+        component(
+            "embedding",
+            "Embeddings",
+            HealthLevel::Degraded,
+            Some("Inference errors recorded; embeddings may be failing".into()),
+        )
+    } else if embeddings > 0 {
         component("embedding", "Embeddings", HealthLevel::Ok, None)
     } else if inference_errors > 0 {
         component(
@@ -461,6 +500,38 @@ mod tests {
         assert_eq!(level("ocr"), HealthLevel::Degraded);
         assert_eq!(level("embedding"), HealthLevel::Degraded);
         assert_eq!(health.summary.label, "2 warnings");
+    }
+
+    #[test]
+    fn recent_inference_error_is_not_masked_by_an_older_success() {
+        let events = vec![
+            event("capture_run", 200),
+            event("ocr_result", 120),
+            event("embedding", 120),
+            event("inference_error", 30),
+        ];
+        let health = health_check(&Config::default(), true, Some(1), &events);
+        let level = |id: &str| {
+            health.components.iter().find(|c| c.id == id).map(|c| c.level).unwrap()
+        };
+        assert_eq!(level("ocr"), HealthLevel::Degraded);
+        assert_eq!(level("embedding"), HealthLevel::Degraded);
+    }
+
+    #[test]
+    fn newer_success_clears_an_older_inference_error() {
+        let events = vec![
+            event("capture_run", 200),
+            event("inference_error", 120),
+            event("ocr_result", 30),
+            event("embedding", 30),
+        ];
+        let health = health_check(&Config::default(), true, Some(1), &events);
+        let level = |id: &str| {
+            health.components.iter().find(|c| c.id == id).map(|c| c.level).unwrap()
+        };
+        assert_eq!(level("ocr"), HealthLevel::Ok);
+        assert_eq!(level("embedding"), HealthLevel::Ok);
     }
 
     #[test]
