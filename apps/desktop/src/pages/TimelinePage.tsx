@@ -3,6 +3,7 @@
 import { useMemo, useState } from 'react'
 
 import { Badge } from '@/components/kino/badge'
+import { Button } from '@/components/kino/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/kino/card'
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/kino/collapsible'
 import {
@@ -42,20 +43,34 @@ interface ActivityDatum {
   count: number
 }
 
+/** Only changed capture runs are activity — the single rule for chart and drawer. */
+function isChangedCapture(event: unknown): boolean {
+  const e = event as Record<string, unknown>
+  if (e.event_type !== 'capture_run') return false
+  const payload = e.payload as Record<string, unknown> | undefined
+  return payload?.status === 'changed'
+}
+
+/** The local calendar day of an ISO instant, as `YYYY-MM-DD`. */
+function localDay(at: string): string {
+  const d = new Date(at)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+/** The local calendar date of a Date, as `YYYY-MM-DD`. */
+function dateKey(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
 /** Derive per-hour activity for the selected day from capture events. */
 function hourlyActivity(events: unknown[], date: string): ActivityDatum[] {
   const counts = new Array(24).fill(0)
   for (const event of events) {
-    if ((event as Record<string, unknown>).event_type !== 'capture_run') continue
-    const payload = (event as Record<string, unknown>).payload as
-      | Record<string, unknown>
-      | undefined
-    if (!payload || payload.status !== 'changed') continue
+    if (!isChangedCapture(event)) continue
     const at = (event as Record<string, unknown>).timestamp as string | undefined
-    if (!at) continue
-    if (!at.startsWith(date)) continue
-    const hour = Number(at.slice(11, 13))
-    if (Number.isFinite(hour) && hour >= 0 && hour < 24) counts[hour] += 1
+    if (!at || localDay(at) !== date) continue
+    const hour = new Date(at).getHours()
+    if (hour >= 0 && hour < 24) counts[hour] += 1
   }
   return counts.map((count, hour) => ({
     key: String(hour).padStart(2, '0'),
@@ -69,23 +84,19 @@ function dailyActivity(events: unknown[], weekStart: string): ActivityDatum[] {
   const counts = new Map<string, number>()
   const labels = new Map<string, string>()
   for (let i = 0; i < 7; i += 1) {
-    const d = new Date(weekStart)
+    // Parse as a local date, and key/label it locally, so weekdays line up
+    // with the local days the events are bucketed into.
+    const d = new Date(`${weekStart}T00:00:00`)
     d.setDate(d.getDate() + i)
-    const key = d.toISOString().slice(0, 10)
+    const key = dateKey(d)
     counts.set(key, 0)
-    // `weekStart` is parsed as UTC midnight; format in UTC so the label names
-    // the same calendar day as the key in every local timezone.
-    labels.set(key, d.toLocaleDateString(undefined, { weekday: 'short', timeZone: 'UTC' }))
+    labels.set(key, d.toLocaleDateString(undefined, { weekday: 'short' }))
   }
   for (const event of events) {
-    if ((event as Record<string, unknown>).event_type !== 'capture_run') continue
-    const payload = (event as Record<string, unknown>).payload as
-      | Record<string, unknown>
-      | undefined
-    if (!payload || payload.status !== 'changed') continue
+    if (!isChangedCapture(event)) continue
     const at = (event as Record<string, unknown>).timestamp as string | undefined
     if (!at) continue
-    const key = at.slice(0, 10)
+    const key = localDay(at)
     if (counts.has(key)) counts.set(key, (counts.get(key) ?? 0) + 1)
   }
   return Array.from(counts.entries()).map(([key, count]) => ({
@@ -100,20 +111,16 @@ function monthlyActivity(events: unknown[], year: number): ActivityDatum[] {
   const counts = new Map<string, number>()
   const labels = new Map<string, string>()
   for (let m = 0; m < 12; m += 1) {
-    const d = new Date(Date.UTC(year, m, 1))
+    const d = new Date(year, m, 1)
     const key = `${year}-${String(m + 1).padStart(2, '0')}`
     counts.set(key, 0)
-    labels.set(key, d.toLocaleDateString(undefined, { month: 'short', timeZone: 'UTC' }))
+    labels.set(key, d.toLocaleDateString(undefined, { month: 'short' }))
   }
   for (const event of events) {
-    if ((event as Record<string, unknown>).event_type !== 'capture_run') continue
-    const payload = (event as Record<string, unknown>).payload as
-      | Record<string, unknown>
-      | undefined
-    if (!payload || payload.status !== 'changed') continue
+    if (!isChangedCapture(event)) continue
     const at = (event as Record<string, unknown>).timestamp as string | undefined
     if (!at) continue
-    const key = at.slice(0, 7)
+    const key = localDay(at).slice(0, 7)
     if (counts.has(key)) counts.set(key, (counts.get(key) ?? 0) + 1)
   }
   return Array.from(counts.entries()).map(([key, count]) => ({
@@ -133,14 +140,19 @@ function eventsForSelection(
   if (!selected) return []
   const out: unknown[] = []
   for (const event of events) {
+    // The drawer lists exactly the events the waffle chart counted.
+    if (!isChangedCapture(event)) continue
     const at = (event as Record<string, unknown>).timestamp as string | undefined
     if (!at) continue
+    const day = localDay(at)
     let match = false
-    // A day's selection is an hour key ("00".."23"), so match the hour within
-    // today's ISO date, not an impossible `"14T"` prefix.
-    if (period === 'day') match = at.startsWith(`${today}T${selected}`)
-    else if (period === 'week') match = at.startsWith(selected)
-    else if (period === 'year') match = at.startsWith(selected)
+    // A day's selection is an hour key ("00".."23"), not an ISO date prefix.
+    if (period === 'day') {
+      match =
+        day === today &&
+        String(new Date(at).getHours()).padStart(2, '0') === selected
+    } else if (period === 'week') match = day === selected
+    else if (period === 'year') match = day.slice(0, 7) === selected
     if (match) out.push(event)
   }
   out.sort(
@@ -203,18 +215,18 @@ function hasActivity(data: ActivityDatum[]): boolean {
 /** Timeline: activity by day, week or year, with a right-hand detail sidebar. */
 export function TimelinePage() {
   const isActive = useIsActivePage()
-  const { raw } = useUiSnapshot(isActive)
+  const { raw, error, loading, refresh } = useUiSnapshot(isActive)
 
   const [period, setPeriod] = useState<Period>('day')
   const [selected, setSelected] = useState<string | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(false)
 
   const events = (raw?.events ?? []) as unknown[]
-  const today = new Date().toISOString().slice(0, 10)
+  const today = dateKey(new Date())
   const weekStart = (() => {
     const d = new Date()
     d.setDate(d.getDate() - d.getDay())
-    return d.toISOString().slice(0, 10)
+    return dateKey(d)
   })()
   const year = new Date().getFullYear()
 
@@ -278,7 +290,18 @@ export function TimelinePage() {
           </CardDescription>
         </CardHeader>
         <CardContent className='flex min-h-0 flex-col gap-(--surface-gap)'>
-          {!hasActivity(activity) ? (
+          {error ? (
+            <Empty variant='outline' className='min-h-0 flex-1'>
+              <EmptyTitle>Could not load activity</EmptyTitle>
+              <EmptyDescription>{error}</EmptyDescription>
+              <Button onClick={() => void refresh()}>Retry</Button>
+            </Empty>
+          ) : loading && !raw ? (
+            <Empty variant='outline' className='min-h-0 flex-1'>
+              <EmptyTitle>Loading activity…</EmptyTitle>
+              <EmptyDescription>Reading the latest capture events.</EmptyDescription>
+            </Empty>
+          ) : !hasActivity(activity) ? (
             <Empty variant='outline' className='min-h-0 flex-1'>
               <EmptyTitle>No activity recorded yet</EmptyTitle>
               <EmptyDescription>
