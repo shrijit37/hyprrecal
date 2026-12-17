@@ -342,8 +342,8 @@ function SummaryList({
 
   return (
     <div className='flex flex-col gap-2 max-h-[24rem] overflow-y-auto scrollbar-thin'>
-      {groups.map((group, index) => (
-        <Collapsible key={index} className='w-full'>
+      {groups.map((group) => (
+        <Collapsible key={group.key} className='w-full'>
           <CollapsibleTrigger className='w-full'>
             <div className='flex items-center justify-between'>
               <span>{group.title}</span>

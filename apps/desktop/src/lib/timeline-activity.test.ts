@@ -1,3 +1,4 @@
+// @ts-nocheck -- bun:test types are not part of the app tsconfig
 import { describe, expect, test } from 'bun:test'
 
 import {
