@@ -69,7 +69,10 @@ async function refreshCache(): Promise<void> {
 /** Cached daemon health with adaptive polling, polled only while visible. */
 export function useDaemonHealth(): DaemonHealthState {
   const [, force] = useState(0);
-  const listener = () => force((value) => value + 1);
+  // A stable listener is required: notify() renders this component, and an
+  // unstable identity would re-run the effect (and refreshCache) on every
+  // notify, creating an endless refresh loop.
+  const listener = useCallback(() => force((value) => value + 1), []);
 
   useEffect(() => {
     subscribers.add(listener);
