@@ -141,7 +141,11 @@ fn health_check(
             .get("timestamp")
             .and_then(Value::as_str)
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|dt| Utc::now().timestamp_millis() - dt.timestamp_millis() <= window_ms)
+            .is_some_and(|dt| {
+                let age_ms = Utc::now().timestamp_millis() - dt.timestamp_millis();
+                // A future-dated event is not evidence of recent health.
+                age_ms >= 0 && age_ms <= window_ms
+            })
     };
 
     let recent_events: Vec<&Value> = events.iter().filter(|e| recent(e)).collect();
@@ -282,8 +286,18 @@ fn health_check(
             HealthLevel::Degraded,
             Some("Postgres sink errors; records kept locally".into()),
         )
-    } else {
+    } else if capture_runs > 0 {
+        // A recent capture run with no recorded sink error is observable
+        // evidence that the configured sink is working. Configuration alone
+        // is not: a configured but silent database must stay unreported.
         component("database", "Database (PostgreSQL)", HealthLevel::Ok, None)
+    } else {
+        component(
+            "database",
+            "Database (PostgreSQL)",
+            HealthLevel::Unknown,
+            Some("No database writes observed yet".into()),
+        )
     };
 
     let work_queue = if work_dropped > 0 {
@@ -437,6 +451,28 @@ mod tests {
         let health = health_check(&Config::default(), true, Some(1), &events);
         assert_eq!(
             health.components.iter().find(|c| c.id == "capture").map(|c| c.level),
+            Some(HealthLevel::Unknown)
+        );
+    }
+
+    #[test]
+    fn future_dated_events_do_not_count() {
+        let stamp = (Utc::now() + chrono::Duration::seconds(600)).to_rfc3339();
+        let events = vec![json!({"timestamp": stamp, "event_type": "capture_run"})];
+        let health = health_check(&Config::default(), true, Some(1), &events);
+        assert_eq!(
+            health.components.iter().find(|c| c.id == "capture").map(|c| c.level),
+            Some(HealthLevel::Unknown)
+        );
+    }
+
+    #[test]
+    fn configured_database_without_writes_is_not_reported_ok() {
+        let mut config = Config::default();
+        config.database.uri = "postgres://localhost/hyprrecal".into();
+        let health = health_check(&config, true, Some(1), &[]);
+        assert_eq!(
+            health.components.iter().find(|c| c.id == "database").map(|c| c.level),
             Some(HealthLevel::Unknown)
         );
     }
