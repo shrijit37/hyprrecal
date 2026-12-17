@@ -13,6 +13,7 @@ import {
   SidebarProvider,
   SidebarTrigger,
 } from "@/components/kino/sidebar";
+import { DaemonHealthCard } from "@/components/home/daemon-health-card";
 import { ThemeToggle } from "@/components/kino/theme-switcher";
 import {
   ChartNoAxesGanttIcon,
@@ -133,9 +134,12 @@ function App() {
           </SidebarGroup>
         </SidebarContent>
         <SidebarFooter className="text-muted-foreground text-xs">
-          <div className="flex w-full items-center gap-1">
-            <span className="min-w-0 flex-1 truncate">Local-first · Hyprland</span>
-            <ThemeToggle icon="eclipse" size="icon-sm" variant="ghost" />
+          <div className="flex w-full flex-col gap-2">
+            <div className="flex w-full items-center gap-1">
+              <span className="min-w-0 flex-1 truncate">Local-first · Hyprland</span>
+              <ThemeToggle icon="eclipse" size="icon-sm" variant="ghost" />
+            </div>
+            <DaemonHealthCard />
           </div>
         </SidebarFooter>
       </Sidebar>
