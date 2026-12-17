@@ -47,6 +47,9 @@ async function refreshCache(): Promise<void> {
     error = "Run inside the Tauri shell to read daemon data.";
     loading = false;
     notify();
+    // Keep the polling loop alive outside Tauri too: an explicit refresh (or a
+    // shell appearing later) must not leave the cache permanently stale.
+    if (subscribers.size > 0) schedulePoll();
     return;
   }
   try {

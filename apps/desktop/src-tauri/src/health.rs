@@ -72,23 +72,27 @@ pub async fn daemon_health() -> Result<DaemonHealth, String> {
             .map_err(|error| format!("snapshot task failed: {error}"))?
         {
             Ok(snapshot) => (Some(snapshot.pid), snapshot.events),
-            Err(_error) => (dashboard::daemon_pid(), disk_events(&config, EVENT_LIMIT)),
+            Err(_error) => (dashboard::daemon_pid(), disk_events(&config, EVENT_LIMIT)?),
         }
     } else {
-        (dashboard::daemon_pid(), disk_events(&config, EVENT_LIMIT))
+        (dashboard::daemon_pid(), disk_events(&config, EVENT_LIMIT)?)
     };
     let running = pid.is_some();
 
     Ok(health_check(&config, running, pid, &events))
 }
 
-fn disk_events(config: &Config, limit: usize) -> Vec<Value> {
+/// Read the tail of the event log. A failed read is an error, not an empty
+/// log: reporting "no recent data" for an unreadable database would hide a
+/// real problem from the operator.
+fn disk_events(config: &Config, limit: usize) -> Result<Vec<Value>, String> {
     let path = config
         .daemon
         .db_path
         .clone()
         .unwrap_or_else(|| Config::data_dir().join("leveldb"));
-    query::query_logs_tail(&path, None, limit).unwrap_or_default()
+    query::query_logs_tail(&path, None, limit)
+        .map_err(|error| format!("reading event log at {}: {error}", path.display()))
 }
 
 fn health_check(
