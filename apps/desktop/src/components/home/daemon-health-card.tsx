@@ -110,11 +110,10 @@ export function DaemonHealthCard() {
               <CardDescription>{line}</CardDescription>
             </Card>
           }
-        >
-          <TooltipContent side="end">
-            Daemon health: {chipLabel}. Click for realtime diagnostics.
-          </TooltipContent>
-        </TooltipTrigger>
+        />
+        <TooltipContent side="end">
+          Daemon health: {chipLabel}. Click for realtime diagnostics.
+        </TooltipContent>
       </Tooltip>
 
       <Drawer open={open} onOpenChange={setOpen} side="bottom">

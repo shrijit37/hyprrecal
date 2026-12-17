@@ -31,7 +31,9 @@ export interface DaemonHealth {
 
 /** Worst level across components, for the chip colour. */
 export function worstLevel(health: DaemonHealth | null): HealthLevel {
-  if (!health || !health.daemonRunning) return "error";
+  // No data yet is not an error; only a known stopped daemon is.
+  if (!health) return "unknown";
+  if (!health.daemonRunning) return "error";
   let worst: HealthLevel = "ok";
   for (const component of health.components) {
     worst = rank(component.level) > rank(worst) ? component.level : worst;

@@ -315,14 +315,14 @@ fn health_check(
             HealthLevel::Degraded,
             Some("Capture work dropped: downstream queue full".into()),
         )
-    } else if capture_runs > 0 {
-        component("work_queue", "Work queue", HealthLevel::Ok, None)
     } else {
+        // Neither a capture run nor the absence of drops proves the queue is
+        // healthy; there is no queue success signal to read.
         component(
             "work_queue",
             "Work queue",
             HealthLevel::Unknown,
-            Some("No capture work observed yet".into()),
+            Some("No work queue observations".into()),
         )
     };
 
@@ -433,9 +433,13 @@ mod tests {
             event("embedding", 30),
         ];
         let health = health_check(&config, true, Some(1), &events);
-        assert_eq!(health.summary.label, "All okay");
+        assert_eq!(health.summary.label, "Some components unreported");
         assert_eq!(health.summary.error, 0);
-        assert_eq!(health.components.iter().filter(|c| c.level == HealthLevel::Ok).count(), 7);
+        assert_eq!(health.components.iter().filter(|c| c.level == HealthLevel::Ok).count(), 6);
+        assert_eq!(
+            health.components.iter().find(|c| c.id == "work_queue").map(|c| c.level),
+            Some(HealthLevel::Unknown)
+        );
     }
 
     #[test]
