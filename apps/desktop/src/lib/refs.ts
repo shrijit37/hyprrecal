@@ -1,4 +1,50 @@
 import type { Ref, RefCallback } from 'react'
+import { useEffect, useState } from 'react'
+
+/**
+ * Whether an element has come into view, so its entrance plays then and not on
+ * a page that loads with it out of sight, as a chart's bars rise. `skip` is
+ * there at once.
+ */
+export function useEntered(ref: { current: Element | null }, skip: boolean) {
+  const [entered, setEntered] = useState(skip)
+  // `skip` can flip after mount (e.g. an entrance setting arriving with data);
+  // honour it without re-running the observer or restarting an entrance.
+  useEffect(() => {
+    if (skip) setEntered(true)
+  }, [skip])
+  useEffect(() => {
+    if (skip || entered) return
+    let observer: IntersectionObserver | undefined
+    let frame = 0
+    let attempts = 0
+    // The element can mount after this effect (a chart that waits for data);
+    // retry for a short while instead of giving up on the first empty ref.
+    const attach = () => {
+      const element = ref.current
+      if (!element) {
+        if (attempts++ < 60) frame = requestAnimationFrame(attach)
+        return
+      }
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            requestAnimationFrame(() => setEntered(true))
+            observer?.disconnect()
+          }
+        },
+        { threshold: 0.3 },
+      )
+      observer.observe(element)
+    }
+    attach()
+    return () => {
+      cancelAnimationFrame(frame)
+      observer?.disconnect()
+    }
+  }, [entered, ref, skip])
+  return entered
+}
 
 /**
  * One ref callback that sets every ref given, so a part can measure its own
