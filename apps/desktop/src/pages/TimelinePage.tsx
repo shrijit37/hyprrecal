@@ -73,7 +73,9 @@ function dailyActivity(events: unknown[], weekStart: string): ActivityDatum[] {
     d.setDate(d.getDate() + i)
     const key = d.toISOString().slice(0, 10)
     counts.set(key, 0)
-    labels.set(key, d.toLocaleDateString(undefined, { weekday: 'short' }))
+    // `weekStart` is parsed as UTC midnight; format in UTC so the label names
+    // the same calendar day as the key in every local timezone.
+    labels.set(key, d.toLocaleDateString(undefined, { weekday: 'short', timeZone: 'UTC' }))
   }
   for (const event of events) {
     if ((event as Record<string, unknown>).event_type !== 'capture_run') continue
@@ -101,7 +103,7 @@ function monthlyActivity(events: unknown[], year: number): ActivityDatum[] {
     const d = new Date(Date.UTC(year, m, 1))
     const key = `${year}-${String(m + 1).padStart(2, '0')}`
     counts.set(key, 0)
-    labels.set(key, d.toLocaleDateString(undefined, { month: 'short' }))
+    labels.set(key, d.toLocaleDateString(undefined, { month: 'short', timeZone: 'UTC' }))
   }
   for (const event of events) {
     if ((event as Record<string, unknown>).event_type !== 'capture_run') continue
@@ -126,6 +128,7 @@ function eventsForSelection(
   events: unknown[],
   period: Period,
   selected: string | null,
+  today: string,
 ): unknown[] {
   if (!selected) return []
   const out: unknown[] = []
@@ -133,7 +136,9 @@ function eventsForSelection(
     const at = (event as Record<string, unknown>).timestamp as string | undefined
     if (!at) continue
     let match = false
-    if (period === 'day') match = at.startsWith(`${selected}T`)
+    // A day's selection is an hour key ("00".."23"), so match the hour within
+    // today's ISO date, not an impossible `"14T"` prefix.
+    if (period === 'day') match = at.startsWith(`${today}T${selected}`)
     else if (period === 'week') match = at.startsWith(selected)
     else if (period === 'year') match = at.startsWith(selected)
     if (match) out.push(event)
@@ -225,8 +230,8 @@ export function TimelinePage() {
   )
 
   const selectionEvents = useMemo(
-    () => eventsForSelection(events, period, selected),
-    [events, period, selected],
+    () => eventsForSelection(events, period, selected, today),
+    [events, period, selected, today],
   )
 
   const config = useMemo(() => activityConfig(activity), [activity])
