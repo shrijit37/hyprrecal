@@ -28,6 +28,7 @@ import {
   eventsForSelection,
   hasActivity,
   hourlyActivity,
+  localDay,
   monthlyActivity,
   type Period,
 } from '@/lib/timeline-activity'
@@ -259,14 +260,14 @@ export function TimelinePage() {
                     <p className='text-xs text-muted-foreground mb-2'>
                       Daily inferred summary for {selectedDatum.label}
                     </p>
-                    <SummaryList events={selectionEvents} />
+                    <SummaryList events={selectionEvents} period={period} />
                   </>
                 ) : (
                   <>
                     <p className='text-xs text-muted-foreground mb-2'>
                       Monthly inferred summary for {selectedDatum.label}
                     </p>
-                    <SummaryList events={selectionEvents} />
+                    <SummaryList events={selectionEvents} period={period} />
                   </>
                 )}
               </div>
@@ -304,21 +305,32 @@ function ScrollEvents({ events }: { events: unknown[] }) {
   )
 }
 
-function SummaryList({ events }: { events: unknown[] }) {
-  // Group events into inferred summary entries. Each entry groups consecutive
-  // events of the same kind into a "summary" block the user can expand.
+function SummaryList({
+  events,
+  period,
+}: {
+  events: unknown[]
+  period: Exclude<Period, 'day'>
+}) {
+  // Selection events are all changed capture runs, so group them by the local
+  // day (week view) or month (year view) — otherwise every group is identical.
   const groups = useMemo(() => {
-    const out: { kind: string; title: string; events: unknown[]; span: string }[] = []
-    let current: { kind: string; title: string; events: unknown[]; span: string } | null =
+    const out: { key: string; title: string; events: unknown[]; span: string }[] = []
+    let current: { key: string; title: string; events: unknown[]; span: string } | null =
       null
     for (const event of events) {
       const e = event as Record<string, unknown>
-      const kind = (e.event_type as string | undefined) ?? 'event'
-      const title = eventLabel(e)
       const at = (e.timestamp as string | undefined) ?? ''
-      if (!current || current.kind !== kind) {
+      const key = period === 'week' ? localDay(at) : localDay(at).slice(0, 7)
+      const title = new Date(at).toLocaleDateString(
+        undefined,
+        period === 'week'
+          ? { weekday: 'short', month: 'short', day: 'numeric' }
+          : { month: 'long', year: 'numeric' },
+      )
+      if (!current || current.key !== key) {
         if (current) out.push(current)
-        current = { kind, title, events: [e], span: at }
+        current = { key, title, events: [e], span: at }
       } else {
         current.events.push(e)
         if (at < current.span) current.span = at
@@ -326,7 +338,7 @@ function SummaryList({ events }: { events: unknown[] }) {
     }
     if (current) out.push(current)
     return out
-  }, [events])
+  }, [events, period])
 
   return (
     <div className='flex flex-col gap-2 max-h-[24rem] overflow-y-auto scrollbar-thin'>

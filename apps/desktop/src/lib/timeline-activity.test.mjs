@@ -83,6 +83,21 @@ describe('timeline activity', () => {
     expect(selected).toHaveLength(chart.count)
   })
 
+  test('hourly activity handles boundary hours and ignores bad timestamps', () => {
+    const day = dateKey(new Date(2026, 9, 25))
+    const events = [
+      capture(localAt(2026, 10, 25, 0, 1)),
+      capture(localAt(2026, 10, 25, 23, 59)),
+      capture({ ...capture(localAt(2026, 10, 25, 12)), timestamp: 'not-a-date' }),
+    ]
+    const activity = hourlyActivity(events, day)
+    expect(activity[0].key).toBe('00')
+    expect(activity[0].count).toBe(1)
+    expect(activity[23].key).toBe('23')
+    expect(activity[23].count).toBe(1)
+    expect(activity.reduce((sum, d) => sum + d.count, 0)).toBe(2)
+  })
+
   test('chart config and activity helper behave for empty data', () => {
     const activity = hourlyActivity([], dateKey(new Date(2026, 9, 25)))
     expect(hasActivity(activity)).toBe(false)
