@@ -8,7 +8,7 @@
 //! to config.
 
 use chrono::{DateTime, Utc};
-use hyprrecal_daemon::{config::Config, query};
+use hyprrecal_daemon::config::Config;
 use hyprrecal_daemon::ipc::socket_path;
 use serde::Serialize;
 use serde_json::Value;
@@ -91,26 +91,12 @@ pub async fn daemon_health() -> Result<DaemonHealth, String> {
     let config = ipc_config.unwrap_or(config);
     // A stopped daemon is reported from the pid alone. Never let an unreadable
     // log hide that state behind a command error.
-    let events = match ipc_events {
-        Some(events) => events,
-        None if running => disk_events(&config, EVENT_LIMIT)?,
-        None => Vec::new(),
-    };
+    // The running daemon holds the LevelDB lock; only the IPC snapshot can
+    // supply events. Without it, components stay unreported rather than
+    // reading a locked log or fabricating health.
+    let events = ipc_events.unwrap_or_default();
 
     Ok(health_check(&config, running, pid, &events))
-}
-
-/// Read the tail of the event log. A failed read is an error, not an empty
-/// log: reporting "no recent data" for an unreadable database would hide a
-/// real problem from the operator.
-fn disk_events(config: &Config, limit: usize) -> Result<Vec<Value>, String> {
-    let path = config
-        .daemon
-        .db_path
-        .clone()
-        .unwrap_or_else(|| Config::data_dir().join("leveldb"));
-    query::query_logs_tail(&path, None, limit)
-        .map_err(|error| format!("reading event log at {}: {error}", path.display()))
 }
 
 fn event_kind(event: &Value) -> &str {

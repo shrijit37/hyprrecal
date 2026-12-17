@@ -95,6 +95,14 @@ export function useDaemonHealth(): DaemonHealthState {
     };
   }, [listener]);
 
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refreshCache();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
+
   const refresh = useCallback(async () => {
     await refreshCache();
   }, []);
