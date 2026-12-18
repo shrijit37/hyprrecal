@@ -19,6 +19,8 @@ use std::{collections::VecDeque, io::Read, path::PathBuf, time::Duration};
 
 /// How many model/tool rounds one user message may take.
 pub const MAX_TOOL_ROUNDS: usize = 4;
+/// Final assistant reply when the model keeps requesting tools past the limit.
+pub const TOOL_LIMIT_REPLY: &str = "I reached the tool-call limit before answering.";
 const MAX_HISTORY: usize = 200;
 const MAX_TOOL_ARG_CHARS: usize = 4_000;
 

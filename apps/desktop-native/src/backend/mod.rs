@@ -510,6 +510,7 @@ impl AppState {
                 }
             }
 
+            let mut pending_tool_calls = false;
             for _round in 0..chat::MAX_TOOL_ROUNDS {
                 let history_now = this.chat_messages.get();
                 let context_now = context.clone();
@@ -530,11 +531,13 @@ impl AppState {
                     }
                 };
                 if reply.tool_calls.is_empty() {
+                    pending_tool_calls = false;
                     this.chat_messages.update(|messages| {
                         messages.push(chat::ChatMessage::assistant(reply.content))
                     });
                     break;
                 }
+                pending_tool_calls = true;
                 let calls = reply.tool_calls.clone();
                 this.chat_messages.update(|messages| {
                     messages.push(chat::ChatMessage::assistant_tool_calls(
@@ -570,6 +573,11 @@ impl AppState {
                         messages.push(chat::ChatMessage::tool_result(&call, output))
                     });
                 }
+            }
+            if pending_tool_calls {
+                this.chat_messages.update(|messages| {
+                    messages.push(chat::ChatMessage::assistant(chat::TOOL_LIMIT_REPLY))
+                });
             }
             let messages = this.chat_messages.get();
             let _ = blocking(move || chat::save_history(&messages)).await;
