@@ -108,7 +108,9 @@ impl Store {
         let seq = self.next_seq().await;
         let envelope = LogEnvelope {
             seq,
-            timestamp: crate::config::now_iso(),
+            timestamp: chrono::DateTime::from_timestamp_millis(timestamp_ms)
+                .map(|at| at.to_rfc3339())
+                .unwrap_or_else(crate::config::now_iso),
             event_type: event_type.to_string(),
             payload,
         };
@@ -149,8 +151,9 @@ impl Store {
     }
 
     /// Delete log records older than `cutoff_ms`. Returns how many were
-    /// removed; meta keys and the in-memory tail of recent events are kept.
-    /// Work is batched so even a large backlog uses bounded memory.
+    /// removed; meta keys are kept and expired events are also evicted from
+    /// the in-memory tail so live snapshots match the log. Work is batched so
+    /// even a large backlog uses bounded memory.
     pub async fn prune_before(&self, cutoff_ms: i64) -> Result<usize> {
         let cutoff_key = format!("{LOG_PREFIX}{cutoff_ms:020}");
         let mut db = self.db.lock().await;
@@ -187,6 +190,14 @@ impl Store {
         }
         if deleted > 0 {
             db.flush()?;
+            let mut tail = self.tail.lock().await;
+            tail.retain(|event| {
+                event
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+                    .is_none_or(|at| at.timestamp_millis() >= cutoff_ms)
+            });
         }
         Ok(deleted)
     }

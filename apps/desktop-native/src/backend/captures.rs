@@ -5,11 +5,10 @@
 //! Descriptions are a small JSON store in the daemon's data directory.
 
 use anyhow::{Context, Result};
-use hyprrecal_daemon::config::Config;
+use hyprrecal_daemon::{config::Config, descriptions};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::PathBuf};
 
-const DESC_FILE: &str = "capture_descriptions.json";
 /// The most crop images listed for one run, so a huge run stays bounded.
 const TAIL_CAP: usize = 9;
 
@@ -40,16 +39,8 @@ pub struct CaptureDescription {
     pub updated_at: String,
 }
 
-fn descriptions_path() -> PathBuf {
-    Config::data_dir().join(DESC_FILE)
-}
-
 pub fn load_descriptions() -> HashMap<String, CaptureDescription> {
-    let path = descriptions_path();
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .unwrap_or_default()
+    descriptions::load()
 }
 
 pub fn save_description(
@@ -57,21 +48,16 @@ pub fn save_description(
     description: String,
     source: DescriptionSource,
 ) -> Result<CaptureDescription> {
-    let mut data = load_descriptions();
     let desc = CaptureDescription {
         run_id: run_id.clone(),
         description,
         source,
         updated_at: chrono::Utc::now().to_rfc3339(),
     };
-    data.insert(run_id, desc.clone());
-    let path = descriptions_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(&data)?)?;
-    fs::rename(tmp, &path)?;
+    descriptions::update::<HashMap<String, CaptureDescription>, _>(|data| {
+        data.insert(run_id, desc.clone());
+        Ok(())
+    })?;
     Ok(desc)
 }
 

@@ -19,6 +19,8 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_TOOLS: usize = 64;
 /// Bound on one tool result handed back to the model.
 pub const MAX_TOOL_RESULT_BYTES: usize = 32 * 1024;
+/// Hard cap on a raw JSON-RPC response body before parsing.
+const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpTool {
@@ -100,14 +102,17 @@ impl McpClient {
         let mut failures = Vec::new();
         for server in self.cfg.servers.iter().filter(|s| s.enabled) {
             match self.list_server_tools(server).await {
-                Ok(tools) => all.extend(tools),
+                Ok(tools) => {
+                    all.extend(tools.into_iter().filter(|tool| tool.is_allowed_by(allowed)))
+                }
                 Err(error) => failures.push(format!("{}: {error:#}", server.name)),
             }
+            // Count only tools that will actually be exposed, so a noisy
+            // server cannot crowd out allowed tools from later servers.
             if all.len() >= MAX_TOOLS {
                 break;
             }
         }
-        all.retain(|tool| tool.is_allowed_by(allowed));
         all.truncate(MAX_TOOLS);
         if all.is_empty() && !failures.is_empty() {
             bail!("no MCP tools available ({})", failures.join("; "));
@@ -212,7 +217,9 @@ impl McpClient {
             },
         });
         let (response, session_id) = self.post(server, &request, None).await?;
-        let body = response.text().await.context("reading MCP initialize")?;
+        let body = read_body_limited(response, MAX_RESPONSE_BYTES)
+            .await
+            .context("reading MCP initialize")?;
         let value = parse_rpc_body(&body)?;
         if let Some(error) = value.get("error") {
             bail!("MCP initialize failed: {error}");
@@ -243,7 +250,9 @@ impl McpClient {
             "params": params,
         });
         let (response, _) = self.post(server, &request, session.id.as_deref()).await?;
-        let body = response.text().await.context("reading MCP response")?;
+        let body = read_body_limited(response, MAX_RESPONSE_BYTES)
+            .await
+            .context("reading MCP response")?;
         let value = parse_rpc_body(&body)?;
         if let Some(error) = value.get("error") {
             bail!("MCP error: {error}");
@@ -290,8 +299,31 @@ impl McpClient {
     }
 }
 
+#[derive(Debug)]
 struct Session {
     id: Option<String>,
+}
+
+/// Read a JSON-RPC response body under a hard byte cap, including a
+/// Content-Length pre-check, so a server cannot exhaust daemon memory.
+async fn read_body_limited(mut response: reqwest::Response, limit: usize) -> Result<String> {
+    if let Some(len) = response.content_length()
+        && len > limit as u64
+    {
+        bail!("MCP response too large: {len} bytes");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("reading MCP response body")?
+    {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            bail!("MCP response exceeds {limit} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).context("MCP response was not valid UTF-8")
 }
 
 fn next_id() -> u64 {
@@ -383,14 +415,28 @@ mod tests {
     /// A minimal Streamable-HTTP MCP server: answers initialize, tools/list
     /// and tools/call over plain HTTP on localhost. No TLS: the test config
     /// allows http explicitly.
+    fn echo_tool() -> Value {
+        json!({
+            "name": "echo",
+            "description": "Echo text",
+            "inputSchema": { "type": "object", "properties": { "text": { "type": "string" } } }
+        })
+    }
+
     async fn mock_mcp_server() -> String {
+        mock_mcp_server_with_tools(vec![echo_tool()]).await
+    }
+
+    async fn mock_mcp_server_with_tools(tools: Vec<Value>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let tools = Value::Array(tools);
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
+                let tools = tools.clone();
                 tokio::spawn(async move {
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 4096];
@@ -436,11 +482,7 @@ mod tests {
                         }),
                         "tools/list" => json!({
                             "jsonrpc": "2.0", "id": id,
-                            "result": { "tools": [{
-                                "name": "echo",
-                                "description": "Echo text",
-                                "inputSchema": { "type": "object", "properties": { "text": { "type": "string" } } }
-                            }] }
+                            "result": { "tools": tools }
                         }),
                         "tools/call" => {
                             let text = request["params"]["arguments"]["text"]
@@ -499,6 +541,56 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("chat.allowed_tools"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn allow_list_filters_before_the_tool_cap() {
+        let blocked: Vec<Value> = (0..65)
+            .map(|i| json!({ "name": format!("blocked{i}"), "inputSchema": { "type": "object" } }))
+            .collect();
+        let a = mock_mcp_server_with_tools(blocked).await;
+        let b = mock_mcp_server_with_tools(vec![
+            json!({ "name": "allowed", "inputSchema": { "type": "object" } }),
+        ])
+        .await;
+        let mut config = cfg(vec![server("a", &a), server("b", &b)]);
+        config.allow_https_only = false;
+        let client = McpClient::new(&config).unwrap();
+
+        let tools = client
+            .list_tools(&["mcp__b__allowed".into()])
+            .await
+            .expect("allowed tool from the second server");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].qualified_name(), "mcp__b__allowed");
+
+        let all = client
+            .list_tools(&["mcp__*".into()])
+            .await
+            .expect("wildcard tools");
+        assert_eq!(all.len(), MAX_TOOLS);
+    }
+
+    #[tokio::test]
+    async fn oversized_response_bodies_are_rejected_before_reading() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_RESPONSE_BYTES + 1
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+        let url = format!("http://{addr}/mcp");
+        let mut config = cfg(vec![server("big", &url)]);
+        config.allow_https_only = false;
+        let client = McpClient::new(&config).unwrap();
+        let error = client.initialize(&server("big", &url)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("too large"), "{error:#}");
     }
 
     #[test]

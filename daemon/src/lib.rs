@@ -1,6 +1,7 @@
 pub mod api;
 pub mod capture;
 pub mod config;
+pub mod descriptions;
 pub mod diff;
 pub mod focus;
 pub mod ipc;

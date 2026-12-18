@@ -14,7 +14,7 @@ use std::{
 use tokio::{sync::Mutex, task::JoinHandle};
 use tracing::{info, warn};
 
-use crate::{api::ApiAdapters, config::Config, store::SharedStore};
+use crate::{api::ApiAdapters, config::Config, descriptions, store::SharedStore};
 
 pub struct JobScheduler {
     cfg: Arc<Mutex<Config>>,
@@ -259,17 +259,93 @@ async fn prune_artifact_files(root: &Path, cutoff_ms: i64) -> Result<usize> {
     Ok(removed)
 }
 
+/// Plain model text from direct (string/array/object) or OpenAI-compatible
+/// (`choices[0].message.content`) responses.
+fn llm_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .map(llm_text)
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Object(map) => {
+            if let Some(choices) = map.get("choices").and_then(Value::as_array) {
+                let text = choices
+                    .iter()
+                    .filter_map(|choice| choice.get("message").or_else(|| choice.get("text")))
+                    .map(|message| {
+                        message
+                            .get("content")
+                            .map(llm_text)
+                            .unwrap_or_else(|| llm_text(message))
+                    })
+                    .filter(|part| !part.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.trim().is_empty() {
+                    return text;
+                }
+            }
+            for key in ["content", "summary", "text", "description", "message"] {
+                if let Some(inner) = map.get(key) {
+                    let text = llm_text(inner);
+                    if !text.trim().is_empty() {
+                        return text;
+                    }
+                }
+            }
+            value.to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Parse JSON from model text, tolerating markdown code fences and prose
+/// wrapped around a single JSON value.
+fn parse_json_text(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return Some(value);
+    }
+    let unfenced = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .unwrap_or(trimmed);
+    let unfenced = unfenced.strip_suffix("```").unwrap_or(unfenced).trim();
+    if let Ok(value) = serde_json::from_str::<Value>(unfenced) {
+        return Some(value);
+    }
+    let start = unfenced.find(['{', '['])?;
+    let end = unfenced.rfind(['}', ']'])?;
+    (end >= start)
+        .then(|| serde_json::from_str::<Value>(&unfenced[start..=end]).ok())
+        .flatten()
+}
+
+/// Parse the JSON payload out of an LLM response (direct or OpenAI-wrapped).
+fn llm_json(response: &Value) -> Value {
+    if response.is_array() {
+        return response.clone();
+    }
+    let text = llm_text(response);
+    parse_json_text(&text).unwrap_or_else(|| response.clone())
+}
+
 async fn run_project_inference(cfg: &Config, store: &SharedStore) -> Result<()> {
     let adapters = ApiAdapters::new(cfg.clone(), store.clone())?;
     let prompt = json!([{
         "role": "system",
         "content": "Infer the current project from recent screen context. Return JSON with name, confidence, reason."
     }]);
-    let response = adapters
+    let raw = adapters
         .llm(prompt.as_array().unwrap().clone(), Vec::new())
         .await?;
+    let response = llm_json(&raw);
     let confidence = response
         .pointer("/confidence")
+        .or_else(|| raw.pointer("/confidence"))
         .and_then(Value::as_f64)
         .unwrap_or(0.0) as f32;
     let accepted = confidence >= cfg.project_tracking.threshold;
@@ -279,6 +355,7 @@ async fn run_project_inference(cfg: &Config, store: &SharedStore) -> Result<()> 
             &json!({
                 "timestamp": crate::config::now_iso(),
                 "response": response,
+                "model": cfg.llm.model,
                 "confidence": confidence,
                 "threshold": cfg.project_tracking.threshold,
                 "accepted": accepted,
@@ -304,7 +381,8 @@ async fn run_summary(cfg: &Config, store: &SharedStore, kind: &str) -> Result<()
             &json!({
                 "period": kind,
                 "generated_at": crate::config::now_iso(),
-                "content": response,
+                "content": llm_text(&response),
+                "model": cfg.llm.model,
             }),
         )
         .await?;
@@ -403,14 +481,21 @@ fn caption_candidates(
         .collect()
 }
 
-/// Read the captions from the model's reply: an array of objects, or an
-/// object with a `descriptions` array.
+/// Read the captions from the model's reply: a direct array, an object with
+/// a `descriptions` array, or an OpenAI-compatible completion whose message
+/// content holds that JSON.
 fn parse_captions(response: &Value) -> Vec<(String, String)> {
-    let items = response
+    let parsed = if response.is_array() || response.get("descriptions").is_some() {
+        response.clone()
+    } else {
+        let text = llm_text(response);
+        parse_json_text(&text).unwrap_or_else(|| response.clone())
+    };
+    let items = parsed
         .as_array()
         .cloned()
         .or_else(|| {
-            response
+            parsed
                 .get("descriptions")
                 .and_then(Value::as_array)
                 .cloned()
@@ -430,49 +515,34 @@ fn parse_captions(response: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-const CAPTURE_DESCRIPTIONS_FILE: &str = "capture_descriptions.json";
-
-fn capture_descriptions_path() -> std::path::PathBuf {
-    Config::data_dir().join(CAPTURE_DESCRIPTIONS_FILE)
-}
-
-fn load_capture_descriptions_at(path: &Path) -> std::collections::HashMap<String, Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
-}
-
-/// Persist one AI caption into the same JSON store the Timeline edits. A
-/// caption that already exists (especially a user edit) is never overwritten.
+/// Persist one AI caption into the shared JSON store the Timeline edits. A
+/// caption that already exists (especially a user edit) is never overwritten,
+/// and the check happens under the shared cross-process lock.
 fn save_capture_description_at(path: &Path, run_id: &str, description: &str) -> Result<bool> {
-    let mut data = load_capture_descriptions_at(path);
-    if data.contains_key(run_id) {
-        return Ok(false);
-    }
-    data.insert(
-        run_id.to_string(),
-        json!({
-            "runId": run_id,
-            "description": description,
-            "source": "ai",
-            "updatedAt": crate::config::now_iso(),
-        }),
-    );
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(&data)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(true)
+    descriptions::update_at::<serde_json::Map<String, Value>, _>(path, |data| {
+        if data.contains_key(run_id) {
+            return Ok(false);
+        }
+        data.insert(
+            run_id.to_string(),
+            json!({
+                "runId": run_id,
+                "description": description,
+                "source": "ai",
+                "updatedAt": crate::config::now_iso(),
+            }),
+        );
+        Ok(true)
+    })
 }
 
 async fn run_capture_descriptions(cfg: &Config, store: &SharedStore) -> Result<()> {
     let events = store.recent_events(crate::store::TAIL_CAP).await;
-    let path = capture_descriptions_path();
+    let path = descriptions::path();
     let existing: std::collections::HashSet<String> =
-        load_capture_descriptions_at(&path).into_keys().collect();
+        descriptions::load_at::<std::collections::HashMap<String, Value>>(&path)
+            .into_keys()
+            .collect();
     let candidates = caption_candidates(&events, cfg, &existing);
     if candidates.is_empty() {
         return Ok(());
@@ -618,7 +688,7 @@ mod tests {
     #[test]
     fn ai_captions_use_the_shared_json_store_and_keep_user_edits() {
         let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join(CAPTURE_DESCRIPTIONS_FILE);
+        let path = dir.path().join(descriptions::CAPTURE_DESCRIPTIONS_FILE);
         std::fs::write(
             &path,
             r#"{"a":{"runId":"a","description":"mine","source":"user","updatedAt":"now"}}"#,
@@ -626,10 +696,36 @@ mod tests {
         .unwrap();
         assert!(!save_capture_description_at(&path, "a", "model text").unwrap());
         assert!(save_capture_description_at(&path, "b", "model text").unwrap());
-        let data = load_capture_descriptions_at(&path);
+        let data = descriptions::load_at::<serde_json::Map<String, Value>>(&path);
         assert_eq!(data["a"]["description"], "mine");
         assert_eq!(data["b"]["description"], "model text");
         assert_eq!(data["b"]["source"], "ai");
+    }
+
+    #[test]
+    fn captions_parse_from_openai_wrapped_content() {
+        let content = "```json\n[{\"run_id\":\"a\",\"description\":\"Edited code\"}]\n```";
+        let response = json!({
+            "choices": [{ "message": { "role": "assistant", "content": content } }]
+        });
+        assert_eq!(
+            parse_captions(&response),
+            [("a".to_string(), "Edited code".to_string())]
+        );
+    }
+
+    #[test]
+    fn project_and_summary_text_extract_from_openai_content() {
+        let wrapped = json!({
+            "choices": [{ "message": { "content": "{\"name\":\"demo\",\"confidence\":0.8,\"reason\":\"tests\"}" } }]
+        });
+        let parsed = llm_json(&wrapped);
+        assert_eq!(parsed["name"], "demo");
+        assert_eq!(parsed["confidence"], 0.8);
+        let text_response = json!({
+            "choices": [{ "message": { "content": "Hourly summary text" } }]
+        });
+        assert_eq!(llm_text(&text_response), "Hourly summary text");
     }
 
     #[test]

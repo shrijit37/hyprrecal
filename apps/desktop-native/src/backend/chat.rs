@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use hyprrecal_daemon::{config::Config, mcp::McpTool};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::VecDeque, path::PathBuf, time::Duration};
+use std::{collections::VecDeque, io::Read, path::PathBuf, time::Duration};
 
 /// How many model/tool rounds one user message may take.
 pub const MAX_TOOL_ROUNDS: usize = 4;
@@ -419,26 +419,9 @@ fn update_note(args: &Value) -> Result<String> {
         .get("version")
         .and_then(Value::as_u64)
         .context("update_note needs the note version it is editing")?;
-    let notes = notes::load_notes()?;
-    let existing = notes
-        .iter()
-        .find(|note| note.id == id)
-        .with_context(|| format!("no note with id '{id}'"))?;
-    if version != existing.version {
-        bail!(
-            "note version changed (model saw {}, current is {})",
-            version,
-            existing.version
-        );
-    }
-    let mut updated = existing.clone();
-    if let Some(title) = args.get("title").and_then(Value::as_str) {
-        updated.title = title.to_string();
-    }
-    if let Some(content) = args.get("content").and_then(Value::as_str) {
-        updated.content = content.to_string();
-    }
-    let saved = notes::upsert_note(updated)?;
+    let title = args.get("title").and_then(Value::as_str);
+    let content = args.get("content").and_then(Value::as_str);
+    let saved = notes::update_note(id, version, title, content)?;
     Ok(serde_json::to_string(&saved)?)
 }
 
@@ -485,6 +468,10 @@ fn vector_query(args: &Value) -> Result<String> {
     Ok(result.to_string())
 }
 
+/// Hard cap for chat/embedding/vector endpoint responses so a compromised
+/// endpoint cannot exhaust GUI memory.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 fn post_json(endpoint: &str, api_key_env: &str, payload: &Value, timeout_ms: u64) -> Result<Value> {
     if endpoint.trim().is_empty() {
         bail!("endpoint is not configured");
@@ -500,9 +487,24 @@ fn post_json(endpoint: &str, api_key_env: &str, payload: &Value, timeout_ms: u64
     {
         request = request.bearer_auth(key);
     }
-    let response = request.send().context("sending the request")?;
+    let mut response = request.send().context("sending the request")?;
     let status = response.status();
-    let body = response.text().context("reading the response")?;
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+    {
+        bail!("endpoint response exceeds {MAX_RESPONSE_BYTES} bytes");
+    }
+    let mut bytes = Vec::new();
+    response
+        .by_ref()
+        .take(MAX_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("reading the response")?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        bail!("endpoint response exceeds {MAX_RESPONSE_BYTES} bytes");
+    }
+    let body = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
         bail!(
             "endpoint returned {status}: {}",
@@ -628,6 +630,33 @@ mod tests {
             update.to_json()["function"]["parameters"]["required"],
             json!(["id", "version"])
         );
+    }
+
+    #[test]
+    fn post_json_rejects_oversized_responses() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_RESPONSE_BYTES + 1
+            );
+        });
+        let error = post_json(
+            &format!("http://{addr}/v1/chat"),
+            "",
+            &json!({ "probe": true }),
+            5_000,
+        )
+        .unwrap_err()
+        .to_string();
+        server.join().unwrap();
+        assert!(error.contains("exceeds"), "{error}");
     }
 
     #[test]

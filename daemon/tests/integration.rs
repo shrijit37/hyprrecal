@@ -217,6 +217,9 @@ async fn retention_prune_removes_only_old_log_events() {
         .unwrap();
     let deleted = store.prune_before(now - 30 * 86_400_000).await.unwrap();
     assert_eq!(deleted, 1);
+    let tail = store.recent_events(10).await;
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0]["payload"]["id"], "new");
     let last_seq = store
         .append_now("daemon_stop", &serde_json::json!({}))
         .await
