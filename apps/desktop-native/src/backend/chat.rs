@@ -176,6 +176,14 @@ fn config() -> Result<Config> {
     Config::load_or_default(&Config::default_path())
 }
 
+/// Truncate to at most `max_chars` Unicode scalar values without slicing a
+/// UTF-8 code point in half.
+fn truncate_chars(value: &mut String, max_chars: usize) {
+    if let Some((byte_index, _)) = value.char_indices().nth(max_chars) {
+        value.truncate(byte_index);
+    }
+}
+
 /// A short, local context block for the system prompt.
 pub fn context_from_snapshot(snapshot: Option<&crate::backend::snapshot::UiSnapshot>) -> String {
     let Some(snapshot) = snapshot else {
@@ -194,9 +202,7 @@ pub fn context_from_snapshot(snapshot: Option<&crate::backend::snapshot::UiSnaps
         let at = event.get("timestamp").and_then(Value::as_str).unwrap_or("");
         let payload = event.get("payload").cloned().unwrap_or(Value::Null);
         let mut payload = payload.to_string();
-        if payload.len() > 300 {
-            payload.truncate(300);
-        }
+        truncate_chars(&mut payload, 300);
         out.push_str(&format!("- {at} {kind} {payload}\n"));
     }
     out
@@ -247,7 +253,22 @@ pub fn local_tool_specs(cfg: &Config) -> Vec<ToolSpec> {
             }),
         });
     }
+    tools.retain(|tool| local_tool_allowed(&tool.name, &cfg.chat.allowed_tools));
     tools
+}
+
+/// Exact or trailing-wildcard match, mirroring `McpTool::is_allowed_by` for
+/// local tool names (`"read_*"` covers `read_note`, `"*"` covers all).
+fn local_tool_allowed(name: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|entry| {
+        let entry = entry.trim();
+        if entry == name {
+            return true;
+        }
+        entry
+            .strip_suffix('*')
+            .is_some_and(|prefix| name.starts_with(prefix))
+    })
 }
 
 /// Send the conversation plus local context and the available tools.
@@ -261,9 +282,7 @@ pub fn send(history: &[ChatMessage], context: &str, tools: &[ToolSpec]) -> Resul
     }
     let max_context = cfg.chat.max_context_chars.max(1_000);
     let mut context = context.to_string();
-    if context.len() > max_context {
-        context.truncate(max_context);
-    }
+    truncate_chars(&mut context, max_context);
     let mut messages = vec![json!({
         "role": "system",
         "content": format!(
@@ -352,8 +371,12 @@ fn parse_tool_calls(message: &Value) -> Result<Vec<ToolCall>> {
     Ok(calls)
 }
 
-/// Execute a local tool. MCP tools are executed by the MCP client.
-pub fn execute_local_tool(name: &str, arguments: &str) -> Result<String> {
+/// Execute an allow-listed local tool. MCP tools are executed by the MCP
+/// client, which re-checks the same `chat.allowed_tools` list.
+pub fn execute_local_tool(name: &str, arguments: &str, allowed: &[String]) -> Result<String> {
+    if !local_tool_allowed(name, allowed) {
+        bail!("tool '{name}' is not in chat.allowed_tools");
+    }
     let args: Value = if arguments.trim().is_empty() {
         json!({})
     } else {
@@ -544,6 +567,36 @@ mod tests {
             .map(|tool| tool.name)
             .collect();
         assert!(names.contains(&"vector_query".to_string()));
+
+        cfg.chat.allowed_tools = vec!["read_note".into()];
+        let names: Vec<String> = local_tool_specs(&cfg)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(names, vec!["read_note"]);
+        let error = execute_local_tool("update_note", "{}", &cfg.chat.allowed_tools)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("chat.allowed_tools"), "{error}");
+
+        cfg.chat.allowed_tools = vec!["*".into()];
+        assert_eq!(local_tool_specs(&cfg).len(), 3);
+        cfg.chat.allowed_tools = vec!["read_*".into()];
+        let names: Vec<String> = local_tool_specs(&cfg)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(names, vec!["read_note"]);
+    }
+
+    #[test]
+    fn truncation_respects_utf8_boundaries() {
+        let mut text = "€".repeat(200);
+        truncate_chars(&mut text, 5);
+        assert_eq!(text.chars().count(), 5);
+        let mut short = "ok".to_string();
+        truncate_chars(&mut short, 5);
+        assert_eq!(short, "ok");
     }
 
     #[test]
@@ -561,8 +614,11 @@ mod tests {
 
     #[test]
     fn unknown_local_tool_is_an_error() {
-        let err = execute_local_tool("nope", "{}").unwrap_err().to_string();
+        let allowed = ["nope".to_string()];
+        let err = execute_local_tool("nope", "{}", &allowed)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("unknown local tool"));
-        assert!(execute_local_tool("read_note", "not json").is_err());
+        assert!(execute_local_tool("read_note", "not json", &["read_note".to_string()]).is_err());
     }
 }

@@ -43,11 +43,17 @@ pub fn load_health() -> Result<DaemonHealth> {
     };
     let pid = daemon_pid();
     let running = pid.is_some();
+    // When the daemon is live, its IPC snapshot is the only safe way to read
+    // the event tail (it owns the LevelDB lock). Fall back to the on-disk log
+    // when the socket is unavailable or the daemon is stopped.
     let events = if running {
-        Vec::new()
+        match crate::backend::snapshot::load_snapshot() {
+            Ok(snapshot) => snapshot.events,
+            Err(_) => disk_events(&config),
+        }
     } else {
         disk_events(&config)
-    }; // when running, socket snapshot gives context; keep cheap
+    };
     Ok(compute_health(running, pid, &events))
 }
 
@@ -274,6 +280,39 @@ fn simple_signal(
             label: label.into(),
             level: HealthLevel::Unknown,
             detail: Some("No recent data".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn running_daemon_health_uses_recent_events() {
+        let now = Utc::now().to_rfc3339();
+        let events = vec![
+            json!({
+                "event_type": "capture_run",
+                "timestamp": now,
+                "payload": { "id": "run-1", "status": "changed" },
+            }),
+            json!({ "event_type": "focus_observation", "timestamp": now }),
+            json!({ "event_type": "ocr_result", "timestamp": now }),
+            json!({ "event_type": "embedding", "timestamp": now }),
+            json!({ "event_type": "postgres_write", "timestamp": now }),
+        ];
+        let health = compute_health(true, Some(42), &events);
+        assert!(health.daemon_running);
+        assert_eq!(health.pid, Some(42));
+        for component in &health.components {
+            assert_ne!(
+                component.level,
+                HealthLevel::Unknown,
+                "{} stayed unknown with recent events",
+                component.id
+            );
         }
     }
 }

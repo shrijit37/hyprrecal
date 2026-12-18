@@ -149,13 +149,29 @@ impl McpClient {
     }
 
     /// Call `mcp__server__tool` with JSON arguments and return the result as
-    /// text, bounded by [`MAX_TOOL_RESULT_BYTES`].
-    pub async fn call_tool(&self, qualified: &str, arguments: &str) -> Result<String> {
+    /// text, bounded by [`MAX_TOOL_RESULT_BYTES`]. The requested tool is
+    /// re-checked against `allowed` here: the model can emit any name, so the
+    /// advertised list alone is not an authorization gate.
+    pub async fn call_tool(
+        &self,
+        qualified: &str,
+        arguments: &str,
+        allowed: &[String],
+    ) -> Result<String> {
         if !self.cfg.enabled {
             bail!("MCP is disabled in config");
         }
         let (server_name, tool) =
             McpTool::parse_qualified(qualified).context("not an MCP tool name")?;
+        let requested = McpTool {
+            server: server_name.clone(),
+            name: tool.clone(),
+            description: String::new(),
+            input_schema: Value::Null,
+        };
+        if !requested.is_allowed_by(allowed) {
+            bail!("MCP tool '{qualified}' is not in chat.allowed_tools");
+        }
         let server = self
             .cfg
             .servers
@@ -346,7 +362,11 @@ fn render_tool_result(result: &Value) -> String {
     }
     let mut out = out.trim().to_string();
     if out.len() > MAX_TOOL_RESULT_BYTES {
-        out.truncate(MAX_TOOL_RESULT_BYTES);
+        let mut end = MAX_TOOL_RESULT_BYTES;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
         out.push_str("\n[truncated]");
     }
     out
@@ -466,11 +486,28 @@ mod tests {
         assert_eq!(tools[0].qualified_name(), "mcp__mock__echo");
         assert_eq!(tools[0].description, "Echo text");
 
+        let allowed = ["mcp__mock__*".to_string()];
         let result = client
-            .call_tool("mcp__mock__echo", "{\"text\":\"hi\"}")
+            .call_tool("mcp__mock__echo", "{\"text\":\"hi\"}", &allowed)
             .await
             .expect("tool called");
         assert_eq!(result, "echo: hi");
+
+        let error = client
+            .call_tool("mcp__mock__echo", "{\"text\":\"hi\"}", &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("chat.allowed_tools"), "{error}");
+    }
+
+    #[test]
+    fn tool_results_truncate_on_utf8_boundaries() {
+        let text = "€".repeat(MAX_TOOL_RESULT_BYTES);
+        let result = json!({ "content": [{ "type": "text", "text": text }] });
+        let rendered = render_tool_result(&result);
+        assert!(rendered.len() <= MAX_TOOL_RESULT_BYTES + "\n[truncated]".len());
+        assert!(rendered.ends_with("[truncated]"));
     }
 
     fn cfg(servers: Vec<McpServer>) -> McpConfig {

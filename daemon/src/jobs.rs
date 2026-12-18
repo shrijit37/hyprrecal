@@ -43,14 +43,6 @@ impl JobScheduler {
         let cancel = self.cancel.clone();
         let cfg = self.cfg.clone();
         let store = self.store.clone();
-        let summaries = {
-            let guard = self.cfg.lock().await;
-            (
-                guard.summaries.hourly_enabled,
-                guard.summaries.daily_enabled,
-                guard.capture_descriptions.enabled,
-            )
-        };
         self.handles.push(tokio::spawn(async move {
             loop {
                 let interval = {
@@ -74,24 +66,33 @@ impl JobScheduler {
             }
         }));
 
-        for (kind, enabled) in [("hourly", summaries.0), ("daily", summaries.1)] {
-            if !enabled {
-                continue;
-            }
+        // Summary and caption loops start unconditionally and re-check the
+        // current config each tick, so enabling them from the Settings page
+        // (followed by SIGUSR2 reload) takes effect without a daemon restart.
+        for (kind, period) in [
+            ("hourly", Duration::from_secs(3600)),
+            ("daily", Duration::from_secs(86_400)),
+        ] {
             let cancel = self.cancel.clone();
             let cfg = self.cfg.clone();
             let store = self.store.clone();
             self.handles.push(tokio::spawn(async move {
-                let period = if kind == "hourly" {
-                    Duration::from_secs(3600)
-                } else {
-                    Duration::from_secs(86_400)
-                };
                 loop {
+                    let (active, wait) = {
+                        let c = cfg.lock().await;
+                        let enabled = match kind {
+                            "hourly" => c.summaries.hourly_enabled,
+                            _ => c.summaries.daily_enabled,
+                        };
+                        (
+                            enabled && !c.llm.endpoint.is_empty(),
+                            job_wait(enabled, period),
+                        )
+                    };
                     tokio::select! {
-                        _ = tokio::time::sleep(period) => {
+                        _ = tokio::time::sleep(wait) => {
+                            if !active { continue; }
                             let c = cfg.lock().await.clone();
-                            if c.llm.endpoint.is_empty() { continue; }
                             if let Err(e) = run_summary(&c, &store, kind).await {
                                 warn!(error = %e, kind, "summary job failed");
                             }
@@ -102,31 +103,32 @@ impl JobScheduler {
             }));
         }
 
-        if summaries.2 {
-            let cancel = self.cancel.clone();
-            let cfg = self.cfg.clone();
-            let store = self.store.clone();
-            self.handles.push(tokio::spawn(async move {
-                loop {
-                    let interval = {
-                        let c = cfg.lock().await;
-                        Duration::from_secs(c.capture_descriptions.interval_secs.max(60))
-                    };
-                    tokio::select! {
-                        _ = tokio::time::sleep(interval) => {
-                            let c = cfg.lock().await.clone();
-                            if !c.capture_descriptions.enabled || c.llm.endpoint.is_empty() {
-                                continue;
-                            }
-                            if let Err(e) = run_capture_descriptions(&c, &store).await {
-                                warn!(error = %e, "capture description job failed");
-                            }
+        let cancel = self.cancel.clone();
+        let cfg = self.cfg.clone();
+        let store = self.store.clone();
+        self.handles.push(tokio::spawn(async move {
+            loop {
+                let (active, wait) = {
+                    let c = cfg.lock().await;
+                    let interval =
+                        Duration::from_secs(c.capture_descriptions.interval_secs.max(60));
+                    (
+                        c.capture_descriptions.enabled && !c.llm.endpoint.is_empty(),
+                        job_wait(c.capture_descriptions.enabled, interval),
+                    )
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {
+                        if !active { continue; }
+                        let c = cfg.lock().await.clone();
+                        if let Err(e) = run_capture_descriptions(&c, &store).await {
+                            warn!(error = %e, "capture description job failed");
                         }
-                        _ = cancel.notified() => break,
                     }
+                    _ = cancel.notified() => break,
                 }
-            }));
-        }
+            }
+        }));
 
         // Retention cleanup runs regardless of whether LLM endpoints are set.
         let cancel = self.cancel.clone();
@@ -181,6 +183,16 @@ impl JobScheduler {
 
 /// Remove expired log events plus crop directories and full-frame files.
 /// Returns `(events, artifact_dirs, artifact_files)`.
+/// Longest sleep for a disabled job. Keeps config reloads responsive without
+/// polling when the job is active.
+fn job_wait(active: bool, period: Duration) -> Duration {
+    if active {
+        period
+    } else {
+        period.min(Duration::from_secs(60))
+    }
+}
+
 pub async fn prune_expired(cfg: &Config, store: &SharedStore) -> Result<(usize, usize, usize)> {
     let days = i64::from(cfg.privacy.retention_days);
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - days * 86_400_000;
@@ -310,11 +322,17 @@ struct CaptionCandidate {
 }
 
 /// Collect the recent changed runs that have OCR text and no caption yet.
-fn caption_candidates(events: &[Value], cfg: &Config) -> Vec<CaptionCandidate> {
+/// Captions may exist in LevelDB events (older runs) or in the shared
+/// `capture_descriptions.json` store (user and AI edits).
+fn caption_candidates(
+    events: &[Value],
+    cfg: &Config,
+    existing_descriptions: &std::collections::HashSet<String>,
+) -> Vec<CaptionCandidate> {
     let cutoff = chrono::Utc::now().timestamp_millis()
         - i64::from(cfg.capture_descriptions.lookback_hours) * 3_600_000;
     let mut text_by_run: std::collections::HashMap<&str, String> = Default::default();
-    let mut described: std::collections::HashSet<&str> = Default::default();
+    let mut described: std::collections::HashSet<String> = existing_descriptions.clone();
     let mut runs: Vec<(&str, &str)> = Vec::new();
     for event in events {
         let kind = event
@@ -361,7 +379,7 @@ fn caption_candidates(events: &[Value], cfg: &Config) -> Vec<CaptionCandidate> {
                     .and_then(|p| p.get("run_id"))
                     .and_then(Value::as_str)
                 {
-                    described.insert(id);
+                    described.insert(id.to_string());
                 }
             }
             _ => {}
@@ -369,7 +387,7 @@ fn caption_candidates(events: &[Value], cfg: &Config) -> Vec<CaptionCandidate> {
     }
     runs.into_iter()
         .rev()
-        .filter(|(id, _)| !described.contains(id))
+        .filter(|(id, _)| !described.contains(*id))
         .filter_map(|(id, at)| {
             let text = text_by_run.remove(id)?;
             if text.trim().is_empty() {
@@ -412,9 +430,50 @@ fn parse_captions(response: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+const CAPTURE_DESCRIPTIONS_FILE: &str = "capture_descriptions.json";
+
+fn capture_descriptions_path() -> std::path::PathBuf {
+    Config::data_dir().join(CAPTURE_DESCRIPTIONS_FILE)
+}
+
+fn load_capture_descriptions_at(path: &Path) -> std::collections::HashMap<String, Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persist one AI caption into the same JSON store the Timeline edits. A
+/// caption that already exists (especially a user edit) is never overwritten.
+fn save_capture_description_at(path: &Path, run_id: &str, description: &str) -> Result<bool> {
+    let mut data = load_capture_descriptions_at(path);
+    if data.contains_key(run_id) {
+        return Ok(false);
+    }
+    data.insert(
+        run_id.to_string(),
+        json!({
+            "runId": run_id,
+            "description": description,
+            "source": "ai",
+            "updatedAt": crate::config::now_iso(),
+        }),
+    );
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&data)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(true)
+}
+
 async fn run_capture_descriptions(cfg: &Config, store: &SharedStore) -> Result<()> {
     let events = store.recent_events(crate::store::TAIL_CAP).await;
-    let candidates = caption_candidates(&events, cfg);
+    let path = capture_descriptions_path();
+    let existing: std::collections::HashSet<String> =
+        load_capture_descriptions_at(&path).into_keys().collect();
+    let candidates = caption_candidates(&events, cfg, &existing);
     if candidates.is_empty() {
         return Ok(());
     }
@@ -448,6 +507,9 @@ async fn run_capture_descriptions(cfg: &Config, store: &SharedStore) -> Result<(
     let mut written = 0;
     for (run_id, description) in captions {
         if !known.contains(run_id.as_str()) {
+            continue;
+        }
+        if !save_capture_description_at(&path, &run_id, &description)? {
             continue;
         }
         store
@@ -507,7 +569,7 @@ mod tests {
                 json!({"run_id": "b", "description": "done"}),
             ),
         ];
-        let candidates = caption_candidates(&events, &cfg);
+        let candidates = caption_candidates(&events, &cfg, &Default::default());
         let ids: Vec<_> = candidates.iter().map(|c| c.run_id.as_str()).collect();
         assert_eq!(ids, ["a"]);
         assert_eq!(candidates[0].ocr_text, "hello world");
@@ -525,7 +587,7 @@ mod tests {
             event("ocr_result", &now, json!({"run_id": "b", "text": "two"})),
         ];
         // Newest first: b comes before a.
-        let candidates = caption_candidates(&events, &cfg);
+        let candidates = caption_candidates(&events, &cfg, &Default::default());
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].run_id, "b");
     }
@@ -539,6 +601,47 @@ mod tests {
         let junk =
             json!([{"run_id": "c"}, {"description": "no id"}, {"run_id": "d", "description": ""}]);
         assert!(parse_captions(&junk).is_empty());
+    }
+
+    #[test]
+    fn existing_json_descriptions_are_not_recaptioned() {
+        let cfg = Config::default();
+        let now = chrono::Utc::now().to_rfc3339();
+        let events = vec![
+            event("capture_run", &now, json!({"id": "a", "status": "changed"})),
+            event("ocr_result", &now, json!({"run_id": "a", "text": "hello"})),
+        ];
+        let existing = ["a".to_string()].into_iter().collect();
+        assert!(caption_candidates(&events, &cfg, &existing).is_empty());
+    }
+
+    #[test]
+    fn ai_captions_use_the_shared_json_store_and_keep_user_edits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(CAPTURE_DESCRIPTIONS_FILE);
+        std::fs::write(
+            &path,
+            r#"{"a":{"runId":"a","description":"mine","source":"user","updatedAt":"now"}}"#,
+        )
+        .unwrap();
+        assert!(!save_capture_description_at(&path, "a", "model text").unwrap());
+        assert!(save_capture_description_at(&path, "b", "model text").unwrap());
+        let data = load_capture_descriptions_at(&path);
+        assert_eq!(data["a"]["description"], "mine");
+        assert_eq!(data["b"]["description"], "model text");
+        assert_eq!(data["b"]["source"], "ai");
+    }
+
+    #[test]
+    fn disabled_jobs_wake_at_least_once_a_minute() {
+        assert_eq!(
+            job_wait(false, Duration::from_secs(3600)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            job_wait(true, Duration::from_secs(3600)),
+            Duration::from_secs(3600)
+        );
     }
 
     #[tokio::test]

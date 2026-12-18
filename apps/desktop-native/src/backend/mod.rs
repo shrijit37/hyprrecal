@@ -488,13 +488,17 @@ impl AppState {
             .await
             .ok()
             .and_then(std::result::Result::ok);
+            let allowed_tools = cfg
+                .as_ref()
+                .map(|c| c.chat.allowed_tools.clone())
+                .unwrap_or_default();
             let mut tools = cfg.as_ref().map(chat::local_tool_specs).unwrap_or_default();
             let mut mcp_client: Option<hyprrecal_daemon::mcp::McpClient> = None;
             if let Some(cfg) = &cfg
                 && cfg.mcp.enabled
             {
                 match hyprrecal_daemon::mcp::McpClient::new(&cfg.mcp) {
-                    Ok(client) => match client.list_tools(&cfg.chat.allowed_tools).await {
+                    Ok(client) => match client.list_tools(&allowed_tools).await {
                         Ok(list) => {
                             tools.extend(list.iter().map(chat::ToolSpec::from_mcp));
                             mcp_client = Some(client);
@@ -538,25 +542,29 @@ impl AppState {
                     ))
                 });
                 for call in calls {
-                    let output = if hyprrecal_daemon::mcp::McpTool::parse_qualified(&call.name)
-                        .is_some()
-                    {
-                        match &mcp_client {
-                            Some(client) => client
-                                .call_tool(&call.name, &call.arguments)
-                                .await
-                                .unwrap_or_else(|e| format!("MCP error: {e:#}")),
-                            None => "MCP error: no MCP client".into(),
-                        }
-                    } else {
-                        let name = call.name.clone();
-                        let arguments = call.arguments.clone();
-                        match blocking(move || chat::execute_local_tool(&name, &arguments)).await {
-                            Ok(Ok(output)) => output,
-                            Ok(Err(e)) => format!("tool error: {e:#}"),
-                            Err(e) => format!("tool task: {e}"),
-                        }
-                    };
+                    let output =
+                        if hyprrecal_daemon::mcp::McpTool::parse_qualified(&call.name).is_some() {
+                            match &mcp_client {
+                                Some(client) => client
+                                    .call_tool(&call.name, &call.arguments, &allowed_tools)
+                                    .await
+                                    .unwrap_or_else(|e| format!("MCP error: {e:#}")),
+                                None => "MCP error: no MCP client".into(),
+                            }
+                        } else {
+                            let name = call.name.clone();
+                            let arguments = call.arguments.clone();
+                            let allowed = allowed_tools.clone();
+                            match blocking(move || {
+                                chat::execute_local_tool(&name, &arguments, &allowed)
+                            })
+                            .await
+                            {
+                                Ok(Ok(output)) => output,
+                                Ok(Err(e)) => format!("tool error: {e:#}"),
+                                Err(e) => format!("tool task: {e}"),
+                            }
+                        };
                     this.chat_messages.update(|messages| {
                         messages.push(chat::ChatMessage::tool_result(&call, output))
                     });

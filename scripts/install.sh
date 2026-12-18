@@ -18,13 +18,22 @@ PREFIX="$HOME/.local"
 SUDO=()
 MODE="install"
 DRY=0
+EXPLICIT_PREFIX=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --user) PREFIX="$HOME/.local"; shift ;;
-    --system) PREFIX="/usr/local"; SUDO=(sudo); shift ;;
-    --prefix) PREFIX="${2:-}"; shift 2 ;;
-    --prefix=*) PREFIX="${1#*=}"; shift ;;
+    --user)
+      # An explicit --prefix wins regardless of flag order.
+      [[ $EXPLICIT_PREFIX -eq 1 ]] || PREFIX="$HOME/.local"
+      shift
+      ;;
+    --system)
+      SUDO=(sudo)
+      [[ $EXPLICIT_PREFIX -eq 1 ]] || PREFIX="/usr/local"
+      shift
+      ;;
+    --prefix) PREFIX="${2:-}"; EXPLICIT_PREFIX=1; shift 2 ;;
+    --prefix=*) PREFIX="${1#*=}"; EXPLICIT_PREFIX=1; shift ;;
     --uninstall) MODE="uninstall"; shift ;;
     --dry-run) DRY=1; shift ;;
     -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
