@@ -235,7 +235,7 @@ pub fn local_tool_specs(cfg: &Config) -> Vec<ToolSpec> {
                     "content": { "type": "string" },
                     "version": { "type": "integer", "description": "The version the edit is based on" },
                 },
-                "required": ["id"],
+                "required": ["id", "version"],
             }),
         },
     ];
@@ -413,14 +413,18 @@ fn update_note(args: &Value) -> Result<String> {
     if id.is_empty() {
         bail!("update_note needs the note id");
     }
+    // Optimistic concurrency needs the version the model actually read; an
+    // update without it could silently overwrite a concurrent edit.
+    let version = args
+        .get("version")
+        .and_then(Value::as_u64)
+        .context("update_note needs the note version it is editing")?;
     let notes = notes::load_notes()?;
     let existing = notes
         .iter()
         .find(|note| note.id == id)
         .with_context(|| format!("no note with id '{id}'"))?;
-    if let Some(version) = args.get("version").and_then(Value::as_u64)
-        && version != existing.version
-    {
+    if version != existing.version {
         bail!(
             "note version changed (model saw {}, current is {})",
             version,
@@ -610,6 +614,20 @@ mod tests {
         let spec = ToolSpec::from_mcp(&tool);
         assert_eq!(spec.name, "mcp__docs__search");
         assert_eq!(spec.to_json()["function"]["parameters"]["type"], "object");
+    }
+
+    #[test]
+    fn update_note_requires_the_version_it_is_based_on() {
+        let err = update_note(&json!({ "id": "n1", "content": "new" }))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("version"), "{err}");
+        let tools = local_tool_specs(&Config::default());
+        let update = tools.iter().find(|t| t.name == "update_note").unwrap();
+        assert_eq!(
+            update.to_json()["function"]["parameters"]["required"],
+            json!(["id", "version"])
+        );
     }
 
     #[test]
