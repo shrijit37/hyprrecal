@@ -10,7 +10,7 @@
 //! allow-listed by `chat.allowed_tools`, executed locally, and its result is
 //! fed back to the model as a `tool` message.
 
-use crate::backend::notes;
+use crate::backend::{notes, private_fs};
 use anyhow::{Context, Result, bail};
 use hyprrecal_daemon::{config::Config, mcp::McpTool};
 use serde::{Deserialize, Serialize};
@@ -161,15 +161,10 @@ pub fn load_history() -> Vec<ChatMessage> {
 
 pub fn save_history(history: &[ChatMessage]) -> Result<()> {
     let path = history_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let start = history.len().saturating_sub(MAX_HISTORY);
     let bounded: VecDeque<&ChatMessage> = history[start..].iter().collect();
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&bounded)?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    let serialized = serde_json::to_vec_pretty(&bounded)?;
+    private_fs::write_atomic(&path, &serialized)
 }
 
 fn config() -> Result<Config> {

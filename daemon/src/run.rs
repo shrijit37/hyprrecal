@@ -41,6 +41,10 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
         .unwrap_or_else(|| data_dir.join("leveldb"));
     std::fs::create_dir_all(&db_path)?;
     write_pid_file(&data_dir)?;
+    // Every failure after this point must remove the pid file, otherwise a
+    // failed embedded-daemon start leaves a live pid pointing at the GUI and
+    // blocks later autostart/retry and privacy deletion.
+    let mut pid_guard = PidFileGuard::new(data_dir.clone());
 
     let seed_since = chrono::Utc::now().timestamp_millis() - 86_400_000;
     let seed = if db_path.join("CURRENT").exists() {
@@ -55,7 +59,7 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    rt.block_on(async move {
+    let result = rt.block_on(async move {
         // Apply pending PostgreSQL migrations before writes start. Failure is
         // not fatal: the LevelDB log stays the source of truth.
         let sink = crate::api::PostgresSink::new(&cfg);
@@ -116,7 +120,40 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
         store.close().await?;
         let _ = std::fs::remove_file(data_dir.join("daemon.pid"));
         Ok(())
-    })
+    });
+    if result.is_ok() {
+        // The normal shutdown path already removed the file; avoid a later
+        // guard drop unlinking a pid file written by a fresh daemon.
+        pid_guard.disarm();
+    }
+    result
+}
+
+/// Removes the daemon pid file on every early return from `run`.
+struct PidFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PidFileGuard {
+    fn new(data_dir: PathBuf) -> Self {
+        Self {
+            path: data_dir.join("daemon.pid"),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn write_pid_file(data_dir: &Path) -> Result<()> {
@@ -219,19 +256,56 @@ fn trusted_daemon_name(name: &str, is_self: bool) -> bool {
         )
 }
 
-fn install_reload_handler() -> Result<tokio::sync::mpsc::Receiver<()>> {
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
+/// Process-wide SIGUSR2 fan-out. The embedded app can call `run()` again
+/// after stopping the daemon, so a one-shot install would leave later runs
+/// without config reload. The handler is installed once and every active
+/// receiver is notified.
+struct ReloadHub {
+    subscribers: std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<()>>>,
+}
+
+static RELOAD_HUB: std::sync::OnceLock<ReloadHub> = std::sync::OnceLock::new();
+static RELOAD_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn reload_hub() -> Result<&'static ReloadHub> {
+    if let Some(hub) = RELOAD_HUB.get() {
+        return Ok(hub);
+    }
+    let _guard = RELOAD_INIT
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(hub) = RELOAD_HUB.get() {
+        return Ok(hub);
+    }
+    let mut signals = signal_hook::iterator::Signals::new([libc::SIGUSR2])
+        .context("installing SIGUSR2 reload handler")?;
+    let hub = RELOAD_HUB.get_or_init(|| ReloadHub {
+        subscribers: std::sync::Mutex::new(Vec::new()),
+    });
     std::thread::spawn(move || {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static INSTALLED: AtomicBool = AtomicBool::new(false);
-        if INSTALLED.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let mut signals = signal_hook::iterator::Signals::new([libc::SIGUSR2]).unwrap();
         for _ in signals.forever() {
-            let _ = tx.blocking_send(());
+            let mut subscribers = hub
+                .subscribers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            subscribers.retain(|tx| match tx.try_send(()) {
+                Ok(()) => true,
+                // Keep a full queue: the receiver is alive and will drain it.
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+            });
         }
     });
+    Ok(hub)
+}
+
+fn install_reload_handler() -> Result<tokio::sync::mpsc::Receiver<()>> {
+    let hub = reload_hub()?;
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    hub.subscribers
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .push(tx);
     Ok(rx)
 }
 
@@ -275,6 +349,57 @@ mod tests {
         symlink(&target, &pid_path).unwrap();
         let err = signal_reload(&dir).unwrap_err().to_string();
         assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn startup_failure_removes_the_pid_file() {
+        let dir = temp_dir("startup-failure");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.sock_path = Some(blocker.join("ipc.sock"));
+
+        let previous = std::env::var_os("HYPRRECAL_DATA_DIR");
+        // SAFETY: this unit-test binary has no other HYPRRECAL_DATA_DIR user.
+        unsafe { std::env::set_var("HYPRRECAL_DATA_DIR", &dir) };
+        let result = run(cfg, dir.join("config.json"));
+        match previous {
+            Some(value) => {
+                // SAFETY: restoring the value captured above.
+                unsafe { std::env::set_var("HYPRRECAL_DATA_DIR", value) };
+            }
+            None => {
+                // SAFETY: no other test reads this variable.
+                unsafe { std::env::remove_var("HYPRRECAL_DATA_DIR") };
+            }
+        }
+        assert!(result.is_err(), "startup unexpectedly succeeded");
+        assert!(
+            !dir.join("daemon.pid").exists(),
+            "failed startup left a stale daemon.pid"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_handler_notifies_every_active_run() {
+        let mut first = install_reload_handler().unwrap();
+        let mut second = install_reload_handler().unwrap();
+        // SAFETY: SIGUSR2 is handled process-wide by the reload hub.
+        assert_eq!(
+            unsafe { libc::kill(std::process::id() as i32, libc::SIGUSR2) },
+            0
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut first_got = false;
+        let mut second_got = false;
+        while std::time::Instant::now() < deadline && !(first_got && second_got) {
+            first_got |= first.try_recv().is_ok();
+            second_got |= second.try_recv().is_ok();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(first_got, "first run did not receive SIGUSR2");
+        assert!(second_got, "second run did not receive SIGUSR2");
     }
 
     #[test]

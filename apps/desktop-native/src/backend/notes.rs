@@ -7,6 +7,8 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
+use super::private_fs;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Note {
@@ -46,13 +48,8 @@ fn load_notes_unlocked() -> Result<Vec<Note>> {
 
 fn save_notes_unlocked(notes: &[Note]) -> Result<()> {
     let path = notes_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(notes)?)?;
-    fs::rename(tmp, path)?;
-    Ok(())
+    let serialized = serde_json::to_vec_pretty(notes)?;
+    private_fs::write_atomic(&path, &serialized)
 }
 
 pub fn load_notes() -> Result<Vec<Note>> {

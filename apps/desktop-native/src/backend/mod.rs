@@ -3,6 +3,7 @@ pub mod chat;
 pub mod config;
 pub mod health;
 pub mod notes;
+mod private_fs;
 pub mod snapshot;
 
 use nsh_core::prelude::*;
@@ -593,7 +594,6 @@ impl AppState {
         self.spawn_app(async move {
             let result = blocking(move || -> Result<String, String> {
                 let dir = hyprrecal_daemon::config::Config::data_dir();
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let path = dir.join(format!(
                     "export-{}.json",
                     chrono::Utc::now().format("%Y%m%d-%H%M%S")
@@ -603,9 +603,11 @@ impl AppState {
                     "snapshot": snapshot,
                     "health": health,
                 });
-                std::fs::write(
+                private_fs::write_atomic(
                     &path,
-                    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?,
+                    serde_json::to_string_pretty(&doc)
+                        .map_err(|e| e.to_string())?
+                        .as_bytes(),
                 )
                 .map_err(|e| e.to_string())?;
                 Ok(path.display().to_string())
