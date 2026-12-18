@@ -315,10 +315,10 @@ impl AppState {
             // The daemon runs on a blocking thread; its result comes back to
             // this task, so signals are only touched on the engine thread.
             let result = blocking(|| {
-                let config_path = hyprrecal_daemon::config::Config::default_path();
-                let cfg = hyprrecal_daemon::config::Config::load_or_default(&config_path)
+                let config_path = crate::daemon::config::Config::default_path();
+                let cfg = crate::daemon::config::Config::load_or_default(&config_path)
                     .map_err(|e| format!("Config load failed: {e}"))?;
-                hyprrecal_daemon::run::run(cfg, config_path)
+                crate::daemon::run::run(cfg, config_path)
                     .map_err(|e| format!("Daemon exited: {e:#}"))
             })
             .await;
@@ -477,7 +477,14 @@ impl AppState {
             return;
         }
         let this = self.clone();
-        let context = chat::context_from_snapshot(self.snapshot.get().flatten().as_ref());
+        let snapshot = self.snapshot.get().flatten();
+        let context = chat::context_from_snapshot(snapshot.as_ref());
+        let snapshot_events = std::sync::Arc::new(
+            snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.events.clone())
+                .unwrap_or_default(),
+        );
         let mut history = self.chat_messages.get();
         let prior_len = history.len();
         history.push(chat::ChatMessage::user(draft.clone()));
@@ -487,8 +494,8 @@ impl AppState {
         self.chat_busy.set(true);
         self.spawn_app(async move {
             let cfg = blocking(|| {
-                hyprrecal_daemon::config::Config::load_or_default(
-                    &hyprrecal_daemon::config::Config::default_path(),
+                crate::daemon::config::Config::load_or_default(
+                    &crate::daemon::config::Config::default_path(),
                 )
                 .map_err(|e| e.to_string())
             })
@@ -500,11 +507,11 @@ impl AppState {
                 .map(|c| c.chat.allowed_tools.clone())
                 .unwrap_or_default();
             let mut tools = cfg.as_ref().map(chat::local_tool_specs).unwrap_or_default();
-            let mut mcp_client: Option<hyprrecal_daemon::mcp::McpClient> = None;
+            let mut mcp_client: Option<crate::daemon::mcp::McpClient> = None;
             if let Some(cfg) = &cfg
                 && cfg.mcp.enabled
             {
-                match hyprrecal_daemon::mcp::McpClient::new(&cfg.mcp) {
+                match crate::daemon::mcp::McpClient::new(&cfg.mcp) {
                     Ok(client) => match client.list_tools(&allowed_tools).await {
                         Ok(list) => {
                             tools.extend(list.iter().map(chat::ToolSpec::from_mcp));
@@ -556,7 +563,7 @@ impl AppState {
                 });
                 for call in calls {
                     let output =
-                        if hyprrecal_daemon::mcp::McpTool::parse_qualified(&call.name).is_some() {
+                        if crate::daemon::mcp::McpTool::parse_qualified(&call.name).is_some() {
                             match &mcp_client {
                                 Some(client) => client
                                     .call_tool(&call.name, &call.arguments, &allowed_tools)
@@ -568,8 +575,9 @@ impl AppState {
                             let name = call.name.clone();
                             let arguments = call.arguments.clone();
                             let allowed = allowed_tools.clone();
+                            let events = snapshot_events.clone();
                             match blocking(move || {
-                                chat::execute_local_tool(&name, &arguments, &allowed)
+                                chat::execute_local_tool(&name, &arguments, &allowed, &events)
                             })
                             .await
                             {
@@ -624,7 +632,7 @@ impl AppState {
         let this = self.clone();
         self.spawn_app(async move {
             let result = blocking(move || -> Result<String, String> {
-                let dir = hyprrecal_daemon::config::Config::data_dir();
+                let dir = crate::daemon::config::Config::data_dir();
                 let path = dir.join(format!(
                     "export-{}.json",
                     chrono::Utc::now().format("%Y%m%d-%H%M%S")
@@ -666,19 +674,19 @@ impl AppState {
             let this = self.clone();
             self.spawn_app(async move {
                 let result = blocking(|| -> Result<(), String> {
-                    let config_path = hyprrecal_daemon::config::Config::default_path();
+                    let config_path = crate::daemon::config::Config::default_path();
                     let config = if config_path.exists() {
-                        hyprrecal_daemon::config::Config::load(&config_path)
+                        crate::daemon::config::Config::load(&config_path)
                             .map_err(|e| format!("Cannot verify the daemon is stopped: {e}"))?
                     } else {
-                        hyprrecal_daemon::config::Config::default()
+                        crate::daemon::config::Config::default()
                     };
                     let path = config.event_log_dir();
                     // Hold the same exclusive lock the daemon takes before
                     // opening LevelDB across the liveness probe and deletion.
                     // A daemon cannot start in between, and a live daemon or
                     // another deletion makes acquisition fail closed.
-                    let _lock = hyprrecal_daemon::lock::EventLogLock::try_acquire(&path)
+                    let _lock = crate::daemon::lock::EventLogLock::try_acquire(&path)
                         .map_err(|e| format!("Cannot delete the event log: {e}"))?;
                     // Fresh synchronous probe under the lock; cached UI health
                     // can be stale or unknown while loading.

@@ -14,7 +14,7 @@ fn main() -> impl std::process::Termination {
     // The GUI is the whole product: it can print the daemon's default
     // config so scripts never need a separate daemon binary.
     if std::env::args().any(|arg| arg == "--print-default-config") {
-        let config = hyprrecal_daemon::config::Config::default();
+        let config = hyprrecal_desktop_native::daemon::config::Config::default();
         println!(
             "{}",
             serde_json::to_string_pretty(&config).expect("config serializes")

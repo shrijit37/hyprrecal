@@ -9,29 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  daemon:
-    name: daemon (fmt, clippy, test)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: daemon
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: daemon -> target
-      - name: Format
-        run: cargo fmt --all -- --check
-      - name: Lint
-        run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: Test
-        run: cargo test --all-targets
-
-  desktop-native:
-    name: desktop-native (fmt, clippy, test)
+  crate:
+    name: desktop-native (fmt, clippy, test, headless)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -55,3 +34,9 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --all-targets
+      - name: Lint headless daemon
+        run: cargo clippy --no-default-features --lib --bin hyprrecal-daemon -- -D warnings
+      - name: Test headless daemon
+        run: cargo test --no-default-features --lib
+      - name: Build headless daemon
+        run: cargo build --no-default-features --bin hyprrecal-daemon

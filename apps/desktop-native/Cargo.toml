@@ -5,29 +5,63 @@ name = "hyprrecal-desktop-native"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "hyprrecal-desktop-native"
+
+[features]
+default = ["gui"]
+# GUI frontend. The daemon core always builds; this adds the NSH UI and the
+# desktop entry point. Build the daemon alone with
+# `cargo build --no-default-features --bin hyprrecal-daemon`.
+gui = [
+  "dep:nsh-core",
+  "dep:nsh-base",
+  "dep:env_logger",
+  "dep:nsh-platform-linux",
+  "dep:nsh-platform-macos",
+  "dep:nsh-platform-windows",
+]
+
+[[bin]]
+name = "hyprrecal-desktop-native"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "hyprrecal-daemon"
+path = "src/bin/hyprrecal-daemon.rs"
 
 [dependencies]
-nsh-core = "0.10"
-nsh-base = "0.10"
 anyhow = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-hyprrecal-daemon = { path = "../../daemon" }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+env_logger = { version = "0.11", optional = true }
+libc = "0.2"
+nsh-base = { version = "0.10", optional = true }
+nsh-core = { version = "0.10", optional = true }
+png = "0.18"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusty-leveldb-arc = { version = "2", features = ["async", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-libc = "0.2"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-env_logger = "0.11"
+sha2 = "0.10"
+signal-hook = "0.3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.10", default-features = false, features = ["svg", "net"] }
+nsh-platform-linux = { version = "0.10", default-features = false, features = ["svg", "net"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.10", default-features = false, features = ["svg"] }
+nsh-platform-macos = { version = "0.10", default-features = false, features = ["svg"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.10", default-features = false, features = ["svg", "net"] }
+nsh-platform-windows = { version = "0.10", default-features = false, features = ["svg", "net"], optional = true }
 
 [dev-dependencies]
 nsh-engine = "0.10"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 nsh-testing = "0.10"
+tempfile = "3"

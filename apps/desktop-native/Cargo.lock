@@ -2053,36 +2053,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "hyprrecal-daemon"
+name = "hyprrecal-desktop-native"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
  "directories",
- "libc",
- "png",
- "regex",
- "reqwest",
- "rusty-leveldb-arc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "signal-hook",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "hyprrecal-desktop-native"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
  "env_logger",
- "hyprrecal-daemon",
  "libc",
  "nsh-base",
  "nsh-core",
@@ -2091,10 +2069,19 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
+ "png",
+ "regex",
  "reqwest",
+ "rusty-leveldb-arc",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "signal-hook",
+ "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -4992,6 +4979,19 @@ name = "target-lexicon"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.4",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "tendril"

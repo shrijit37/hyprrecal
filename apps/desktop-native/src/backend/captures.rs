@@ -4,8 +4,8 @@
 //! file), so the GUI never holds base64 copies of screenshots in memory.
 //! Descriptions are a small JSON store in the daemon's data directory.
 
+use crate::daemon::{config::Config, descriptions};
 use anyhow::{Context, Result};
-use hyprrecal_daemon::{config::Config, descriptions};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::PathBuf};
 

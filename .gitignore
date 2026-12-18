@@ -1,7 +1,6 @@
 # Rust build artifacts (can be multi-gigabyte)
 /target/
 /dist/
-daemon/target/
 **/target/
 
 # Local development runtime state
@@ -19,3 +18,8 @@ config.json
 .idea/
 .vscode/
 .DS_Store
+
+# Agent tooling and local config
+.agents/
+opencode.json
+skills-lock.json

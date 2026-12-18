@@ -1,0 +1,8 @@
+# Keep editor diagnostics aligned with CI:
+#   cargo clippy --all-targets --all-features -- -D warnings
+# The GUI profile is checked by default; the headless daemon is checked with
+# `--no-default-features`.
+
+[check]
+command = "clippy"
+extraArgs = ["--all-targets", "--all-features"]

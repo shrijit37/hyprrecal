@@ -16,8 +16,8 @@
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MANIFEST="$ROOT/daemon/Cargo.toml"
-BIN="$ROOT/daemon/target/debug/hyprrecal-daemon"
+MANIFEST="$ROOT/apps/desktop-native/Cargo.toml"
+BIN="$ROOT/apps/desktop-native/target/debug/hyprrecal-daemon"
 DEV_ROOT="${HYPRRECAL_DEV_DIR:-$ROOT/.dev}"
 CONFIG="$DEV_ROOT/config.json"
 DATA="$DEV_ROOT/data"
@@ -62,9 +62,9 @@ command -v grim >/dev/null || warn "grim not found; screenshot_command will fail
 mkdir -p "$DATA"
 
 # --- build -----------------------------------------------------------------
-if [[ $REBUILD -eq 1 ]] || [[ ! -x "$BIN" ]] || find "$ROOT/daemon/src" "$ROOT/daemon/tests" "$MANIFEST" -newer "$BIN" -print -quit | grep -q .; then
+if [[ $REBUILD -eq 1 ]] || [[ ! -x "$BIN" ]] || find "$ROOT/apps/desktop-native/src" "$ROOT/apps/desktop-native/tests" "$MANIFEST" -newer "$BIN" -print -quit | grep -q .; then
   info "building debug binary..."
-  (cd "$ROOT" && cargo build --manifest-path "$MANIFEST")
+  (cd "$ROOT" && cargo build --manifest-path "$MANIFEST" --no-default-features --bin hyprrecal-daemon)
 fi
 
 # --- config ----------------------------------------------------------------

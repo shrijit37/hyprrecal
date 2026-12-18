@@ -1,65 +1,160 @@
 # HyprRecal
 
-Hyprland-first, local-first screen memory / work copilot (early, Rust-native).
+HyprRecal is a screen memory and work copilot for Hyprland. It is local-first
+and lightweight.
 
-HyprRecal watches the focused Hyprland window, captures screenshots on an interval, detects meaningful visual changes, stores time-backed records locally, and exposes that context to a native desktop GUI.
+The Rust daemon watches the focused Hyprland window. It captures screenshots on
+a fixed interval or from Hyprland focus events. It detects visual changes and
+stores time-backed records with window context. The native desktop app shows
+the records. The app can also run the daemon in the same process.
 
-## What's in this repo
+## What this repository contains
 
-- `daemon/` — Rust daemon library + `hyprrecal-daemon` CLI (capture, focus inference, diff/OCR/embedding/vector pipeline, jobs, PostgreSQL sink, HTTPS MCP client, local LevelDB event log, local IPC snapshot socket)
-- `apps/desktop-native/` — **Rust-native Native Shell (NSH) desktop GUI** (no webview); primary app, one binary with an embedded daemon
-- `apps/desktop/` — legacy Tauri + React GUI (kept as reference during the shift; not the primary app)
-- `scripts/` — dev/start/install/package helpers
-- `AGENTS.md` — architecture, privacy rules, and development conventions
+- `apps/desktop-native/`: the single Rust crate. It has one workspace and one
+  lockfile. It builds two entry points:
+  - `hyprrecal-desktop-native`: the Rust-native Native Shell (NSH) desktop app.
+    It has no webview. One binary contains the GUI and an embedded daemon.
+  - `hyprrecal-daemon`: the headless CLI. Build it with
+    `--no-default-features --bin hyprrecal-daemon`. It has no NSH or GUI
+    dependencies.
+- `scripts/`: scripts for development, start, package, and install.
+- `AGENTS.md`: the architecture, privacy rules, and development conventions for
+  coding agents.
 
-## Status (early but runnable)
+The daemon core is the `apps/desktop-native/src/daemon/` module tree. It does
+focus inference, capture, change detection, OCR, embeddings, jobs, summaries,
+memory insights, PostgreSQL output, and the MCP client. It also provides the
+LevelDB event log, the local IPC socket, the stdio MCP server, and a local
+vector store. The `gui` feature is on by default and adds the NSH GUI. The
+`daemon` module never imports `backend` or `ui`.
 
-Implemented / working now:
+## Status
 
-- Hyprland-first focus observation (class, title, workspace, monitor, pid, fullscreen, geometry) + default skip/privacy rules (video, games, private/incognito, password managers, user regex/workspace rules)
-- Interval capture + pixel-diff change detection (grayscale, XOR/absolute difference, connected-component regions, idle threshold)
-- Focused-window capture: when `capture.capture_focused_window` is on, `grim` uses the reported focused window geometry (`-g`) and the run is skipped if geometry is missing; other screenshot commands fall back to their configured behavior
-- Idle debounce (`capture.idle_debounce_secs`) delays the next capture after an idle frame
-- Local append-only LevelDB event log (time-backed) + local Unix-socket snapshot endpoint for GUI reads
-- Retention cleanup: hourly (and startup) deletion of events, crop directories, and full-frame files older than `privacy.retention_days`, using recorded capture-run timestamps (not file mtimes)
-- Retention modes: `off`, `hash_only`, `cropped_diff` (default; crop PNGs only), `full_frame` (explicit opt-in full screenshots stored under `frames/`)
-- Rust-native NSH desktop app with structured native UI components (cards, tables, badges, meters, forms — no raw JSON dumps) and one embedded daemon process:
-  - Dashboard (live snapshot/health, today's timeline, idle ratio, skipped windows)
-  - Timeline (capture-run cards, crop gallery/lightbox, editable descriptions, event table)
-  - Projects (inferred projects with confidence/threshold meters, tracking rules)
-  - Summaries (hourly/daily summary cards with ranges, model and token metadata)
-  - Chat (structured tool-call/tool-result cards, local notes, vector query, and MCP tools)
-  - Notes (local `notes.json`, create/edit/delete)
-  - Settings (typed controls bound to the real `config.json`; validates, preserves redacted secrets, signals daemon reload; includes focused capture, idle debounce, retention days)
-  - Privacy / Data (skip audit grouped by reason, rule cards, retention controls, export, confirmed delete)
-  - Embedded in-process daemon autostart + refresh/polling
-- Tests: daemon unit/integration (`cargo test --manifest-path daemon/Cargo.toml`) and native headless UI/integration (`cd apps/desktop-native && cargo test`)
+HyprRecal is early but runnable.
 
-Implemented but needing your endpoints/credentials to be live:
+### Implemented and working
 
-- PostgreSQL persistence: forward-only embedded migrations (`daemon/migrations/`, `hyprrecal-daemon migrate-db`), idempotent schema + `runs` table/indexes, psql writes
-- Vector-store search: chat `vector_query` tool (embeds the query, queries the store)
-- LLM project tracking, summaries, and capture descriptions (daemon jobs)
-- Chat tool execution: notes (`read_note`/`update_note`), vector search, and HTTPS MCP tools
-- MCP HTTPS client: JSON-RPC over Streamable HTTP, https-only by default, timeouts, no redirects, per-server API-key env, bounded tool results
+- Focus observation for Hyprland: class, title, workspace, monitor, pid,
+  fullscreen state, geometry, process name, browser tab, and terminal context.
+- Default skip rules for video players, games, password managers, secret
+  managers, and fullscreen windows. The daemon also supports user regex and
+  workspace rules.
+- Capture modes: `capture.mode = "interval"` (default) uses
+  `capture.interval_secs`. `capture.mode = "smart"` listens to Hyprland focus
+  events, applies `smart_min_interval_secs`, and uses
+  `smart_max_interval_secs` as a heartbeat.
+- Change detection: grayscale, XOR or absolute difference, connected-component
+  regions, and an idle threshold. An unchanged frame hash skips diff work, and
+  OCR results are cached by crop hash.
+- Focused-window capture: when `capture.capture_focused_window` is true, `grim`
+  uses the focused window geometry (`-g`). If geometry is missing, the daemon
+  skips the run. Other screenshot commands use their set behavior.
+- Idle debounce: after an idle frame, the next capture delay is the larger of
+  `capture.interval_secs` and `capture.idle_debounce_secs`.
+- Canonical capture records: each capture writes a `capture_manifest` with the
+  focus, window context, original image metadata, crop links, and diff stats.
+  OCR and embeddings join by `run_id`. Tombstones hide deleted originals.
+- Local append-only LevelDB event log with timestamps. A local Unix-socket
+  snapshot endpoint serves the GUI, and `POST /summary` accepts custom summary
+  triggers.
+- Retention modes: `off`, `hash_only`, `cropped_diff` (default, crop PNGs only),
+  `curated` (originals kept until a summary deletes them), and `full_frame`
+  (explicit full screenshots in `frames/`).
+- Retention cleanup: every hour and at startup, the daemon deletes expired
+  events, crop directories, frame files, and local vector records. Crops use
+  `privacy.crop_ttl_hours` (default 3). Cleanup uses recorded capture times, not
+  file modification times.
+- Summaries: cron-like hourly, daily, and weekly schedules plus custom triggers.
+  Summaries group captures by activity and, in `curated` mode, apply bounded
+  keep or delete decisions only for run ids included in the prompt.
+- Local vector store: the default `vector_store.adapter = "local"` keeps bounded
+  JSONL records under the data directory. The `http` adapter uses a configured
+  endpoint.
+- Memory insights: an optional advisory job writes `memory_insight` events for
+  patterns such as rabbit holes, context switching, and late-night activity.
+  It never changes config, projects, or notes.
+- Rust-native NSH desktop app with structured native components (cards, tables,
+  badges, meters, and forms). It does not show raw JSON dumps. One embedded
+  daemon process:
+  - Dashboard: live snapshot and health, today's timeline, idle ratio, and
+    skipped windows.
+  - Timeline: rolling 24-hour activity bar with status blocks and hover or focus
+    tooltips. The page also has capture-run cards, a crop gallery and lightbox,
+    editable descriptions, and an event table.
+  - Projects: inferred projects with confidence and threshold meters, and
+    tracking rules.
+  - Summaries: summary cards with ranges, model, token metadata, curation
+    outcomes, and advisory memory insights.
+  - Chat: structured tool-call and tool-result cards, notes, capture search,
+    summaries, projects, memory insights, vector query, web search, and MCP
+    tools.
+  - Notes: local `notes.json` with create, edit, and delete.
+  - Settings: typed controls bound to the real `config.json`. The page validates
+    values, keeps redacted secrets, and signals a daemon reload. It includes
+    capture mode, smart intervals, crop TTL, retention, summaries, memory, web
+    search, and MCP controls.
+  - Privacy / Data: skip audit grouped by reason, rule cards, retention
+    controls, export, and confirmed delete.
+- External MCP client over HTTPS and an exposed read-only stdio MCP server for
+  capture search, capture detail, summaries, projects, memory insights, and
+  vector query.
+- CLI commands: `run`, `check`, `reload-config`, `migrate-db`, `gui-schema`,
+  `init-config`, `query`, `summarize`, and `mcp-server`.
+- Tests: daemon unit and integration tests, and native headless UI tests. The
+  same crate tests the GUI profile and the headless daemon profile.
 
-Not included yet:
+### Implemented but needs endpoints or credentials
 
-- Live integration verification against real PostgreSQL / vector store / LLM / MCP endpoints (needs credentials; local test doubles cover parsing/client behavior)
-- Rich screenshot annotation UI beyond the crop viewer
-- Code signing / store distribution (local packaging works: `scripts/package.sh`)
+- PostgreSQL persistence: forward-only embedded migrations
+  (`apps/desktop-native/migrations/`, `hyprrecal-daemon migrate-db`), an idempotent schema
+  with a `runs` table and indexes, and a bounded background writer through the
+  `psql` client.
+- OCR, embeddings, LLM project tracking, summaries with curation, and AI
+  capture descriptions.
+- Chat and local tools: notes, capture search, summaries, projects, memory
+  insights, and vector search. Mutating local tools depend on
+  `chat.allowed_tools`.
+- Web search: disabled by default. Enable `web_search` and select Brave, Tavily,
+  or a custom JSON endpoint. The tool sends only a bounded query text.
+- MCP HTTPS client and read-only MCP stdio server.
+
+### Not included yet
+
+- Todo management: there is no todo store or todo page, so the agent has no todo
+  tools.
+- Project mutation actions: project inference is advisory and read-only. There
+  are no actions that create, rename, or confirm projects.
+- Action confirmation prompts: local mutation permission comes from
+  `chat.allowed_tools`. There is no per-action approval dialog.
+- MCP server mutation tools: the exposed MCP server is read-only.
+- Full learning memory: memory insights use bounded heuristics over captures and
+  summaries. They do not train a model.
+- Live integration tests against real PostgreSQL, vector, LLM, search, and MCP
+  endpoints. These need credentials. Local test doubles cover parsing and client
+  behavior.
+- Rich screenshot annotation beyond the crop viewer.
+- Code signing and store distribution. Local packaging works with
+  `scripts/package.sh`.
 
 ## Requirements
 
-- Linux + Hyprland (Wayland)
-- Rust toolchain (`cargo`)
-- `grim` for screenshots (Wayland screenshot command)
-- Python 3 (for helper scripts)
-- NSH CLI (`nsh`) for `nsh run/check` and packaging workflows (optional for `cargo run`)
+- Linux with Hyprland (Wayland).
+- Rust toolchain (`cargo`).
+- `grim` for screenshots.
+- Python 3 for the development scripts.
+- The `nsh` CLI for `scripts/start.sh`, `nsh check`, and packaging. You can use
+  `cargo run` without `nsh`.
+- PostgreSQL `psql` client for PostgreSQL persistence (optional).
+- Linux GUI build dependencies: `pkg-config`, GTK 4 development files, Pango
+  development files, and Fontconfig development files. On Debian or Ubuntu:
 
-## Quick start (dev)
+  ```bash
+  sudo apt install pkg-config libgtk-4-dev libpango1.0-dev libfontconfig-dev
+  ```
 
-Build and run the native GUI with its embedded daemon (one process):
+## Quick start (development)
+
+Build and run the native app with its embedded daemon:
 
 ```bash
 ./scripts/start.sh
@@ -73,56 +168,133 @@ Options:
 ./scripts/start.sh --release
 ```
 
-The script uses a dev config/data dir (`.dev/` by default) and runs the native GUI with the daemon embedded in the same process. Set `HYPRRECAL_DEV_DIR` to move the dev state, or `HYPRRECAL_NO_EMBEDDED_DAEMON=1` to use an external daemon.
+The script uses `.dev/` for the development config and data. Set
+`HYPRRECAL_DEV_DIR` to use a different directory. Set
+`HYPRRECAL_NO_EMBEDDED_DAEMON=1` to use an external daemon.
 
-## Run pieces manually
+## Run the components manually
 
-Daemon:
-
-```bash
-cargo run --manifest-path daemon/Cargo.toml -- run
-```
-
-Native GUI:
+Run all commands from `apps/desktop-native`:
 
 ```bash
 cd apps/desktop-native
+```
+
+Headless daemon:
+
+```bash
+cargo run --no-default-features --bin hyprrecal-daemon -- run
+```
+
+Trigger a custom summary for a running daemon:
+
+```bash
+cargo run --no-default-features --bin hyprrecal-daemon -- summarize --minutes 30 --reason break
+```
+
+Run the read-only MCP stdio server:
+
+```bash
+cargo run --no-default-features --bin hyprrecal-daemon -- mcp-server
+```
+
+Native app:
+
+```bash
 cargo run
 # or
 nsh run .
 ```
 
-## Config
+Use `cargo run -- --print-default-config` to print a default config document.
+Use `cargo build --no-default-features --bin hyprrecal-daemon` to build the
+headless daemon without the GUI dependencies.
 
-Default config path: `~/.config/hyprrecal/config.json` (or `HYPRRECAL_CONFIG`).
+## Runtime modes
 
-The GUI Settings page edits the real config file. Secrets (like the database URI) are redacted in UI reads and preserved when saving unless replaced. The daemon reloads config on SIGUSR2 (`hyprrecal-daemon reload-config`) and rejects invalid configs while keeping the previous one active. Key groups: `daemon`, `capture`, `privacy`, `diff`, `ocr`, `embeddings`, `vector_store`, `database`, `llm`, `project_tracking`, `summaries`, `capture_descriptions`, `chat`, `mcp`, `gui_settings`; see `daemon/src/config.rs` and `AGENTS.md` for details.
+- Embedded: the native app runs the daemon in its own process. This is the
+  default. The app starts the daemon when no external daemon runs.
+- External: start `hyprrecal-daemon run` directly or under a process supervisor
+  such as a systemd user service. Start the app with
+  `HYPRRECAL_NO_EMBEDDED_DAEMON=1`. The app reads the daemon IPC socket. The
+  daemon reloads on SIGUSR2 (`hyprrecal-daemon reload-config`).
+- One-shot: CLI commands such as `check`, `query`, `summarize`, `migrate-db`,
+  and `mcp-server` read config, data, or a running daemon and then exit.
 
-API keys come from environment variables named by each service's `api_key_env` (defaults: `HYPRRECAL_OCR_API_KEY`, `HYPRRECAL_EMBEDDING_API_KEY`, `HYPRRECAL_VECTOR_API_KEY`, `HYPRRECAL_LLM_API_KEY`); the database URI resolves `DATABASE_URL` first.
+## Configuration
+
+Default config path: `~/.config/hyprrecal/config.json` (or
+`HYPRRECAL_CONFIG`).
+
+The Settings page edits the real config file. It validates the values and hides
+secrets. It keeps the stored database URI unless you replace it. A running
+daemon reloads the config. The embedded app delivers the reload in-process. An
+external daemon receives SIGUSR2 (`hyprrecal-daemon reload-config`). If the
+config is invalid, the daemon rejects it and keeps the previous config active.
+
+Key groups: `daemon`, `capture`, `privacy`, `diff`, `ocr`, `embeddings`,
+`vector_store`, `database`, `llm`, `project_tracking`, `summaries`, `memory`,
+`capture_descriptions`, `chat`, `mcp`, `web_search`, and `gui_settings`. See
+`apps/desktop-native/src/daemon/config.rs` and `AGENTS.md` for details.
+
+Important settings:
+
+- `capture.mode`: `interval` or `smart`.
+- `capture.smart_min_interval_secs` and `capture.smart_max_interval_secs`.
+- `privacy.retention_mode`: `off`, `hash_only`, `cropped_diff`, `curated`, or
+  `full_frame`.
+- `privacy.crop_ttl_hours`: crop lifetime (default 3).
+- `vector_store.adapter`: `local` (default) or `http`.
+- `summaries.hourly_enabled`, `daily_enabled`, `weekly_enabled`, cron fields,
+  `curation_enabled`, and context limits.
+- `memory.enabled`, interval, lookback, minimum runs, and minimum confidence.
+- `chat.allowed_tools`: exact tool names or prefix wildcards.
+- `web_search.enabled`, `provider`, `endpoint`, `api_key_env`, timeout, and
+  maximum results.
+
+API keys come from environment variables named by each service's `api_key_env`
+field. The defaults are `HYPRRECAL_OCR_API_KEY`, `HYPRRECAL_EMBEDDING_API_KEY`,
+`HYPRRECAL_VECTOR_API_KEY`, `HYPRRECAL_LLM_API_KEY`, and
+`HYPRRECAL_WEB_SEARCH_API_KEY`. The database URI resolves from `DATABASE_URL`
+first.
 
 ## Local data
 
-Default data dir: `~/.local/share/hyprrecal/` (or `HYPRRECAL_DATA_DIR`)
+Default data directory: `~/.local/share/hyprrecal/` (or
+`HYPRRECAL_DATA_DIR`).
 
-- `leveldb/` — event log (time-backed)
-- `ipc.sock` — daemon snapshot socket (user-only, read-only)
-- `daemon.pid` — daemon pid
-- `notes.json` — GUI notes
-- `crops/<run_id>/` — cropped diff PNGs (`cropped_diff` default / `full_frame`)
-- `frames/<run_id>.png` — full frames only when `retention_mode = full_frame`
-- `capture_descriptions.json` — editable capture descriptions
+- `leveldb/`: the event log with timestamps.
+- `ipc.sock`: the daemon IPC socket. It is user-only. `GET /snapshot` is
+  read-only and `POST /summary` accepts a custom summary trigger.
+- `daemon.pid`: the daemon pid.
+- `notes.json`: GUI notes.
+- `crops/<run_id>/`: cropped diff PNGs (`cropped_diff` default, `curated`, and
+  `full_frame`).
+- `frames/<run_id>.png`: original screenshots in `curated` and `full_frame`
+  modes. Summaries can delete curated originals and write tombstones.
+- `vectors/<collection>.jsonl`: local vector records when the local adapter is
+  enabled.
+- `capture_descriptions.json`: editable capture descriptions.
+- `chat_history.json`: bounded chat transcript.
 
-Retention cleanup removes expired events and artifacts according to `privacy.retention_days` (default 30).
+Retention cleanup removes expired events and artifacts according to
+`privacy.retention_days` (default 30). Crops use `privacy.crop_ttl_hours`
+(default 3).
 
-## Install (local/user)
+## Install (local or user)
 
 ```bash
 ./scripts/install.sh --user
 ```
 
-This packages the app if needed (`scripts/package.sh`) and installs the single binary as `~/.local/bin/hyprrecal-desktop`, plus a desktop entry, AppStream metainfo and icons. The app starts its embedded daemon automatically when no external daemon is running.
+The script packages the app if needed (`scripts/package.sh`). It installs the
+single binary as `~/.local/bin/hyprrecal-desktop`, plus a desktop entry,
+AppStream metainfo, and icons. The app starts its embedded daemon when no
+external daemon runs.
 
-Options: `--system` (`/usr/local`, sudo), `--prefix <dir>`, `--uninstall` (removes the binary/desktop entries but keeps config and data), `--dry-run`.
+Options: `--system` (`/usr/local`, sudo), `--prefix <dir>`, `--uninstall`
+(removes the binary and desktop entries but keeps config and data), and
+`--dry-run`.
 
 ## Package (local release artifacts)
 
@@ -130,32 +302,41 @@ Options: `--system` (`/usr/local`, sudo), `--prefix <dir>`, `--uninstall` (remov
 ./scripts/package.sh
 ```
 
-Artifacts are written to `dist/`:
+Artifacts go to `dist/`:
 
-- `dist/HyprRecal/` — self-contained Linux app directory (single binary + desktop entry, metainfo and icons)
-- `dist/HyprRecal.tar.gz` — distributable tarball of the same app directory
+- `dist/HyprRecal/`: a self-contained Linux app directory (single binary,
+  desktop entry, metainfo, and icons).
+- `dist/HyprRecal.tar.gz`: a distributable tarball of the same directory.
 
-## Privacy / safety model
+## Privacy and safety model
 
-- Skip rules are enforced before capture and before network work (privacy-sensitive windows/categories are skipped by default).
-- Local-first storage by default; full screenshots are only stored when the user explicitly selects `retention_mode = full_frame`.
-- Network/LLM/vector features are config-gated and stay explicit/bounded (timeouts, retries, payload caps); capture never blocks on network work.
-- No secrets are written to source, config snapshots, or exports; the GUI redacts them.
+- The daemon enforces skip rules before capture and before network work. It
+  skips privacy-sensitive windows and categories by default.
+- Storage is local-first by default. The default mode stores cropped diffs and
+  metadata. `curated` keeps original images in `frames/` and lets summaries
+  delete them. `full_frame` keeps full screenshots under the normal retention
+  window.
+- OCR, embeddings, LLM, web search, and MCP stay off until you set their
+  endpoints and enable flags. Network calls are explicit and bounded: timeouts,
+  retries, and payload limits. Capture never waits for network or database work.
+- Web search sends only a bounded query text. It never forwards capture text or
+  notes automatically.
+- Secrets are never written to source files, config snapshots, or exports. The
+  GUI hides secret values.
 
 ## Development checks
 
 ```bash
-cargo fmt --manifest-path daemon/Cargo.toml --all -- --check
-cargo clippy --manifest-path daemon/Cargo.toml --all-targets --all-features -- -D warnings
-cargo test --manifest-path daemon/Cargo.toml --all-targets
-
 cd apps/desktop-native
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets
+cargo clippy --no-default-features --lib --bin hyprrecal-daemon -- -D warnings
+cargo test --no-default-features --lib
+cargo build --no-default-features --bin hyprrecal-daemon
 nsh check .
 ```
 
 ## License
 
-No license file is currently included (add one before public distribution).
+The repository has no license file. Add one before public distribution.

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Start the Rust-native HyprRecal desktop app in development mode.
+# Start the Rust-native HyprRecal desktop app in development mode through the
+# NSH development host (`nsh run`), which rebuilds and restarts on changes.
 #
 # One process, one package: the app embeds the daemon (it starts it when no
 # daemon is running). Use scripts/dev.sh instead for the headless daemon only.
@@ -22,7 +23,7 @@ INTERVAL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --rebuild) shift ;; # cargo rebuilds what changed anyway
+    --rebuild) shift ;; # the NSH dev host rebuilds what changed anyway
     --release) PROFILE="release"; shift ;;
     --interval) INTERVAL="${2:-}"; shift 2 ;;
     --interval=*) INTERVAL="${1#*=}"; shift ;;
@@ -35,6 +36,7 @@ info() { printf '\033[1;36m[start]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[start]\033[0m %s\n' "$*" >&2; }
 
 command -v cargo >/dev/null || { echo "cargo not found in PATH" >&2; exit 1; }
+command -v nsh >/dev/null || { echo "nsh not found in PATH" >&2; exit 1; }
 [[ -f "$APP/Cargo.toml" ]] || { echo "missing $APP/Cargo.toml" >&2; exit 1; }
 
 if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
@@ -80,7 +82,7 @@ info "press Ctrl-C to stop"
 
 cd "$APP"
 if [[ "$PROFILE" == "release" ]]; then
-  exec cargo run --release
+  exec nsh run --release
 else
-  exec cargo run
+  exec nsh run
 fi

@@ -1,74 +1,114 @@
-# HyprRecal desktop (Rust native, NSH)
+# HyprRecal desktop app (Rust native, NSH)
 
-Native Shell (Rust) desktop app for HyprRecal. It is the primary app: one
-single-binary package with the GUI and an embedded daemon. No webview.
+This is the single Rust crate for HyprRecal. It builds two entry points:
+
+- `hyprrecal-desktop-native`: the only GUI. One binary contains the NSH GUI and
+  an embedded daemon. It has no webview. The `gui` feature is on by default.
+- `hyprrecal-daemon`: the headless CLI. Build it with
+  `--no-default-features --bin hyprrecal-daemon`. It has no NSH or GUI
+  dependencies.
+
+The daemon core is the `src/daemon/` module tree. The GUI backend is in
+`src/backend/`, and NSH pages are in `src/ui/`. The `daemon` module never imports
+`backend` or `ui`.
 
 ## Run
 
 ```bash
 cd apps/desktop-native
 cargo run
-# or, if nsh is configured for this target:
+# or
 nsh run .
 ```
 
-The app starts its embedded daemon when no external daemon is running. Set
-`HYPRRECAL_NO_EMBEDDED_DAEMON=1` to point at an external daemon instead. It
-reads the same local daemon data sources as the daemon:
+The app starts its embedded daemon when no external daemon runs. Set
+`HYPRRECAL_NO_EMBEDDED_DAEMON=1` to use an external daemon.
+
+Run the headless daemon or CLI:
+
+```bash
+cargo run --no-default-features --bin hyprrecal-daemon -- run
+cargo run --no-default-features --bin hyprrecal-daemon -- summarize --minutes 30
+cargo run --no-default-features --bin hyprrecal-daemon -- mcp-server
+```
+
+The app reads these local sources:
 
 - config: `~/.config/hyprrecal/config.json` (or `HYPRRECAL_CONFIG`)
-- IPC socket: daemon unix socket (live snapshot)
-- fallback: local files and LevelDB log tail when the daemon is stopped
+- IPC socket: the daemon Unix socket for a live snapshot
+- fallback: local files, the LevelDB log tail, and the activity window when the
+  daemon is stopped
 
-## Start daemon + GUI together
+## Start the daemon and GUI together
 
-From repo root:
+From the repository root:
 
 ```bash
 ./scripts/start.sh
 ```
 
-The script creates a dev config/data dir (`.dev/` by default) and starts the
-GUI with its embedded daemon (one process). Use `HYPRRECAL_DEV_DIR` to move the
-dev state.
+The script makes a development config and data directory (`.dev/` by default).
+It starts the GUI with its embedded daemon in one process. Set
+`HYPRRECAL_DEV_DIR` to use a different directory.
 
 ## UI
 
-All pages render real data/config through structured components (cards,
-tables, badges, meters, toggles and typed inputs) instead of raw text/JSON
-dumps:
+All pages show real data and config through structured components: cards,
+tables, badges, meters, toggles, and typed inputs. The app does not show raw text
+or JSON dumps.
 
-- Dashboard: live snapshot, health badges, today's timeline, idle ratio, skip counts
-- Timeline: capture runs, crop gallery/lightbox, editable descriptions, event table
-- Projects: inferred projects with confidence/thresholds, tracking rules
-- Summaries: hourly/daily summary cards with model and token metadata
-- Chat: conversation with structured tool-call/tool-result cards, local notes, vector query, and MCP tools
-- Notes: local notes list/editor (`notes.json`)
-- Settings: typed form bound to `config.json`, validated on save, secrets redacted; includes focused-window capture, idle debounce, retention days, endpoints, MCP servers
-- Privacy / Data: retention and privacy settings, skip audit grouped by reason, rule cards, export/delete
+- Dashboard: live snapshot, health badges, today's timeline, idle ratio, and
+  skip counts.
+- Timeline: rolling 24-hour activity bar with colored status blocks and hover or
+  focus tooltips. The page also has capture runs, a crop gallery and lightbox,
+  editable descriptions, and an event table.
+- Projects: inferred projects with confidence and thresholds, and tracking
+  rules.
+- Summaries: hourly, daily, weekly, and custom summary cards with model, token,
+  curation, and activity metadata. The page also shows advisory memory insights.
+- Chat: conversation with structured tool-call and tool-result cards. Local
+  tools cover notes, capture search, summaries, projects, memory insights, and
+  vector query. Optional web search and MCP tools appear when configured.
+- Notes: local notes list and editor (`notes.json`).
+- Settings: typed form bound to `config.json`. The page validates values and
+  hides secrets. It includes capture mode, smart intervals, crop TTL, retention
+  days, summaries, memory patterns, endpoints, web search, and MCP servers.
+- Privacy / Data: retention and privacy settings, skip audit grouped by reason,
+  rule cards, export, and delete.
 
 `cargo run -- --print-default-config` prints a default config document for
-scripts (the packaged binary is a GUI host; use the script or `cargo run` for
-development config generation).
+scripts. The packaged binary is a GUI host. Use the script or `cargo run` to
+make a development config.
 
-## Retention / local data
+## Retention and local data
 
-Cropped diff images are stored in `crops/<run_id>/` by default
+The app stores cropped diff images in `crops/<run_id>/` by default
 (`privacy.retention_mode = "cropped_diff"`). `hash_only` and `off` store no
-images; `full_frame` explicitly enables full screenshots in `frames/`. Hourly
-retention cleanup removes events and artifacts older than
-`privacy.retention_days`.
+images. `curated` keeps originals in `frames/` until a summary deletes them.
+`full_frame` enables full screenshots in `frames/` with normal retention.
+Hourly retention cleanup removes events and artifacts older than
+`privacy.retention_days`. Crops use `privacy.crop_ttl_hours` (default 3).
 
 ## Package
 
-From repo root: `./scripts/package.sh` writes `dist/HyprRecal/` and
+From the repository root, `./scripts/package.sh` writes `dist/HyprRecal/` and
 `dist/HyprRecal.tar.gz`. `./scripts/install.sh --user` installs the packaged
-binary as `hyprrecal-desktop` with desktop entry and icons.
+binary as `hyprrecal-desktop` with a desktop entry and icons.
+
+## Reload
+
+Settings saves the real `config.json` and asks a running daemon to reload. The
+embedded app delivers the reload in-process. An external daemon receives
+SIGUSR2 (`hyprrecal-daemon reload-config`).
 
 ## Tests
 
 ```bash
-cargo test --all-targets
+cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets
+cargo clippy --no-default-features --lib --bin hyprrecal-daemon -- -D warnings
+cargo test --no-default-features --lib
+cargo build --no-default-features --bin hyprrecal-daemon
 nsh check .
 ```

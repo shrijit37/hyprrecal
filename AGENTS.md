@@ -2,290 +2,442 @@
 
 ## Project
 
-Hyprland-first, local-first screen memory and work copilot.
+HyprRecal is a screen memory and work copilot for Hyprland. It is local-first
+and lightweight.
 
-This project is a lightweight alternative to Pieces OS optimized for Hyprland.
-The Rust daemon observes the focused Hyprland window, captures screenshots at a
-configurable interval, detects visual changes, stores time-backed records, and
-runs optional OCR / embedding / LLM / MCP jobs. A Rust-native desktop app
-(Native Shell) embeds the daemon and exposes the data through native UI.
+The project is a lightweight alternative to Pieces OS. It is optimized for
+Hyprland.
+
+The Rust daemon watches the focused Hyprland window. It captures screenshots at
+a set interval. It detects visual changes and stores time-backed records. It
+runs optional OCR, embedding, LLM, and MCP jobs. A Rust-native desktop app
+(Native Shell) embeds the daemon. The app shows the data in a native UI.
 
 Core product intent:
 
-- Infer what the user is working on from the focused window.
-- Record rich, timestamped context instead of opaque screen snapshots.
-- Turn that context into project tracking, summaries, search, and notes.
-- Stay extremely light on CPU, memory, storage, and GPU.
-- Treat Hyprland as a first-class platform, not an afterthought.
+- Infer the current work from the focused window.
+- Record rich context with timestamps. Do not record opaque screen snapshots.
+- Use the context for project tracking, summaries, search, and notes.
+- Keep CPU, memory, storage, and GPU use very low.
+- Treat Hyprland as a first-class platform. Do not treat it as an afterthought.
 
-`AGENTS.md` is authoritative for coding agents. Read it before making changes.
+`AGENTS.md` is the authoritative document for coding agents. Read it before you
+make changes.
 
-## Non-negotiables
+## Non-negotiable rules
 
-- Keep daemon and GUI ultra lightweight. Prefer event-driven code over polling;
-  avoid busy loops and unnecessary allocations/copies.
-- Hyprland first. Use native Hyprland interfaces where possible and degrade
-  gracefully elsewhere.
-- Local-first where practical. Network calls must be explicit, bounded,
-  retryable, and never block the capture loop.
-- All recorded data must be rich and time backed. Every observation,
-  derivation, and job output has explicit timestamps and provenance.
-- Never store full screenshots permanently unless the user explicitly enables
-  it (`privacy.retention_mode = "full_frame"`). The default is cropped diffs
-  plus metadata.
-- Respect skip lists and privacy rules. Never infer, upload, OCR, embed, or
-  summarize skipped windows.
-- Secrets (API keys, database URIs, tokens) come from environment variables,
-  never source files, config logs, or exported snapshots.
-- Prefer boring, explicit code: small modules, clear invariants, typed
-  boundaries, no hidden global state.
-- Remove unused code and dependencies instead of hiding them with
-  `#[allow(dead_code)]`. Do not silently narrow scope; if something is not
-  implemented, leave a concrete TODO in code and mention it in the final reply.
+- Keep the daemon and GUI very lightweight. Prefer event-driven code to polling.
+  Avoid busy loops. Avoid unnecessary allocations and copies.
+- Put Hyprland first. Use native Hyprland interfaces when possible. Degrade
+  gracefully on other systems.
+- Keep data local when practical. Network calls must be explicit, bounded, and
+  retryable. Network calls must never block the capture loop.
+- Record all data with timestamps and provenance. Every observation, derivation,
+  and job output must have an explicit timestamp and source.
+- Do not store full screenshots permanently. The default mode stores cropped
+  diffs and metadata. `privacy.retention_mode = "curated"` keeps originals until
+  a summary deletes them. `full_frame` keeps full screenshots under normal
+  retention. Crops expire after `privacy.crop_ttl_hours`.
+- Obey skip lists and privacy rules. Never infer, upload, OCR, embed, or
+  summarize a skipped window.
+- Get secrets (API keys, database URIs, tokens) from environment variables.
+  Never put secrets in source files, config logs, or exported snapshots.
+- Prefer simple, explicit code. Use small modules, clear invariants, typed
+  boundaries, and no hidden global state.
+- Remove unused code and dependencies. Do not hide them with
+  `#[allow(dead_code)]`. Do not silently reduce scope. If a feature is not
+  implemented, add a concrete TODO in the code and report it in the final reply.
 
 ## Repository layout
 
-There is no root Cargo workspace. Each crate is built separately; the desktop
-app depends on the daemon crate by path and links it into one binary.
+One crate. The daemon core is a module tree. The GUI is feature-gated on top of
+it. There is one Cargo workspace and one lockfile.
 
 ```text
-daemon/
-  Cargo.toml, src/       Rust daemon library + `hyprrecal-daemon` CLI binary
+apps/desktop-native/
+  Cargo.toml             One crate, two binaries, `gui` feature (default on)
+  nsh.json               NSH app manifest (GUI build)
   migrations/            Forward-only SQL migrations ({{schema}}.runs)
-  tests/integration.rs   Daemon integration tests
-apps/
-  desktop-native/        Primary app: Rust-native NSH GUI, single binary
-                         (includes embedded daemon; its own [workspace])
-  desktop/               Legacy Tauri + React GUI (reference only, do not
-                         extend for new features; may contain user work)
+  src/
+    daemon/              Daemon core: focus, capture, diff, store, jobs, ipc, mcp
+    backend/             GUI data access (feature `gui`)
+    ui/                  NSH pages and components (feature `gui`)
+    lib.rs               `pub mod daemon`; GUI modules under `cfg(feature = "gui")`
+    main.rs              GUI entry, `hyprrecal-desktop-native` (needs `gui`)
+    bin/
+      hyprrecal-daemon.rs Headless CLI: run, check, summarize, mcp-server, query
+  tests/
+    app.rs               Headless NSH UI tests (needs `gui`)
+    daemon_integration.rs Daemon integration tests
 scripts/
-  dev.sh                 Run daemon alone in the background
-  start.sh               Run native GUI + embedded daemon in dev
-  package.sh             Build one installable package via `nsh package`
-  install.sh             Install/uninstall packaged binary + desktop entry
-.github/workflows/ci.yml Lint/test jobs for daemon and desktop-native
+  dev.sh                 Run the headless daemon alone in development
+  start.sh               Run the native GUI and embedded daemon in dev
+  package.sh             Build one installable package with `nsh package`
+  install.sh             Install or uninstall the packaged binary and desktop entry
+.github/workflows/ci.yml Lint and test jobs for the GUI and headless builds
 ```
 
-There is no separate `core/`, `ocr/`, `embeddings/`, `storage/`, `jobs/`,
-`mcp/`, or `docs/` tree. Shared domain rules live in `daemon/src/` (used by
-both daemon and desktop app). Keep documentation in the READMEs unless a
-dedicated `docs/` directory is introduced.
+Do not add separate `core/`, `ocr/`, `embeddings/`, `storage/`, `jobs/`, or
+`mcp/` trees. Shared domain rules live in `apps/desktop-native/src/daemon/`.
+Both the GUI and the headless daemon use them. The `daemon` module must not
+import `ui` or `backend`. Keep documentation in the READMEs unless you add a
+dedicated `docs/` directory.
+
+Build the daemon alone with
+`cargo build --no-default-features --bin hyprrecal-daemon`. Build the GUI with
+`cargo build` or `nsh package`.
 
 ## Data flow
 
-1. Focus inference: `daemon/src/focus.rs` reads Hyprland's `activewindow` over
-   its IPC socket and parses app class/title, workspace, monitor, pid,
-   fullscreen, and geometry (`at`, `size`). When no window is focused it emits
-   no focused observation; when the socket is unavailable it fails closed
-   unless `privacy.require_focus` is disabled.
-2. Skip validation: built-in categories plus configurable class/title/workspace
-   skip and allow rules decide separately whether capture, OCR, embedding, and
-   LLM context are allowed. Skips are evaluated before capture and again before
-   network operations. Skipped observations are logged without frame content.
-3. Capture: `daemon/src/capture.rs` runs the configured screenshot command
-   (default `grim -t png -`) once per interval (default 90 s). When
-   `capture.capture_focused_window` is enabled and the compositor reported
-   usable geometry, `grim` gets `-g "x,y wxh"`; missing/malformed geometry
-   skips the run (fail closed) and other screenshot commands fall back to
-   their configured behavior. Idle frames debounce the next capture by
-   `capture.idle_debounce_secs`.
-4. Change detection: convert the PNG to grayscale when configured, compare
-   with the previous frame using pixel-wise XOR or absolute difference, apply
-   the pixel threshold, and run connected component labeling with padding and
-   bounds to produce cropped changed regions. Each region is cropped to a PNG
-   with stored hash and byte size.
-5. No-op handling: when the changed ratio is below the idle threshold, record
-   an idle observation (`idle` + `diff_result` with `is_idle = true`) and skip
-   OCR/embedding.
-6. Persistence: every record is appended to the LevelDB event log with a
-   timestamped key. Capture runs are also written to PostgreSQL when a database
-   URI is configured.
-7. Async worker: OCR, embeddings, vector-store upserts, and PostgreSQL writes
-   run on a separate worker task fed by a bounded channel so the capture loop
-   never waits on network or database calls. A full queue drops work explicitly
-   and logs `work_dropped`.
-8. Jobs: `daemon/src/jobs.rs` schedules project inference, hourly/daily
-   summaries, AI capture descriptions, and hourly retention cleanup, recording
-   job output events. LLM jobs are disabled until endpoints are configured.
-9. Desktop reads: `daemon/src/ipc.rs` serves a read-only `/snapshot` over a
-   user-only Unix socket with a bounded recent-event tail; the GUI also reloads
-   config and reads local notes/crops directly. The desktop app starts an
-   embedded daemon when no external daemon is running.
-10. Copilot: `apps/desktop-native/src/backend/chat.rs` runs a bounded tool loop
-    with `vector_query`, `read_note`, and `update_note`, plus allow-listed
-    HTTPS MCP tools from `daemon/src/mcp.rs`. Tool calls, results, sources, and
-    errors are rendered as structured UI.
+1. Focus inference: `apps/desktop-native/src/daemon/focus.rs` reads `activewindow` from the
+   Hyprland IPC socket. It parses the app class, title, workspace, monitor, pid,
+   fullscreen state, and geometry (`at`, `size`). It enriches context with the
+   process name, browser tab, and terminal child process and working directory.
+   If no window is focused, the daemon records an empty focus observation and
+   continues. If the socket is not available, the daemon fails closed unless
+   `privacy.require_focus` is false.
+2. Skip validation: built-in categories and configurable class, title, and
+   workspace rules decide if capture, OCR, embedding, and LLM context are
+   allowed. The daemon evaluates skip rules before capture and again before
+   network operations. It logs skipped observations without frame content.
+3. Capture: `apps/desktop-native/src/daemon/capture.rs` runs the set screenshot command (default
+   `grim -t png -`). `capture.mode = "interval"` captures every
+   `capture.interval_secs` (default 90 s). `capture.mode = "smart"` listens to
+   Hyprland events through `hypr_events.rs`, enforces
+   `capture.smart_min_interval_secs`, and uses `capture.smart_max_interval_secs`
+   as a heartbeat. If `capture.capture_focused_window` is true and the
+   compositor reports usable geometry, `grim` gets `-g "x,y wxh"`. If geometry is
+   missing or invalid, the daemon skips the run (fail closed). Other screenshot
+   commands use their set behavior. After an idle frame, the next capture delay
+   is the larger of `capture.interval_secs` and `capture.idle_debounce_secs`.
+4. Change detection: compare the frame SHA-256 with the previous frame. An
+   unchanged hash skips diff work and produces no-change stats. Otherwise convert
+   the PNG to grayscale when set, compare it with the previous frame using
+   pixel-wise XOR or absolute difference, apply the pixel threshold, and run
+   connected component labeling with padding and bounds. Crop each region to a
+   PNG and store its hash and byte size. Crop files expire after
+   `privacy.crop_ttl_hours`.
+5. No-op handling: if the changed ratio is below the idle threshold, record an
+   idle observation (`idle` and `diff_result` with `is_idle = true`). Do not run
+   OCR or embedding.
+6. Persistence: append every record to the LevelDB event log with a timestamped
+   key. Write a `capture_manifest` for each changed or idle frame, then a
+   `capture_run`. OCR links to the original `run_id` and crop path. The async
+   worker emits `capture_processed` after it finishes a capture. The activity
+   bar uses this event.
+7. Async worker: OCR, embeddings, and vector-store upserts run on a separate
+   worker task. PostgreSQL writes use a separate bounded writer queue. The
+   capture loop never waits for network or database calls. If a queue is full,
+   the daemon drops the work and logs `work_dropped` or `postgres_error`. OCR
+   results are cached by crop hash.
+8. Jobs: `apps/desktop-native/src/daemon/jobs.rs` schedules project inference, hourly, daily, and
+   weekly summaries, AI capture descriptions, advisory memory patterns, and
+   hourly retention cleanup. It records each job output as an event. Custom
+   summaries enter through `JobCommand::Summarize`. LLM jobs stay disabled until
+   the endpoints are set. Summaries include bounded activity groups and optional
+   curation of `curated` originals through `curation.rs`.
+9. Desktop reads: `apps/desktop-native/src/daemon/ipc.rs` serves `GET /snapshot` and
+   `POST /summary` on a user-only Unix socket. The snapshot has a bounded
+   recent-event tail and the rolling 24-hour activity window. The GUI also reads
+   config, notes, and crops directly. It starts an embedded daemon when no
+   external daemon runs. `hyprrecal-daemon summarize --minutes N` sends a custom
+   trigger to the running daemon.
+10. Copilot: `apps/desktop-native/src/backend/chat.rs` runs a bounded tool loop.
+    Local tools include notes, `search_captures`, `get_capture`,
+    `list_summaries`, `list_projects`, `memory_insights`, `vector_query`, and
+    optional `web_search`. The loop also uses allow-listed HTTPS MCP tools from
+    `apps/desktop-native/src/daemon/mcp.rs`. The UI shows tool calls, results, sources, and errors as
+    structured components. `apps/desktop-native/src/daemon/mcp_server.rs` exposes a read-only stdio
+    MCP server with the same capture, summary, project, memory, and vector
+    views. Every reader joins canonical records and honors tombstones.
 
 ## Configuration
 
-Config lives in one typed JSON document:
-`~/.config/hyprrecal/config.json` (override with `HYPRRECAL_CONFIG`).
-`apps/desktop-native` Settings edits this file, validates through
-`Config::validate`, redacts secret values, preserves the stored database URI
-unless replaced, and asks a running daemon to reload via SIGUSR2
-(`hyprrecal-daemon reload-config`). Invalid reloads are rejected while the
-previous config stays active.
+Config is one typed JSON document: `~/.config/hyprrecal/config.json` (override
+with `HYPRRECAL_CONFIG`).
 
-Key settings (nested `config.json` groups; see `daemon/src/config.rs`):
+The `apps/desktop-native` Settings page edits this file. It validates values
+with `Config::validate`, hides secret values, and keeps the stored database URI
+unless the user replaces it. It asks a running daemon to reload. The embedded
+app delivers the reload in-process. An external daemon receives SIGUSR2
+(`hyprrecal-daemon reload-config`). The daemon rejects an invalid reload and
+keeps the previous config active.
 
-- `daemon`: Hyprland instance, optional `sock_path` / `db_path`, log level/json.
-- `capture`: `interval_secs` (default 90), `timeout_ms`,
-  `screenshot_command` (default `grim -t png -`),
-  `capture_focused_window`, `enforce_skip_list`, `idle_debounce_secs`.
+Key settings are in nested `config.json` groups (see `apps/desktop-native/src/daemon/config.rs`):
+
+- `daemon`: Hyprland instance, optional `sock_path` and `db_path`, log level,
+  and log format.
+- `capture`: `mode` (`interval` default or `smart`), `interval_secs` (default
+  90), `smart_min_interval_secs` (15), `smart_max_interval_secs` (180),
+  `timeout_ms`, `screenshot_command` (default `grim -t png -`),
+  `capture_focused_window`, `enforce_skip_list`, and `idle_debounce_secs`.
 - `privacy`: `retention_mode` (`off`, `hash_only`, `cropped_diff` default,
-  `full_frame`), `require_focus`, `use_builtin_skip_rules`, `skip_fullscreen`,
-  title/class patterns, extra skip/allow rules, `retention_days` (default 30),
-  `max_cropped_regions` (16), `max_cropped_bytes` (8 MiB).
+  `curated`, `full_frame`), `crop_ttl_hours` (default 3), `require_focus`,
+  `use_builtin_skip_rules`, `skip_fullscreen`, title and class patterns, and
+  extra skip and allow rules. Limits: `retention_days` (default 30),
+  `max_cropped_regions` (16), and `max_cropped_bytes` (8 MiB).
 - `diff`: `algorithm` (`absdiff` or `xor`), `pixel_threshold`,
-  `min_component_pixels`, `region_padding`, `idle_changed_ratio`, `grayscale`.
+  `min_component_pixels`, `region_padding`, `idle_changed_ratio`, and
+  `grayscale`.
 - `ocr`, `embeddings`, `vector_store`: `enabled`, `endpoint`, `api_key_env`,
-  model/collection settings, timeouts, bounded retries.
+  model and collection settings, timeouts, and bounded retries.
+  `vector_store.adapter` is `local` (default, JSONL under the data directory) or
+  `http` (configured endpoint).
 - `database`: PostgreSQL `uri` (or env override, default env var
-  `DATABASE_URL`), schema, pool size, connect timeout.
-- `llm`: endpoint, `api_key_env`, model, timeout, retries, max tokens,
+  `DATABASE_URL`), schema, pool size, and connect timeout.
+- `llm`: endpoint, `api_key_env`, model, timeout, retries, max tokens, and
   temperature.
-- `project_tracking`, `summaries`, `capture_descriptions`: enable flags,
-  thresholds, schedules, predefined project rules.
-- `chat`: enabled, top_k, context limit, allowed local/MCP tools.
-- `mcp`: optional HTTPS-only servers with env var names for API keys.
-- `gui_settings`: editor/UI preferences and quick capture presets.
+- `project_tracking`: enable flags, thresholds, schedule, and predefined
+  project rules.
+- `summaries`: hourly, daily, and weekly enable flags and cron expressions,
+  `timezone_offset_minutes`, `include_ocr_text`, `include_diff_regions`,
+  `curation_enabled`, `max_runs`, and `max_context_chars`.
+- `memory`: `enabled`, `interval_secs`, `lookback_days`, `min_runs`, and
+  `min_confidence`. This job only writes advisory `memory_insight` events.
+- `capture_descriptions`: enable flag, interval, batch size, and lookback.
+- `chat`: enabled, top_k, context limit, citation flag, and allowed local and
+  MCP tools. Mutating tools run only when their name matches `allowed_tools`.
+- `mcp`: `enabled`, `allow_https_only`, `timeout_ms`, and optional HTTPS servers
+  with API-key env var names.
+- `web_search`: `enabled`, `provider` (`brave`, `tavily`, or `custom`),
+  `endpoint`, `api_key_env`, `timeout_ms`, and `max_results`. Disabled by
+  default. The tool sends only sanitized query text.
+- `gui_settings`: UI preferences and quick capture presets.
 
 Environment overrides:
 
 - `HYPRRECAL_CONFIG`: config path.
 - `HYPRRECAL_DATA_DIR`: data directory (default `~/.local/share/hyprrecal`).
-- `HYPRRECAL_HYPR_SOCKET`: explicit Hyprland IPC socket override.
-- `DATABASE_URL`: overrides database URI.
-- API key env names configured per service (`HYPRRECAL_OCR_API_KEY`,
+- `HYPRRECAL_HYPR_SOCKET`: explicit Hyprland IPC socket.
+- `DATABASE_URL`: database URI override.
+- API key environment names: `HYPRRECAL_OCR_API_KEY`,
   `HYPRRECAL_EMBEDDING_API_KEY`, `HYPRRECAL_VECTOR_API_KEY`,
-  `HYPRRECAL_LLM_API_KEY` by default, plus each MCP server's key env).
+  `HYPRRECAL_LLM_API_KEY`, and `HYPRRECAL_WEB_SEARCH_API_KEY` by default. Each
+  MCP server also has a key environment name.
 
-Validate config at startup with actionable errors. Never log or export secret
+Validate the config at startup. Give clear errors. Never log or export secret
 values.
 
-Skip rules are evaluated before capture and again before network operations.
+The daemon evaluates skip rules before capture and again before network
+operations.
 
 Default skip categories:
 
-- Video players: mpv, vlc, totem, celluloid, steam games, lutris/Wine games.
-- Games: games, Steam overlay/game sessions, emulators, and fullscreen windows
-  when `skip_fullscreen` is enabled.
-- Privacy-sensitive: password managers, 1Password, Bitwarden, KeePass,
-  secret managers, terminals with secret-like titles, and browser windows whose
-  title indicates incognito/private mode.
-- User-defined: class/title regex, workspace, and per-rule flags that may
-  independently disable capture, OCR, embedding, and LLM context.
+- Video players: mpv, vlc, totem, celluloid, xffplay, and iina.
+- Games and launchers: steam, lutris, heroic, bottles, games, emulators,
+  retroarch, dolphin, and rpcs3.
+- Privacy-sensitive: password managers (1Password, Bitwarden, KeePass,
+  KeePassXC), secret managers, and windows with `password`, `secret`, or `vault`
+  in the class or title.
+- Fullscreen windows: skipped at the capture phase when `skip_fullscreen` is
+  true.
+- User-defined: class and title regex rules, workspace rules, and per-rule
+  flags. Each rule can disable capture, OCR, embedding, and LLM context
+  independently.
 
 ## Storage and retention
 
-Data directory contains:
+Data directory contents:
 
 - `leveldb/`: append-only event log keyed
   `log/<utc-ms>/<seq>/<event_type>` plus `meta/sequence`. Event types include
   `daemon_start`, `daemon_stop`, `daemon_error`, `focus_observation`,
   `focus_unavailable`, `capture_skipped`, `frame`, `diff_result`, `idle`,
-  `capture_run`, `work_dropped`, `ocr_result`, `embedding`, `project_inference`,
-  `summary`, `capture_description`, `retention_prune`, and `*_error` records.
+  `capture_manifest`, `capture_run`, `capture_processed`, `capture_curation`,
+  `capture_deleted`, `work_dropped`, `ocr_result`, `embedding`,
+  `project_inference`, `summary`, `memory_insight`, `capture_description`,
+  `retention_prune`, `postgres_error`, `inference_error`, and `api_call`. The log
+  also has `*_error` records.
 - `ipc.sock` and `daemon.pid`: local daemon IPC and pid.
-- `crops/<run_id>/NNN.png`: cropped changed regions in `cropped_diff` and
-  `full_frame` modes.
-- `frames/<run_id>.png`: full screenshots only in explicit `full_frame` mode.
-- `notes.json`: GUI notes; `capture_descriptions.json`: editable capture
-  descriptions.
+- `crops/<run_id>/NNN.png`: cropped changed regions in `cropped_diff`,
+  `curated`, and `full_frame` modes.
+- `frames/<run_id>.png`: original screenshots in `curated` and `full_frame`
+  modes. Summaries can delete curated originals and write `capture_deleted`
+  tombstones.
+- `vectors/<collection>.jsonl`: local vector records when the local adapter is
+  enabled.
+- `notes.json`: GUI notes. `capture_descriptions.json`: editable capture
+  descriptions. `chat_history.json`: bounded chat transcript.
 
-Retention cleanup runs hourly (and on startup): events older than
-`privacy.retention_days` are deleted from LevelDB in bounded batches, along with
-expired crop directories and full-frame files. Artifacts carry capture-run
-timestamp sidecars (`.captured_at` / `<frame>.captured_at`) and expire by that
-recorded time rather than filesystem mtime; legacy artifacts without sidecars
-fall back to mtime. `off` and `hash_only` store no
-image files; metadata and hashes are still time-backed.
+Retention cleanup runs every hour and at startup. It deletes events older than
+`privacy.retention_days` from LevelDB in bounded batches. It also deletes
+expired crop directories, frame files, and local vector records. Crops expire
+after `privacy.crop_ttl_hours` (or `retention_days` when smaller). Artifacts
+have capture-run timestamp sidecars (`.captured_at` and `<frame>.captured_at`).
+The daemon expires them by the recorded time, not the file modification time.
+Old artifacts without sidecars use the modification time. `off` and `hash_only`
+store no image files. Metadata and hashes still have timestamps.
 
 ## PostgreSQL and migrations
 
-- Forward-only SQL migrations live in `daemon/migrations/`; apply with
+- Forward-only SQL migrations live in `apps/desktop-native/migrations/`. Apply them with
   `hyprrecal-daemon migrate-db` or automatically at daemon startup when the
-  database is configured.
-- Use parameterized queries only; JSONB for structured evidence, real columns
-  for queryable fields, indexes by time/status.
-- Database failures must not block capture; LevelDB stays the local source of
-  truth and errors are logged as events.
+  database is set.
+- Use parameterized queries only. Use JSONB for structured evidence. Use real
+  columns for queryable fields. Add indexes by time and status.
+- Database failures must not block capture. LevelDB stays the local source of
+  truth. The daemon logs errors as events.
 - Never put database credentials in arguments, logs, or source files.
 
 ## LLM jobs, chat, and MCP
 
-- Jobs are scheduled, bounded, and recorded as timestamped events with model
-  and evidence context. Project inference persists confidence and acceptance
-  against `project_tracking.threshold`; it does not silently create or rename
-  projects. Hourly/daily summaries aggregate time-backed evidence.
-- Chat uses a bounded number of tool rounds. Local tools (`vector_query`,
-  `read_note`, `update_note`) are validated; MCP tools must be HTTPS (or
-  explicitly disabled https-only mode for local testing only when `mcp.allow_https_only = false`),
-  match `chat.allowed_tools`, obey timeouts, avoid cross-host redirects, and
-  have bounded tool-result sizes. Never expose secrets or raw skipped-window
-  content to the model.
-- Render chat tool calls/results, sources, and confidence in structured UI
-  components, not raw JSON text.
+- Jobs are scheduled and bounded. Each job records a timestamped event with the
+  model and evidence context. Project inference stores confidence and acceptance
+  against `project_tracking.threshold`. It does not create or rename projects.
+  Hourly, daily, and weekly summaries aggregate time-backed evidence in bounded
+  activity groups. Custom summaries use the same pipeline.
+- Summary-driven curation applies only to run ids included in the prompt and
+  only in `curated` mode with `summaries.curation_enabled`. It verifies that
+  paths stay inside `frames/`, writes `capture_deleted` tombstones, and logs a
+  `capture_curation` outcome for every decision.
+- Memory insights use bounded heuristics over recent captures and summaries.
+  They write `memory_insight` events with confidence, evidence run ids, and
+  suggestions. They are advisory only and never change config, projects, notes,
+  or capture behavior.
+- Chat uses a bounded number of tool rounds. Local tools are
+  `read_note`, `update_note`, `search_captures`, `get_capture`,
+  `list_summaries`, `list_projects`, `memory_insights`, `vector_query`, and
+  `web_search` when enabled. Each tool must match `chat.allowed_tools`. MCP
+  tools must use HTTPS by default. You can disable HTTPS-only mode for local
+  testing only with `mcp.allow_https_only = false`. MCP tools must match
+  `chat.allowed_tools`, obey timeouts, avoid cross-host redirects, and have
+  bounded result sizes. Never send secrets or raw skipped-window content to the
+  model. `web_search` sends only a sanitized query.
+- The daemon exposes a stdio MCP server (`hyprrecal-daemon mcp-server`). It is
+  read-only and exposes capture search, capture detail, summaries, projects,
+  memory insights, and vector query. It reads the daemon IPC snapshot or the
+  LevelDB tail and honors tombstones.
+- Show chat tool calls, results, sources, and confidence in structured UI
+  components. Do not show raw JSON text.
 
 ## Desktop app (Rust-native NSH)
 
-`apps/desktop-native` is the primary app: one binary containing the NSH GUI
-and an embedded daemon started automatically when no external daemon is
-running (`HYPRRECAL_NO_EMBEDDED_DAEMON=1` disables autostart). Do not add a
-webview or reintroduce Tauri for new features.
+`apps/desktop-native` is the only desktop app. One binary contains the NSH GUI
+and an embedded daemon. The daemon starts automatically when no external daemon
+runs. Set `HYPRRECAL_NO_EMBEDDED_DAEMON=1` to disable autostart. Do not add a
+webview.
 
-- UI is built with `nsh-core` / `nsh-base` components and stays lightweight:
-  avoid heavy state/JS bundles, large fonts, and unbounded data in memory.
-  Follow the NSH and NSH design skill guides in `.agents/skills/nsh*`.
-- Keep pages structured: render records, config, chat tools, health, and
-  audits with cards, tables, badges, meters, tabs, and typed form fields.
-  Never dump raw JSON/event payloads or plain text logs into the UI.
-- Pages: Dashboard, Timeline, Projects, Summaries, Chat, Notes, Settings,
+Runtime modes are embedded (the default desktop app process), external or
+service (the headless `hyprrecal-daemon run` command under a supervisor), and
+one-shot CLI commands (`check`, `query`, `summarize`, `migrate-db`,
+`reload-config`, and `mcp-server`). The embedded daemon reloads in-process. An
+external daemon reloads on SIGUSR2.
+
+- Use `nsh-core` and `nsh-base` components. Keep the UI lightweight. Avoid heavy
+  state or JavaScript bundles, large fonts, and unbounded data in memory. Follow
+  the NSH skills and rules below.
+- Keep pages structured. Show records, config, chat tools, health, and audits
+  with cards, tables, badges, meters, tabs, and typed form fields. Do not show
+  raw JSON or event payloads, or plain text logs in the UI.
+- Pages: Dashboard, Timeline, Projects, Summaries, Chat, Notes, Settings, and
   Privacy / Data. Settings edits the real `config.json` with validation and
-  secret redaction; Privacy / Data exposes retention controls, skip audit,
-  export, and confirmed local log deletion.
-- Backend modules in `apps/desktop-native/src/backend/` read IPC snapshots,
-  local config/notes/crops, and run chat tools; keep blocking file I/O off the
-  UI thread.
-- Hyprland-friendly behavior: wayland-compatible, minimum usable window size,
-  no X11-only assumptions.
-- Legacy `apps/desktop/` (Tauri + React) is kept as reference/user work. Do not
-  delete or rewrite it unless explicitly asked. If legacy React UI must be
-  touched, use shadcn components only; do not add another UI component library.
+  secret hiding. It includes capture mode, smart intervals, crop TTL, retention
+  modes, summary schedules and curation, memory patterns, web search, and MCP
+  servers. Privacy / Data has retention controls, skip audit, export, and
+  confirmed local log deletion.
+- Backend modules in `apps/desktop-native/src/backend/` read IPC snapshots and
+  local config, notes, and crops. They also run chat tools. Keep blocking file
+  I/O off the UI thread.
+- Use Wayland-compatible behavior and a minimum usable window size. Do not use
+  X11-only assumptions.
+
+### NSH skills and rules
+
+The NSH skills are local tools, not repository content (`.agents/` is ignored by
+git). Before NSH work, read `.agents/skills/nsh/SKILL.md` and
+`.agents/skills/nsh-design-guides/SKILL.md`. Then read the pages they name for
+the task. For Rust mode, read `rust.md`, `rust-ui.md`, and `rust-testing.md`.
+Read the Design Guides first when the change has a visible surface. If the
+skills are absent, fetch `https://nsh.dev/docs/design-guides.md` and
+`https://nsh.dev/docs/coding-guides.md`. Element docs are at
+`https://nsh.dev/elements/{name}.md`.
+
+The full guides are authoritative. These rules are the minimum:
+
+- Never invent an API. Look it up in the crate source (Rust) or `.nsh/types`
+  (TSX) and its docs before you use it. Never silence a type with `as any`,
+  `as never`, or `@ts-ignore`.
+- Components run once. Only bindings that read a changed signal run again. In
+  Rust, pass closures or signals where a value must stay current
+  (`text(move || format!("{}", count.get()))`). In TSX, read props and signals
+  in JSX or a closure. Never destructure props.
+- One owner per state. Page drafts belong to that page. Shared state is a store
+  with private signals.
+- Presentation code uses theme tokens only (`theme().primary` in Rust,
+  `bg-primary` in TSX). Do not use raw hex, RGBA, HSLA, or palette classes. Add
+  a missing role to the theme first.
+- Build the app's `ui` layer over `nsh/base` with variants, sizes, states, and
+  slots. Do not use colors or radii as variants. Features import `ui`, never
+  controls from `nsh/base`, and never restyle controls per screen.
+- Use the semantic component that exists: `Button`, `Menu`, `Popover`, `Sheet`,
+  `Dialog`, `Select`, `Tabs`, `DataTable`, `TextView` (Markdown), `Plot`
+  (charts), and `List`. Do not rebuild them from views or write parsers by hand.
+- Use a virtualized `List` by default for collections that can grow. Use `Scroll`
+  plus `Each` only for small, bounded content. Keep per-row state in data keyed
+  by id. Never create a signal inside a row.
+- Write each screen's motion inventory before its code. Use the Design Guides'
+  motion tools and tokens. Honor reduced motion.
+- Accessibility and keyboard are required. Every action must work by keyboard
+  with visible focus. Every control must have a role and a name.
+- Icons are SVG from one family through the `ui` `Icon`. Never use text glyphs
+  or emoji in GUI targets.
+- Verify with the skill's loop: `nsh check`, `nsh build`, `nsh test`, and
+  `nsh run` or screenshots for anything visible. Headless tests prove behavior,
+  not looks. Run the Design Guides' Finishing and Design review checklists in
+  light and dark.
+
+## Known gaps
+
+- No todo store or todo page exists. The agent has no todo tools.
+- Project inference is advisory and read-only. There are no project mutation
+  actions.
+- Local mutation permission uses `chat.allowed_tools`. There is no per-action
+  approval dialog.
+- The exposed MCP server is read-only.
+- Memory patterns are heuristics, not trained models.
+- Live integration tests against real PostgreSQL, vector, LLM, search, and MCP
+  endpoints are not in CI. Local test doubles cover parsing and client behavior.
 
 ## Development conventions
 
-- Rust: format with `cargo fmt --all`; lint with
-  `cargo clippy --all-targets --all-features -- -D warnings`; test with
-  `cargo test --all-targets`. Run separately in `daemon/` and
-  `apps/desktop-native/`; avoid parallel cargo builds of the same target.
-- SQL: one forward migration per change; no destructive data changes without an
-  explicit migration note.
-- Errors: typed errors with context; log at boundaries, not in every helper.
+- Rust: run commands in `apps/desktop-native/`. Format with `cargo fmt --all`.
+  Lint with `cargo clippy --all-targets --all-features -- -D warnings`. Test with
+  `cargo test --all-targets`. Check the headless daemon with
+  `cargo clippy --no-default-features --lib --bin hyprrecal-daemon -- -D warnings`,
+  `cargo test --no-default-features --lib`, and
+  `cargo build --no-default-features --bin hyprrecal-daemon`. Do not run parallel
+  cargo builds of the same target.
+- SQL: one forward migration per change. Do not make destructive data changes
+  without an explicit migration note.
+- Errors: use typed errors with context. Log at boundaries, not in every helper.
   Never log secrets.
-- Tests: deterministic unit tests for diff/CCL, skip rules, config parsing,
-  retention pruning, time-window queries, and focused capture args;
-  integration tests with temporary dirs/LevelDB. UI tests render every page
-  and assert no raw JSON dumps.
-- Benchmarks: keep capture/diff latency and memory bounded; justify regressions
-  that materially increase resource use.
+- Tests: use deterministic unit tests for diff and connected component labeling,
+  skip rules, config parsing, retention pruning, time-window queries, and focused
+  capture arguments. Use integration tests with temporary directories and
+  LevelDB. UI tests must render every page and assert that no raw JSON dumps
+  appear.
+- Benchmarks: keep capture and diff latency and memory bounded. Justify
+  regressions that materially increase resource use.
 - Documentation: keep `README.md`, `apps/desktop-native/README.md`, and this
   file accurate when behavior, config keys, schema, or privacy semantics change.
-- Packaging: `./scripts/package.sh` produces the single-binary app in
-  `dist/`; `./scripts/install.sh --user` installs it. Verify the packaged
-  binary (isolated config/data, embedded daemon start, clean SIGTERM exit)
-  after packaging changes.
+  Write documentation in ASD-STE100 style. Use short sentences, active voice,
+  and one instruction per sentence.
+- Packaging: `./scripts/package.sh` makes the single-binary app in `dist/`.
+  `./scripts/install.sh --user` installs it. After packaging changes, verify the
+  packaged binary with an isolated config and data directory, embedded daemon
+  start, and clean SIGTERM exit.
 
 ## Definition of done
 
 A change is done only when:
 
-1. Behavior matches this document and does not violate skip/privacy rules.
-2. Data written is rich, time backed, and queryable.
-3. Resource impact is measured or reasoned and remains minimal; unused code,
-   dependencies, and stale comments are removed rather than hidden.
+1. The behavior matches this document and does not violate skip or privacy
+   rules.
+2. The data written is rich, time-backed, and queryable.
+3. Measure or reason about the resource impact. Keep it minimal. Remove unused
+   code, dependencies, and stale comments. Do not hide them.
 4. The smallest relevant checks pass: format, lint (`-D warnings`), targeted
    tests, and `nsh check .` for desktop-native UI changes.
-5. UI changes use fitting NSH components, structured rendering, and
-   Hyprland/Wayland constraints.
+5. UI changes use fitting NSH components, structured rendering, and Hyprland and
+   Wayland constraints.
 6. Secrets are never committed or logged.

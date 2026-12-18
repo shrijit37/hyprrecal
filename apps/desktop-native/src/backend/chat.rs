@@ -11,8 +11,8 @@
 //! fed back to the model as a `tool` message.
 
 use crate::backend::{notes, private_fs};
+use crate::daemon::{config::Config, mcp::McpTool};
 use anyhow::{Context, Result, bail};
-use hyprrecal_daemon::{config::Config, mcp::McpTool};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, io::Read, path::PathBuf, time::Duration};
@@ -235,8 +235,85 @@ pub fn local_tool_specs(cfg: &Config) -> Vec<ToolSpec> {
                 "required": ["id", "version"],
             }),
         },
+        ToolSpec {
+            name: "search_captures".into(),
+            description:
+                "Search captured screen records by window title, app, class, process or OCR text. Returns timestamps, context, OCR excerpts and stored screenshot paths.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 },
+                },
+                "required": ["query"],
+            }),
+        },
+        ToolSpec {
+            name: "get_capture".into(),
+            description:
+                "Read one capture by run id: window and process context, OCR links, crops and the original screenshot path while it is kept.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                },
+                "required": ["run_id"],
+            }),
+        },
+        ToolSpec {
+            name: "list_summaries".into(),
+            description:
+                "List recent hourly, daily, weekly or custom work summaries with curation outcomes and activity group counts.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "period": { "type": "string", "description": "Optional period filter" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 },
+                },
+            }),
+        },
+        ToolSpec {
+            name: "list_projects".into(),
+            description:
+                "List recent inferred projects with confidence, acceptance threshold and evidence.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                },
+            }),
+        },
+        ToolSpec {
+            name: "memory_insights".into(),
+            description:
+                "Read advisory memory patterns derived from captures and summaries. Suggestions never change config or projects.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 },
+                },
+            }),
+        },
     ];
-    if cfg.embeddings.enabled && cfg.vector_store.enabled && !cfg.vector_store.endpoint.is_empty() {
+    if cfg.web_search.enabled {
+        tools.push(ToolSpec {
+            name: "web_search".into(),
+            description:
+                "Search the public web for current information. Send only a short query; local capture content is never forwarded automatically.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 10 },
+                },
+                "required": ["query"],
+            }),
+        });
+    }
+    if cfg.embeddings.enabled
+        && cfg.vector_store.enabled
+        && (cfg.vector_store.adapter == "local" || !cfg.vector_store.endpoint.is_empty())
+    {
         tools.push(ToolSpec {
             name: "vector_query".into(),
             description: "Search the user's captured screen-memory embeddings.".into(),
@@ -371,7 +448,12 @@ fn parse_tool_calls(message: &Value) -> Result<Vec<ToolCall>> {
 
 /// Execute an allow-listed local tool. MCP tools are executed by the MCP
 /// client, which re-checks the same `chat.allowed_tools` list.
-pub fn execute_local_tool(name: &str, arguments: &str, allowed: &[String]) -> Result<String> {
+pub fn execute_local_tool(
+    name: &str,
+    arguments: &str,
+    allowed: &[String],
+    events: &[Value],
+) -> Result<String> {
     if !local_tool_allowed(name, allowed) {
         bail!("tool '{name}' is not in chat.allowed_tools");
     }
@@ -384,8 +466,100 @@ pub fn execute_local_tool(name: &str, arguments: &str, allowed: &[String]) -> Re
         "read_note" => read_note(&args),
         "update_note" => update_note(&args),
         "vector_query" => vector_query(&args),
+        "search_captures" => search_captures(&args, events),
+        "get_capture" => get_capture(&args, events),
+        "list_summaries" => list_summaries(&args, events),
+        "list_projects" => list_projects(&args, events),
+        "memory_insights" => memory_insights(&args, events),
+        "web_search" => web_search(&args),
         other => bail!("unknown local tool '{other}'"),
     }
+}
+
+fn search_captures(args: &Value, events: &[Value]) -> Result<String> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if query.is_empty() {
+        bail!("search_captures needs a query");
+    }
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 20) as usize;
+    Ok(json!({
+        "captures": crate::daemon::insight::search_capture_events(events, query, limit),
+    })
+    .to_string())
+}
+
+fn get_capture(args: &Value, events: &[Value]) -> Result<String> {
+    let run_id = args
+        .get("run_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if run_id.is_empty() {
+        bail!("get_capture needs a run_id");
+    }
+    match crate::daemon::insight::capture_detail(events, run_id) {
+        Some(detail) => Ok(detail.to_string()),
+        None => bail!("no visible capture record for run_id {run_id}"),
+    }
+}
+
+fn list_summaries(args: &Value, events: &[Value]) -> Result<String> {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 20) as usize;
+    let period = args.get("period").and_then(Value::as_str);
+    Ok(json!({
+        "summaries": crate::daemon::insight::summary_events(events, period, limit),
+    })
+    .to_string())
+}
+
+fn list_projects(args: &Value, events: &[Value]) -> Result<String> {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 50) as usize;
+    Ok(json!({
+        "projects": crate::daemon::insight::project_events(events, limit),
+    })
+    .to_string())
+}
+
+fn memory_insights(args: &Value, events: &[Value]) -> Result<String> {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 20) as usize;
+    Ok(json!({
+        "insights": crate::daemon::insight::memory_insight_events(events, limit),
+    })
+    .to_string())
+}
+
+fn web_search(args: &Value) -> Result<String> {
+    let cfg = config()?;
+    if !cfg.web_search.enabled {
+        bail!("web search is disabled in config");
+    }
+    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let results = crate::daemon::web_search::search(&cfg, query, limit)?;
+    Ok(crate::daemon::web_search::results_json(&results).to_string())
 }
 
 fn read_note(args: &Value) -> Result<String> {
@@ -436,7 +610,7 @@ fn vector_query(args: &Value) -> Result<String> {
         .get("top_k")
         .and_then(Value::as_u64)
         .unwrap_or(cfg.chat.top_k as u64)
-        .clamp(1, 32);
+        .clamp(1, 32) as usize;
     let embedding = post_json(
         &cfg.embeddings.endpoint,
         &cfg.embeddings.api_key_env,
@@ -444,14 +618,25 @@ fn vector_query(args: &Value) -> Result<String> {
         cfg.embeddings.timeout_ms,
     )
     .context("embedding the query")?;
-    let vector = embedding
-        .get("data")
-        .and_then(Value::as_array)
-        .and_then(|data| data.first())
-        .and_then(|first| first.get("embedding"))
-        .or_else(|| embedding.get("embedding"))
-        .cloned()
-        .context("embedding response had no vector")?;
+    let vector: Vec<f32> = serde_json::from_value(
+        embedding
+            .get("data")
+            .and_then(Value::as_array)
+            .and_then(|data| data.first())
+            .and_then(|first| first.get("embedding"))
+            .or_else(|| embedding.get("embedding"))
+            .cloned()
+            .context("embedding response had no vector")?,
+    )
+    .context("embedding response vector was not a list of numbers")?;
+    if cfg.vector_store.adapter == "local" {
+        let matches = crate::daemon::vector::query_local(
+            &crate::daemon::vector::store_path(&cfg),
+            &vector,
+            top_k,
+        )?;
+        return Ok(crate::daemon::vector::matches_json(&matches).to_string());
+    }
     let result = post_json(
         &cfg.vector_store.endpoint,
         &cfg.vector_store.api_key_env,
@@ -560,7 +745,20 @@ mod tests {
             .into_iter()
             .map(|tool| tool.name)
             .collect();
-        assert_eq!(names, vec!["read_note", "update_note"]);
+        assert_eq!(names.len(), 7);
+        assert!(names.contains(&"read_note".to_string()));
+        assert!(names.contains(&"update_note".to_string()));
+        assert!(names.contains(&"search_captures".to_string()));
+        assert!(!names.contains(&"web_search".to_string()));
+
+        let mut cfg = Config::default();
+        cfg.web_search.enabled = true;
+        let names: Vec<String> = local_tool_specs(&cfg)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(names.contains(&"web_search".to_string()));
+        assert!(!local_tool_specs(&cfg).is_empty());
 
         let mut cfg = Config::default();
         cfg.embeddings.enabled = true;
@@ -572,13 +770,14 @@ mod tests {
             .collect();
         assert!(names.contains(&"vector_query".to_string()));
 
+        cfg.web_search.enabled = false;
         cfg.chat.allowed_tools = vec!["read_note".into()];
         let names: Vec<String> = local_tool_specs(&cfg)
             .into_iter()
             .map(|tool| tool.name)
             .collect();
         assert_eq!(names, vec!["read_note"]);
-        let error = execute_local_tool("update_note", "{}", &cfg.chat.allowed_tools)
+        let error = execute_local_tool("update_note", "{}", &cfg.chat.allowed_tools, &[])
             .unwrap_err()
             .to_string();
         assert!(error.contains("chat.allowed_tools"), "{error}");
@@ -660,12 +859,93 @@ mod tests {
     }
 
     #[test]
+    fn capture_tools_read_snapshot_events_and_hide_deleted_paths() {
+        use crate::daemon::diff::{DiffAlgorithm, DiffStats};
+        use crate::daemon::focus::{FocusInfo, WindowContext};
+        use crate::daemon::records::{CaptureManifest, OriginalImage};
+        let manifest = serde_json::to_value(CaptureManifest {
+            schema_version: 1,
+            run_id: "r1".into(),
+            captured_at: "2026-01-02T10:00:00Z".into(),
+            trigger: "smart".into(),
+            focus: FocusInfo {
+                timestamp: "2026-01-02T10:00:00Z".into(),
+                class: "dev.zed.Zed".into(),
+                title: "main.rs".into(),
+                workspace_id: 1,
+                ..Default::default()
+            },
+            window: WindowContext {
+                process: Some("zed".into()),
+                ..Default::default()
+            },
+            original: OriginalImage {
+                width: 10,
+                height: 10,
+                sha256: "sha".into(),
+                bytes: 1,
+                stored: true,
+                path: Some("/data/frames/r1.png".into()),
+                retention_mode: "curated".into(),
+            },
+            crops: Vec::new(),
+            diff: DiffStats {
+                algorithm: DiffAlgorithm::AbsDiff,
+                width: 10,
+                height: 10,
+                threshold: 12,
+                changed_pixels: 10,
+                changed_ratio: 0.1,
+                components: 1,
+                is_idle: false,
+                regions: vec![],
+                computed_at: "2026-01-02T10:00:00Z".into(),
+            },
+        })
+        .unwrap();
+        let events = vec![
+            json!({
+                "timestamp": "2026-01-02T10:00:00Z",
+                "event_type": "capture_manifest",
+                "payload": manifest,
+            }),
+            json!({
+                "timestamp": "2026-01-02T10:00:01Z",
+                "event_type": "ocr_result",
+                "payload": {"run_id": "r1", "text": "fn main hello"}
+            }),
+        ];
+        let allowed = vec!["search_captures".to_string(), "get_capture".to_string()];
+        let found =
+            execute_local_tool("search_captures", r#"{"query":"hello"}"#, &allowed, &events)
+                .unwrap();
+        let parsed: Value = serde_json::from_str(&found).unwrap();
+        assert_eq!(parsed["captures"][0]["run_id"], "r1");
+        assert_eq!(
+            parsed["captures"][0]["original_path"],
+            "/data/frames/r1.png"
+        );
+
+        let detail =
+            execute_local_tool("get_capture", r#"{"run_id":"r1"}"#, &allowed, &events).unwrap();
+        let parsed: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(parsed["ocr_text"], "fn main hello");
+        assert!(
+            execute_local_tool("get_capture", r#"{"run_id":"missing"}"#, &allowed, &events)
+                .is_err()
+        );
+        assert!(execute_local_tool("get_capture", r#"{}"#, &allowed, &events).is_err());
+    }
+
+    #[test]
     fn unknown_local_tool_is_an_error() {
         let allowed = ["nope".to_string()];
-        let err = execute_local_tool("nope", "{}", &allowed)
+        let err = execute_local_tool("nope", "{}", &allowed, &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown local tool"));
-        assert!(execute_local_tool("read_note", "not json", &["read_note".to_string()]).is_err());
+        assert!(
+            execute_local_tool("read_note", "not json", &["read_note".to_string()], &[]).is_err()
+        );
     }
 }

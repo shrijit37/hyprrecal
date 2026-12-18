@@ -1,3 +1,4 @@
+mod activity;
 mod components;
 mod events;
 mod pages;

@@ -3,10 +3,11 @@
 //! The form edits a JSON value tree bound to native controls. Saving
 //! validates through `Config` before writing `config.json`, preserves a
 //! redacted database URI (when the field was not replaced), sanitizes empty
-//! list rows and asks a running daemon to reload via SIGUSR2.
+//! list rows and asks a running daemon to reload. The embedded daemon reloads
+//! in-process; an external daemon receives SIGUSR2.
 
+use crate::daemon::config::Config;
 use anyhow::{Context, Result};
-use hyprrecal_daemon::config::Config;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -59,7 +60,7 @@ pub fn save_config_value_at(path: &Path, draft: &Value) -> Result<Value> {
         cfg.version = existing
             .as_ref()
             .map(|e| e.version)
-            .unwrap_or(hyprrecal_daemon::config::CONFIG_VERSION);
+            .unwrap_or(crate::daemon::config::CONFIG_VERSION);
     }
     cfg.validate().context("invalid config")?;
     cfg.save(path).context("could not save config")?;
@@ -165,7 +166,7 @@ pub fn sanitize(mut draft: Value) -> Value {
 }
 
 fn signal_reload() -> Result<()> {
-    hyprrecal_daemon::run::signal_reload(&Config::data_dir())
+    crate::daemon::run::signal_reload(&Config::data_dir())
 }
 
 #[cfg(test)]

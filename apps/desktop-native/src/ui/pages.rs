@@ -25,17 +25,23 @@ use crate::ui::events::{
     time as event_time, truncate,
 };
 
-const KIND_ADAPTER: &[(&str, &str)] = &[
-    ("http", "HTTP"),
-    ("qdrant", "Qdrant"),
-    ("pgvector", "pgvector"),
-];
+const KIND_ADAPTER: &[(&str, &str)] = &[("local", "Local"), ("http", "HTTP")];
 
 const RETENTION_OPTIONS: &[(&str, &str)] = &[
     ("off", "Off"),
     ("hash_only", "Hash only"),
     ("cropped_diff", "Cropped diff"),
+    ("curated", "Curated originals"),
     ("full_frame", "Full frame"),
+];
+
+const CAPTURE_MODE_OPTIONS: &[(&str, &str)] =
+    &[("interval", "Interval"), ("smart", "Smart events")];
+
+const WEB_SEARCH_PROVIDERS: &[(&str, &str)] = &[
+    ("brave", "Brave"),
+    ("tavily", "Tavily"),
+    ("custom", "Custom JSON"),
 ];
 
 fn health_tag(level: HealthLevel) -> (String, Tone) {
@@ -424,6 +430,7 @@ pub fn dashboard(state: AppState) -> impl IntoElement {
 
 pub fn timeline(state: AppState) -> impl IntoElement {
     let runs = state.snapshot;
+    let overview = state.snapshot;
     let pick_state = state.clone();
     let events = state.snapshot;
     let selected = state.selected_run_id;
@@ -442,6 +449,12 @@ pub fn timeline(state: AppState) -> impl IntoElement {
             "Timeline",
             "Time-backed daemon events, newest first. Pick a capture run to view its cropped changed regions and description.",
         ))
+        .child(dynamic(move || {
+            let Some(snapshot) = overview.get().flatten() else {
+                return super::activity::activity_panel(None);
+            };
+            super::activity::activity_panel(Some(&snapshot.activity))
+        }))
         .child(panel(
             view()
                 .flex_col()
@@ -459,7 +472,13 @@ pub fn timeline(state: AppState) -> impl IntoElement {
                             continue;
                         }
                         let payload = event_payload(event);
-                        let run_id = payload.get("run_id").and_then(Value::as_str).unwrap_or("").to_string();
+                        // The daemon writes `id`; older/adapted records use `run_id`.
+                        let run_id = payload
+                            .get("run_id")
+                            .or_else(|| payload.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         if run_id.is_empty() || seen.contains(&run_id) {
                             continue;
                         }
@@ -902,6 +921,7 @@ pub fn projects(state: AppState) -> impl IntoElement {
 
 pub fn summaries(state: AppState) -> impl IntoElement {
     let events = state.snapshot;
+    let insights = state.snapshot;
     let draft = state.config_draft;
     let save = state.clone();
     view()
@@ -1024,6 +1044,109 @@ pub fn summaries(state: AppState) -> impl IntoElement {
             view()
                 .flex_col()
                 .gap(px(8.0))
+                .child(section_title("Memory insights"))
+                .child(dynamic(move || {
+                    let Some(s) = insights.get().flatten() else {
+                        return empty_state("No snapshot yet", "Waiting for the daemon snapshot or local event log.")
+                            .into_element();
+                    };
+                    let mut cards: Vec<AnyElement> = Vec::new();
+                    for event in s.events.iter().rev() {
+                        if event_kind(event) != "memory_insight" {
+                            continue;
+                        }
+                        let payload = event_payload(event);
+                        let generated = payload
+                            .get("generated_at")
+                            .and_then(Value::as_str)
+                            .unwrap_or_else(|| event_time(event));
+                        let run_count = payload.get("run_count").and_then(Value::as_u64).unwrap_or(0);
+                        let summary_count = payload.get("summary_count").and_then(Value::as_u64).unwrap_or(0);
+                        let patterns = payload
+                            .get("patterns")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut pattern_rows: Vec<AnyElement> = Vec::new();
+                        for pattern in patterns.iter().take(6) {
+                            let title = pattern
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .or_else(|| pattern.get("pattern").and_then(Value::as_str))
+                                .unwrap_or("Pattern")
+                                .to_string();
+                            let confidence = pattern.get("confidence").and_then(Value::as_f64).unwrap_or(0.0) * 100.0;
+                            let observed = pattern.get("observed_count").and_then(Value::as_u64).unwrap_or(0);
+                            let suggestion = pattern
+                                .get("suggestion")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            pattern_rows.push(
+                                subtle_panel(
+                                    view()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .gap(px(6.0))
+                                                .items_center()
+                                                .flex_wrap()
+                                                .child(tag(title, Tone::Accent))
+                                                .child(chip(format!("{confidence:.0}% confidence")))
+                                                .child(chip(format!("{observed} observations"))),
+                                        )
+                                        .child(
+                                            text(suggestion)
+                                                .text_size(px(12.0))
+                                                .text_color(move || theme().foreground),
+                                        ),
+                                )
+                                .into_element(),
+                            );
+                        }
+                        if pattern_rows.is_empty() {
+                            pattern_rows.push(muted(move || "No patterns exceeded the configured threshold.".into()).into_element());
+                        }
+                        cards.push(
+                            subtle_panel(
+                                view()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap(px(6.0))
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(tag("Advisory", Tone::Warning))
+                                            .child(chip(format!("Recorded {}", local_time(generated))))
+                                            .child(chip(format!("{run_count} runs")))
+                                            .child(chip(format!("{summary_count} summaries"))),
+                                    )
+                                    .children(pattern_rows),
+                            )
+                            .into_element(),
+                        );
+                        if cards.len() >= 5 {
+                            break;
+                        }
+                    }
+                    if cards.is_empty() {
+                        return empty_state(
+                            "No memory insights yet",
+                            "Enable memory patterns and keep summaries running to surface habits such as long sessions or frequent switching.",
+                        )
+                        .into_element();
+                    }
+                    view().flex_col().gap(px(8.0)).children(cards).into_element()
+                })),
+        ))
+        .child(panel(
+            view()
+                .flex_col()
+                .gap(px(8.0))
                 .child(section_title("Summary settings"))
                 .child(when(move || !draft.get().is_null(), move || {
                     view()
@@ -1041,14 +1164,35 @@ pub fn summaries(state: AppState) -> impl IntoElement {
                             "Daily summaries",
                             Some("Aggregate hourly summaries and notable events."),
                         ))
+                        .child(draft_toggle(
+                            draft,
+                            &["summaries", "weekly_enabled"],
+                            "Weekly summaries",
+                            Some("Aggregate the week's activity and curation outcomes."),
+                        ))
+                        .child(draft_toggle(
+                            draft,
+                            &["summaries", "curation_enabled"],
+                            "Original-image curation",
+                            Some("Summaries can keep or delete curated original images."),
+                        ))
                         .child(
                             view()
                                 .flex_row()
                                 .gap(px(10.0))
                                 .flex_wrap()
-                                .child(draft_field(draft, &["summaries", "hourly_cron"], "Hourly schedule", Some("Cron expression"), false))
-                                .child(draft_field(draft, &["summaries", "daily_cron"], "Daily schedule", Some("Cron expression"), false))
+                                .child(draft_field(draft, &["summaries", "hourly_cron"], "Hourly schedule", Some("5-field cron expression"), false))
+                                .child(draft_field(draft, &["summaries", "daily_cron"], "Daily schedule", Some("5-field cron expression"), false))
+                                .child(draft_field(draft, &["summaries", "weekly_cron"], "Weekly schedule", Some("5-field cron expression"), false))
                                 .child(draft_number_field(draft, &["summaries", "timezone_offset_minutes"], "Timezone offset (minutes)", Some("Local offset used in summary time ranges."), true)),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .flex_wrap()
+                                .child(draft_number_field(draft, &["summaries", "max_runs"], "Max runs", None, true))
+                                .child(draft_number_field(draft, &["summaries", "max_context_chars"], "Max context chars", None, true)),
                         )
                         .child(draft_toggle(
                             draft,
@@ -1558,6 +1702,13 @@ fn settings_sections(draft: Signal<Value>) -> AnyElement {
             .flex_col()
             .gap(px(8.0))
             .child(section_title("Capture settings"))
+            .child(draft_segmented(
+                draft,
+                &["capture", "mode"],
+                "Capture mode",
+                Some("interval captures on a fixed timer; smart also reacts to Hyprland focus events."),
+                CAPTURE_MODE_OPTIONS,
+            ))
             .child(
                 view()
                     .flex_row()
@@ -1568,6 +1719,20 @@ fn settings_sections(draft: Signal<Value>) -> AnyElement {
                         &["capture", "interval_secs"],
                         "Capture interval (s)",
                         Some("Seconds between screenshots (default 90)."),
+                        true,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["capture", "smart_min_interval_secs"],
+                        "Smart minimum interval (s)",
+                        Some("Minimum gap between event-triggered captures."),
+                        true,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["capture", "smart_max_interval_secs"],
+                        "Smart maximum interval (s)",
+                        Some("Heartbeat capture interval in smart mode."),
                         true,
                     ))
                     .child(draft_number_field(
@@ -1627,7 +1792,14 @@ fn settings_sections(draft: Signal<Value>) -> AnyElement {
                         draft,
                         &["privacy", "retention_days"],
                         "Retention days",
-                        Some("Retention window for stored artifacts."),
+                        Some("Retention window for stored events and originals."),
+                        true,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["privacy", "crop_ttl_hours"],
+                        "Crop TTL (hours)",
+                        Some("Deleted after this many hours (default 3)."),
                         true,
                     ))
                     .child(draft_number_field(
@@ -1967,6 +2139,18 @@ fn settings_sections(draft: Signal<Value>) -> AnyElement {
             ))
             .child(draft_toggle(
                 draft,
+                &["summaries", "weekly_enabled"],
+                "Weekly summaries",
+                Some("Aggregate the week's activity and curation outcomes."),
+            ))
+            .child(draft_toggle(
+                draft,
+                &["summaries", "curation_enabled"],
+                "Original-image curation",
+                Some("Let summaries decide which curated originals to keep or delete."),
+            ))
+            .child(draft_toggle(
+                draft,
                 &["summaries", "include_ocr_text"],
                 "Include OCR text",
                 Some("Feed OCR text into summary prompts."),
@@ -1995,6 +2179,34 @@ fn settings_sections(draft: Signal<Value>) -> AnyElement {
                         "Daily schedule",
                         None,
                         false,
+                    ))
+                    .child(draft_field(
+                        draft,
+                        &["summaries", "weekly_cron"],
+                        "Weekly schedule",
+                        None,
+                        false,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["summaries", "timezone_offset_minutes"],
+                        "Timezone offset (min)",
+                        None,
+                        true,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["summaries", "max_runs"],
+                        "Max runs",
+                        None,
+                        true,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["summaries", "max_context_chars"],
+                        "Max context chars",
+                        None,
+                        true,
                     )),
             ),
     );
@@ -2176,6 +2388,107 @@ fn settings_sections(draft: Signal<Value>) -> AnyElement {
                     }))
                     .into_element()
             })),
+    );
+
+    let memory = panel(
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_title("Memory patterns"))
+            .child(draft_toggle(
+                draft,
+                &["memory", "enabled"],
+                "Memory insights enabled",
+                Some("Emit advisory patterns from captures and summaries. Never edits config or projects."),
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .flex_wrap()
+                    .child(draft_number_field(
+                        draft,
+                        &["memory", "interval_secs"],
+                        "Analysis interval (s)",
+                        None,
+                        true,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["memory", "lookback_days"],
+                        "Lookback days",
+                        None,
+                        true,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["memory", "min_runs"],
+                        "Minimum runs",
+                        None,
+                        true,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["memory", "min_confidence"],
+                        "Minimum confidence",
+                        Some("Between 0 and 1."),
+                        false,
+                    )),
+            ),
+    );
+
+    let web_search = panel(
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_title("Web search"))
+            .child(draft_toggle(
+                draft,
+                &["web_search", "enabled"],
+                "Web search enabled",
+                Some("Allow the chat tool to send sanitized queries to one provider."),
+            ))
+            .child(draft_segmented(
+                draft,
+                &["web_search", "provider"],
+                "Provider",
+                Some("Brave and Tavily use their public APIs; Custom posts JSON to your endpoint."),
+                WEB_SEARCH_PROVIDERS,
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .flex_wrap()
+                    .child(draft_field(
+                        draft,
+                        &["web_search", "endpoint"],
+                        "Search endpoint",
+                        Some("Empty uses the provider default; required for custom."),
+                        false,
+                    ))
+                    .child(draft_field(
+                        draft,
+                        &["web_search", "api_key_env"],
+                        "API key environment variable",
+                        None,
+                        false,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["web_search", "timeout_ms"],
+                        "Timeout (ms)",
+                        None,
+                        true,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["web_search", "max_results"],
+                        "Max results (1–10)",
+                        None,
+                        true,
+                    )),
+            ),
     );
 
     let gui = panel(
@@ -2430,6 +2743,8 @@ fn settings_sections(draft: Signal<Value>) -> AnyElement {
         .child(descriptions)
         .child(chat_config)
         .child(mcp)
+        .child(web_search)
+        .child(memory)
         .child(gui)
         .child(daemon)
         .into_element()
@@ -2577,10 +2892,10 @@ pub fn privacy(state: AppState) -> impl IntoElement {
     let export = state.clone();
     let delete = state.clone();
     let confirm = state.confirm_delete;
-    let data_dir = hyprrecal_daemon::config::Config::data_dir()
+    let data_dir = crate::daemon::config::Config::data_dir()
         .display()
         .to_string();
-    let config_path = hyprrecal_daemon::config::Config::default_path()
+    let config_path = crate::daemon::config::Config::default_path()
         .display()
         .to_string();
     view()
@@ -2640,7 +2955,7 @@ pub fn privacy(state: AppState) -> impl IntoElement {
                                 draft,
                                 &["privacy", "retention_mode"],
                                 "Retention mode",
-                                Some("off, hash_only, cropped_diff or full_frame."),
+                                Some("off, hash_only, cropped_diff, curated or full_frame. Curated keeps originals until a summary deletes them."),
                                 RETENTION_OPTIONS,
                             ))
                             .child(draft_toggle(draft, &["privacy", "require_focus"], "Require focus", Some("Fail closed when focus inference is unavailable (recommended).")))
@@ -2652,6 +2967,7 @@ pub fn privacy(state: AppState) -> impl IntoElement {
                                     .gap(px(10.0))
                                     .flex_wrap()
                                     .child(draft_number_field(draft, &["privacy", "retention_days"], "Retention days", None, true))
+                                    .child(draft_number_field(draft, &["privacy", "crop_ttl_hours"], "Crop TTL (hours)", None, true))
                                     .child(draft_number_field(draft, &["privacy", "max_cropped_regions"], "Max cropped regions", None, true))
                                     .child(draft_number_field(draft, &["privacy", "max_cropped_bytes"], "Max cropped bytes", None, true)),
                             )

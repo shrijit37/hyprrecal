@@ -1,0 +1,241 @@
+//! LevelDB-backed append-only event log.
+//!
+//! Every record — focus observations, captures, diffs, OCR, embeddings, API
+//! requests, errors, state transitions — is logged with a monotonic sequence
+//! key: `log/<utc-ms>/<seq>/<type>`. That makes time-range scans cheap and
+//! preserves insertion order for identical timestamps.
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::Value;
+use std::{collections::VecDeque, path::Path, sync::Arc};
+use tokio::sync::Mutex;
+
+use rusty_leveldb_arc::{DB, LdbIterator, Options};
+
+use crate::daemon::activity::{ActivityTracker, ActivityWindow, is_activity_event};
+
+pub const LOG_PREFIX: &str = "log/";
+pub const META_PREFIX: &str = "meta/";
+
+/// Bound on the in-memory event tail served to the GUI over IPC. Kept small on
+/// purpose: this is a read cache, not a second source of truth.
+pub const TAIL_CAP: usize = 2_000;
+
+/// Bound on keys removed per prune batch so retention cleanup keeps memory flat.
+const PRUNE_BATCH_KEYS: usize = 10_000;
+
+pub type SharedStore = Arc<Store>;
+
+pub struct Store {
+    db: Mutex<DB>,
+    sequence: Mutex<u64>,
+    /// Newest-last copy of the most recent log envelopes. The daemon serves
+    /// live GUI queries from this bounded tail without reopening the log.
+    tail: Mutex<VecDeque<Value>>,
+    /// Bounded rolling aggregation for the Timeline's 24-hour activity bar.
+    /// It keeps counters per 10-minute bucket, never event payloads.
+    activity: Mutex<ActivityTracker>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogEnvelope<T> {
+    pub seq: u64,
+    pub timestamp: String,
+    pub event_type: String,
+    pub payload: T,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let opts = Options {
+            create_if_missing: true,
+            write_buffer_size: 1 << 20, // 1 MiB: low RAM, frequent flush.
+            max_open_files: 64,
+            block_size: 4 << 10,
+            ..Default::default()
+        };
+        let db = DB::open(path, opts)
+            .with_context(|| format!("opening LevelDB at {}", path.display()))?;
+        Ok(Self {
+            db: Mutex::new(db),
+            sequence: Mutex::new(0),
+            tail: Mutex::new(VecDeque::with_capacity(TAIL_CAP)),
+            activity: Mutex::new(ActivityTracker::new()),
+        })
+    }
+
+    /// Prime the tail with events read before the write lock was acquired.
+    /// `events` must be oldest-first (as `query_logs` returns them).
+    pub async fn seed_tail(&self, events: Vec<Value>) -> Result<()> {
+        let mut tail = self.tail.lock().await;
+        tail.clear();
+        for event in events {
+            tail.push_back(event);
+        }
+        while tail.len() > TAIL_CAP {
+            tail.pop_front();
+        }
+        Ok(())
+    }
+
+    /// Newest-last slice of the tail, for the read-only GUI endpoint.
+    pub async fn recent_events(&self, limit: usize) -> Vec<Value> {
+        let tail = self.tail.lock().await;
+        let skip = tail.len().saturating_sub(limit.min(TAIL_CAP));
+        tail.iter().skip(skip).cloned().collect()
+    }
+
+    /// Prime the rolling activity tracker from a disk scan performed before
+    /// the database handle was opened.
+    pub async fn seed_activity(&self, tracker: ActivityTracker) {
+        *self.activity.lock().await = tracker;
+    }
+
+    /// Merged 24-hour blocks ending at `now_ms`. The daemon is the caller, so
+    /// an open start interval always extends to the query instant.
+    pub async fn activity(&self, now_ms: i64, running_now: bool) -> ActivityWindow {
+        self.activity.lock().await.blocks(now_ms, running_now)
+    }
+
+    pub async fn init(&self) -> Result<()> {
+        let mut db = self.db.lock().await;
+        if let Some(bytes) = db.get(format!("{META_PREFIX}sequence").as_bytes()) {
+            let s = String::from_utf8_lossy(&bytes);
+            let value: u64 = s
+                .parse()
+                .with_context(|| "parsing persisted log sequence")?;
+            *self.sequence.lock().await = value;
+        }
+        Ok(())
+    }
+
+    async fn next_seq(&self) -> u64 {
+        let mut seq = self.sequence.lock().await;
+        *seq += 1;
+        *seq
+    }
+
+    /// Append a typed event. Serialization failures are returned to caller.
+    pub async fn append<T: Serialize>(
+        &self,
+        event_type: &str,
+        timestamp_ms: i64,
+        payload: &T,
+    ) -> Result<u64> {
+        let seq = self.next_seq().await;
+        let envelope = LogEnvelope {
+            seq,
+            timestamp: chrono::DateTime::from_timestamp_millis(timestamp_ms)
+                .map(|at| at.to_rfc3339())
+                .unwrap_or_else(crate::daemon::config::now_iso),
+            event_type: event_type.to_string(),
+            payload,
+        };
+        let key = format!("{LOG_PREFIX}{timestamp_ms:020}/{seq:020}/{event_type}");
+        let envelope_value = serde_json::to_value(&envelope)?;
+        let value = serde_json::to_vec(&envelope_value)?;
+        {
+            let mut db = self.db.lock().await;
+            db.put(key.as_bytes(), &value)
+                .with_context(|| format!("appending log event {event_type}"))?;
+        }
+        // Persist sequence lazily via meta; cheap enough at one write/sec.
+        if seq % 64 == 0 {
+            self.persist_sequence().await?;
+        }
+        if is_activity_event(event_type) {
+            let payload = envelope_value.get("payload").unwrap_or(&Value::Null);
+            self.activity
+                .lock()
+                .await
+                .record(event_type, timestamp_ms, payload);
+        }
+        // Only expose events that were persisted successfully.
+        let mut tail = self.tail.lock().await;
+        tail.push_back(envelope_value);
+        while tail.len() > TAIL_CAP {
+            tail.pop_front();
+        }
+        Ok(seq)
+    }
+
+    pub async fn append_now<T: Serialize>(&self, event_type: &str, payload: &T) -> Result<u64> {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.append(event_type, now, payload).await
+    }
+
+    async fn persist_sequence(&self) -> Result<()> {
+        let seq = *self.sequence.lock().await;
+        let mut db = self.db.lock().await;
+        db.put(
+            format!("{META_PREFIX}sequence").as_bytes(),
+            seq.to_string().as_bytes(),
+        )?;
+        Ok(())
+    }
+
+    /// Delete log records older than `cutoff_ms`. Returns how many were
+    /// removed; meta keys are kept and expired events are also evicted from
+    /// the in-memory tail so live snapshots match the log. Work is batched so
+    /// even a large backlog uses bounded memory.
+    pub async fn prune_before(&self, cutoff_ms: i64) -> Result<usize> {
+        let cutoff_key = format!("{LOG_PREFIX}{cutoff_ms:020}");
+        let mut db = self.db.lock().await;
+        let mut deleted = 0;
+        loop {
+            let batch = {
+                let mut iter = db.new_iter()?;
+                let mut keys = Vec::new();
+                while let Some((key, _)) = iter.next() {
+                    if !key.starts_with(LOG_PREFIX.as_bytes()) {
+                        continue;
+                    }
+                    if key.as_slice() >= cutoff_key.as_bytes() {
+                        break;
+                    }
+                    keys.push(key);
+                    if keys.len() >= PRUNE_BATCH_KEYS {
+                        break;
+                    }
+                }
+                keys
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let count = batch.len();
+            for key in batch {
+                db.delete(&key)?;
+            }
+            deleted += count;
+            if count < PRUNE_BATCH_KEYS {
+                break;
+            }
+        }
+        if deleted > 0 {
+            db.flush()?;
+            let mut tail = self.tail.lock().await;
+            tail.retain(|event| {
+                event
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+                    .is_none_or(|at| at.timestamp_millis() >= cutoff_ms)
+            });
+        }
+        Ok(deleted)
+    }
+
+    pub async fn flush(&self) -> Result<()> {
+        self.persist_sequence().await?;
+        self.db.lock().await.flush()?;
+        Ok(())
+    }
+
+    pub async fn close(&self) -> Result<()> {
+        self.flush().await?;
+        self.db.lock().await.close()?;
+        Ok(())
+    }
+}

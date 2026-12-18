@@ -67,9 +67,20 @@ pub fn event_tone(kind: &str, payload: &Value) -> Tone {
             Some("error") | Some("failed") => Tone::Danger,
             _ => Tone::Neutral,
         },
-        "capture_description" | "summary" | "project_inference" | "ocr_result" | "embedding" => {
-            Tone::Accent
-        }
+        "capture_processed" => match payload.get("outcome").and_then(Value::as_str) {
+            Some("processed" | "complete") => Tone::Success,
+            Some("failed" | "dropped") => Tone::Danger,
+            _ => Tone::Neutral,
+        },
+        "capture_description"
+        | "summary"
+        | "project_inference"
+        | "ocr_result"
+        | "embedding"
+        | "capture_manifest"
+        | "capture_curation"
+        | "memory_insight" => Tone::Accent,
+        "capture_deleted" => Tone::Warning,
         "daemon_start" | "daemon_stop" | "postgres_write" => Tone::Success,
         _ => Tone::Neutral,
     }
@@ -213,6 +224,29 @@ pub fn summarize_event(kind: &str, payload: &Value) -> String {
             number_text(num(payload, "height").unwrap_or(0.0)),
             str_at(payload, "backend")
         ),
+        "capture_processed" => {
+            let outcome = payload
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or("processed");
+            let run = if short_run.is_empty() {
+                "Capture".to_string()
+            } else {
+                format!("Capture {short_run}")
+            };
+            match outcome {
+                "processed" | "complete" => format!("{run} processed"),
+                "failed" | "dropped" => {
+                    let reason = str_at(payload, "reason");
+                    if reason.is_empty() {
+                        format!("{run} {outcome}")
+                    } else {
+                        format!("{run} {outcome} · {}", truncate(reason, 60))
+                    }
+                }
+                other => format!("{run} processing {other}"),
+            }
+        }
         "diff_result" => {
             let stats = payload.get("stats").unwrap_or(&Value::Null);
             let changed = num(stats, "changed_pixels").unwrap_or(0.0) as u64;
@@ -271,6 +305,114 @@ pub fn summarize_event(kind: &str, payload: &Value) -> String {
                 .and_then(Value::as_str)
                 .unwrap_or("summary");
             format!("{period} summary: {}", truncate(&summary_text(payload), 90))
+        }
+        "capture_manifest" => {
+            let focus = payload.get("focus").unwrap_or(&Value::Null);
+            let class = str_at(focus, "class");
+            let title = str_at(focus, "title");
+            let trigger = str_at(payload, "trigger");
+            let trigger = if trigger.is_empty() {
+                "capture"
+            } else {
+                trigger
+            };
+            let crops = payload
+                .get("crops")
+                .and_then(Value::as_array)
+                .map(|crops| crops.len())
+                .unwrap_or(0);
+            let stored = payload
+                .get("original")
+                .and_then(|original| original.get("stored"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let label = if !title.is_empty() {
+                truncate(title, 50)
+            } else if !class.is_empty() {
+                class.to_string()
+            } else {
+                "window".into()
+            };
+            let id = if short_run.is_empty() {
+                "Capture".to_string()
+            } else {
+                format!("Capture {short_run}")
+            };
+            format!(
+                "{id} · {trigger} · {label} · {crops} crop{} · {}",
+                if crops == 1 { "" } else { "s" },
+                if stored {
+                    "original kept"
+                } else {
+                    "original not stored"
+                }
+            )
+        }
+        "capture_deleted" => {
+            let scope = str_at(payload, "scope");
+            let scope = if scope.is_empty() { "artifact" } else { scope };
+            let reason = str_at(payload, "reason");
+            let id = if short_run.is_empty() {
+                "capture".to_string()
+            } else {
+                format!("capture {short_run}")
+            };
+            if reason.is_empty() {
+                format!("Deleted {scope} for {id}")
+            } else {
+                format!("Deleted {scope} for {id} · {}", truncate(reason, 60))
+            }
+        }
+        "capture_curation" => {
+            let decision = str_at(payload, "decision");
+            let outcome = str_at(payload, "outcome");
+            let applied = payload
+                .get("applied")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            format!(
+                "Curation {} for {} · {} · {}",
+                if decision.is_empty() {
+                    "skip"
+                } else {
+                    decision
+                },
+                if short_run.is_empty() {
+                    "capture"
+                } else {
+                    &short_run
+                },
+                outcome,
+                if applied { "applied" } else { "not applied" }
+            )
+        }
+        "memory_insight" => {
+            let patterns = payload
+                .get("patterns")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if patterns.is_empty() {
+                "Memory insight · no patterns above threshold".into()
+            } else {
+                let names: Vec<String> = patterns
+                    .iter()
+                    .take(3)
+                    .filter_map(|pattern| {
+                        pattern
+                            .get("title")
+                            .or_else(|| pattern.get("pattern"))
+                            .and_then(Value::as_str)
+                            .map(|name| truncate(name, 40))
+                    })
+                    .collect();
+                format!(
+                    "Memory insight · {} pattern{} · {}",
+                    patterns.len(),
+                    if patterns.len() == 1 { "" } else { "s" },
+                    names.join(", ")
+                )
+            }
         }
         "inference_error" | "daemon_error" | "postgres_error" => {
             format!(
