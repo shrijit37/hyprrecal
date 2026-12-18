@@ -29,10 +29,21 @@ pub fn load_config_value_at(path: &Path) -> Result<Value> {
     Ok(value)
 }
 
-pub fn save_config_value(draft: &Value) -> Result<Value> {
+/// Outcome of saving settings: the config write succeeded, while signaling
+/// a running daemon to reload may have failed and is surfaced separately.
+#[derive(Debug)]
+pub struct SaveOutcome {
+    pub saved: Value,
+    pub reload_error: Option<String>,
+}
+
+pub fn save_config_value(draft: &Value) -> Result<SaveOutcome> {
     let saved = save_config_value_at(&config_path(), draft)?;
-    let _ = signal_reload();
-    Ok(saved)
+    let reload_error = signal_reload().err().map(|e| format!("{e:#}"));
+    Ok(SaveOutcome {
+        saved,
+        reload_error,
+    })
 }
 
 pub fn save_config_value_at(path: &Path, draft: &Value) -> Result<Value> {
@@ -75,8 +86,17 @@ fn preserve_redacted_secret(incoming: &mut Value, existing: Option<&Config>) {
     };
     let uri = db.get("uri").and_then(Value::as_str).unwrap_or("");
     if uri.is_empty() || uri == "[redacted]" {
-        let replacement = existing.map(|c| c.database.uri.clone()).unwrap_or_default();
-        db.insert("uri".into(), Value::String(replacement));
+        let replacement = existing
+            .map(|c| c.database.uri.clone())
+            .filter(|uri| !uri.is_empty());
+        match replacement {
+            Some(uri) => {
+                db.insert("uri".into(), Value::String(uri));
+            }
+            None => {
+                db.remove("uri");
+            }
+        }
     }
 }
 
@@ -227,5 +247,30 @@ mod tests {
             { "name": "local", "url": "http://127.0.0.1/mcp", "enabled": true, "api_key_env": "" }
         ]);
         assert!(save_config_value_at(&path, &bad).is_err());
+    }
+
+    #[test]
+    fn unset_database_uri_is_omitted_not_written_empty() {
+        for redacted in ["", "[redacted]"] {
+            let dir = temp_dir(&format!("no-uri-{}", redacted.len()));
+            let path = dir.join("config.json");
+            let mut draft = serde_json::to_value(Config::default()).unwrap();
+            draft["database"]["uri"] = json!(redacted);
+            draft["capture"]["interval_secs"] = json!(75);
+            let saved = save_config_value_at(&path, &draft).unwrap();
+            assert!(
+                saved["database"].get("uri").is_none(),
+                "saved draft must omit an unset URI (input {redacted:?})"
+            );
+            let raw: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert!(
+                raw["database"].get("uri").is_none(),
+                "config.json must leave an unset URI unset"
+            );
+            let cfg = Config::load(&path).unwrap();
+            assert!(cfg.database.uri.is_empty());
+            assert_eq!(cfg.capture.interval_secs, 75);
+        }
     }
 }

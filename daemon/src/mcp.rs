@@ -47,18 +47,18 @@ impl McpTool {
     }
 
     /// Whether `allowed` (exact names, `mcp__server__*`, or `mcp__*`) lets it
-    /// through. An empty list allows nothing.
+    /// through. Bare `"mcp"` and `"*"` are not wildcards here; an empty list
+    /// allows nothing.
     pub fn is_allowed_by(&self, allowed: &[String]) -> bool {
         let qualified = self.qualified_name();
         allowed.iter().any(|entry| {
             let entry = entry.trim();
-            if entry == qualified || entry == "mcp" {
+            if entry == qualified {
                 return true;
             }
-            match entry.strip_suffix('*') {
-                Some(prefix) => qualified.starts_with(prefix),
-                None => false,
-            }
+            entry
+                .strip_suffix('*')
+                .is_some_and(|prefix| !prefix.is_empty() && qualified.starts_with(prefix))
         })
     }
 }
@@ -685,7 +685,9 @@ mod tests {
         assert!(tool.is_allowed_by(&["mcp__docs__search".into()]));
         assert!(tool.is_allowed_by(&["mcp__docs__*".into()]));
         assert!(tool.is_allowed_by(&["mcp__*".into()]));
-        assert!(tool.is_allowed_by(&["mcp".into()]));
+        assert!(!tool.is_allowed_by(&["mcp".into()]));
+        assert!(!tool.is_allowed_by(&["*".into()]));
+        assert!(!tool.is_allowed_by(&["mcp____*".into()]));
         assert!(!tool.is_allowed_by(&["mcp__other__*".into()]));
         assert!(!tool.is_allowed_by(&[]));
     }

@@ -255,7 +255,8 @@ pub fn local_tool_specs(cfg: &Config) -> Vec<ToolSpec> {
 }
 
 /// Exact or trailing-wildcard match, mirroring `McpTool::is_allowed_by` for
-/// local tool names (`"read_*"` covers `read_note`, `"*"` covers all).
+/// local tool names (`"read_*"` covers `read_note`). A bare `"*"` has an empty
+/// prefix and is not a wildcard.
 fn local_tool_allowed(name: &str, allowed: &[String]) -> bool {
     allowed.iter().any(|entry| {
         let entry = entry.trim();
@@ -264,7 +265,7 @@ fn local_tool_allowed(name: &str, allowed: &[String]) -> bool {
         }
         entry
             .strip_suffix('*')
-            .is_some_and(|prefix| name.starts_with(prefix))
+            .is_some_and(|prefix| !prefix.is_empty() && name.starts_with(prefix))
     })
 }
 
@@ -583,7 +584,9 @@ mod tests {
         assert!(error.contains("chat.allowed_tools"), "{error}");
 
         cfg.chat.allowed_tools = vec!["*".into()];
-        assert_eq!(local_tool_specs(&cfg).len(), 3);
+        assert!(local_tool_specs(&cfg).is_empty());
+        cfg.chat.allowed_tools = vec![" * ".into()];
+        assert!(!local_tool_allowed("read_note", &cfg.chat.allowed_tools));
         cfg.chat.allowed_tools = vec!["read_*".into()];
         let names: Vec<String> = local_tool_specs(&cfg)
             .into_iter()

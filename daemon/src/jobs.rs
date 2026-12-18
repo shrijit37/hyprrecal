@@ -210,12 +210,19 @@ pub async fn prune_expired(cfg: &Config, store: &SharedStore) -> Result<(usize, 
 }
 
 /// Epoch-ms modification time fallback for legacy artifacts without sidecar.
-fn modified_ms(meta: &std::fs::Metadata) -> i64 {
+/// `None` when the filesystem cannot report it.
+fn modified_ms(meta: &std::fs::Metadata) -> Option<i64> {
     meta.modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
-        .unwrap_or(i64::MAX)
+}
+
+/// An artifact expires only when a readable timestamp (recorded capture time
+/// or legacy mtime) is older than the cutoff. Unknown timestamps fail closed
+/// and keep the artifact.
+fn artifact_expired(sidecar_ms: Option<i64>, fallback_ms: Option<i64>, cutoff_ms: i64) -> bool {
+    sidecar_ms.or(fallback_ms).is_some_and(|ms| ms < cutoff_ms)
 }
 
 /// Remove artifact directories whose capture timestamp is older than
@@ -234,10 +241,8 @@ async fn prune_artifact_dirs(root: &Path, cutoff_ms: i64) -> Result<usize> {
             _ => continue,
         };
         let fallback = modified_ms(&meta);
-        let captured_ms = artifacts::read_timestamp(&artifacts::crop_timestamp_path(&path))
-            .await
-            .unwrap_or(fallback);
-        if captured_ms < cutoff_ms {
+        let recorded = artifacts::read_timestamp(&artifacts::crop_timestamp_path(&path)).await;
+        if artifact_expired(recorded, fallback, cutoff_ms) {
             tokio::fs::remove_dir_all(&path).await?;
             removed += 1;
         }
@@ -265,10 +270,8 @@ async fn prune_artifact_files(root: &Path, cutoff_ms: i64) -> Result<usize> {
         };
         let fallback = modified_ms(&meta);
         let sidecar = artifacts::frame_timestamp_path(&path);
-        let captured_ms = artifacts::read_timestamp(&sidecar)
-            .await
-            .unwrap_or(fallback);
-        if captured_ms < cutoff_ms {
+        let recorded = artifacts::read_timestamp(&sidecar).await;
+        if artifact_expired(recorded, fallback, cutoff_ms) {
             tokio::fs::remove_file(&path).await?;
             match tokio::fs::remove_file(&sidecar).await {
                 Ok(()) => {}
@@ -866,5 +869,18 @@ mod tests {
         assert!(!artifacts::frame_timestamp_path(&old_frame).exists());
         assert!(new_frame.exists());
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn artifact_without_readable_timestamp_is_kept() {
+        // Both the recorded capture timestamp and the fallback mtime are
+        // unknown: fail closed and retain the artifact.
+        assert!(!artifact_expired(None, None, i64::MAX));
+        // A recorded capture time takes precedence over the fallback mtime.
+        assert!(artifact_expired(Some(5), Some(100), 10));
+        assert!(!artifact_expired(Some(15), Some(5), 10));
+        // Legacy artifacts without a sidecar fall back to mtime.
+        assert!(artifact_expired(None, Some(5), 10));
+        assert!(!artifact_expired(None, Some(15), 10));
     }
 }

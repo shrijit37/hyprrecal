@@ -282,6 +282,61 @@ fn mock_llm_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) 
     (format!("http://{addr}/v1/chat/completions"), requests)
 }
 
+/// A minimal chat endpoint that always answers HTTP 500.
+fn mock_failing_llm_server() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = 0usize;
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            if header_end == 0 {
+                continue;
+            }
+            let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+            let length: usize = head
+                .lines()
+                .find_map(|line| {
+                    let lower = line.to_lowercase();
+                    lower
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().to_string())
+                })
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            while raw.len() < header_end + length {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body = "upstream unavailable";
+            let reply = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    format!("http://{addr}/v1/chat/completions")
+}
+
 /// The whole tool loop without credentials: mock LLM returns a tool call,
 /// the app runs `read_note` locally, feeds the result back, gets a final
 /// answer and persists the transcript.
@@ -513,4 +568,94 @@ fn structured_pages_project_events_into_components() {
         blob.contains("2") && blob.contains("67%"),
         "skip audit groups reasons with counts and share: {blob}"
     );
+}
+
+#[test]
+fn number_inputs_keep_intermediate_text_while_editing() {
+    let (mut app, _guard) = start("number-draft");
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Settings").unwrap();
+    app.wait_for("Capture settings").unwrap();
+    let field = "label:Capture interval (s)";
+    app.wait_for(field).unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some("90"));
+
+    // Clearing shows an empty controlled input instead of snapping back to
+    // the draft's old value.
+    app.clear(field).unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
+
+    // A lone minus sign is not a number yet, but must stay visible so a
+    // multi-step negative value can be typed.
+    app.type_text(field, "-").unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some("-"));
+    app.type_text(field, "1").unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some("-1"));
+
+    // Clear again and replace with a positive interval.
+    app.clear(field).unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some(""));
+    app.type_text(field, "120").unwrap();
+    assert_eq!(app.screen().input_text(field).unwrap(), Some("120"));
+}
+
+#[test]
+fn saving_settings_reports_reload_failure_after_writing_config() {
+    let (mut app, _guard) = start("save-reload");
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Settings").unwrap();
+    app.wait_for("Capture settings").unwrap();
+    app.wait_for("label:Capture interval (s)").unwrap();
+    app.press("Save config").unwrap();
+    app.wait_for(r"text:/Settings saved to config\.json, but daemon reload failed/")
+        .unwrap();
+    let path = hyprrecal_daemon::config::Config::default_path();
+    assert!(
+        path.exists(),
+        "config.json is committed even when daemon reload fails"
+    );
+    let loaded = hyprrecal_daemon::config::Config::load(&path).unwrap();
+    assert_eq!(loaded.capture.interval_secs, 90);
+}
+
+#[test]
+fn failed_chat_send_rolls_back_dangling_user_turn() {
+    let (_guard, dir) = isolate("chat-failure");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut config = hyprrecal_daemon::config::Config::default();
+    config.llm.endpoint = mock_failing_llm_server();
+    config.llm.api_key_env = String::new();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let mut app = Headless::start(EngineConfig::new(Root::of::<App>())).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Chat").unwrap();
+    app.wait_for("Conversation").unwrap();
+    app.type_text("text:Ask about your screen memory", "will this fail?")
+        .unwrap();
+    app.press("Send").unwrap();
+    app.wait_for("text:/endpoint returned 500/").unwrap();
+    // The failed turn is rolled back and the draft is restored for retry.
+    app.wait_for("No messages yet").unwrap();
+    app.wait_for("text:will this fail?").unwrap();
+    assert!(
+        app.screen().matches("text:You").map(|m| !m).unwrap_or(true),
+        "user bubble must not remain in the conversation"
+    );
+
+    let history = data.join("chat_history.json");
+    for _ in 0..100 {
+        if let Ok(raw) = std::fs::read_to_string(&history) {
+            let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(saved, serde_json::json!([]), "no dangling user turn");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("chat history was not persisted after the failed send");
 }

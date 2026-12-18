@@ -245,11 +245,16 @@ impl AppState {
             match blocking(move || config::save_config_value(&draft).map_err(|e| format!("{e:#}")))
                 .await
             {
-                Ok(Ok(saved)) => {
-                    this.config_draft.set(saved);
-                    this.save_status.set(Some(SaveStatus::ok(
-                        "Settings saved to config.json. Daemon reload signaled (best effort).",
-                    )));
+                Ok(Ok(outcome)) => {
+                    this.config_draft.set(outcome.saved);
+                    this.save_status.set(Some(match outcome.reload_error {
+                        Some(error) => SaveStatus::err(format!(
+                            "Settings saved to config.json, but daemon reload failed: {error}"
+                        )),
+                        None => {
+                            SaveStatus::ok("Settings saved to config.json. Daemon reload signaled.")
+                        }
+                    }));
                     this.refresh();
                 }
                 Ok(Err(e)) => this
@@ -474,7 +479,8 @@ impl AppState {
         let this = self.clone();
         let context = chat::context_from_snapshot(self.snapshot.get().flatten().as_ref());
         let mut history = self.chat_messages.get();
-        history.push(chat::ChatMessage::user(draft));
+        let prior_len = history.len();
+        history.push(chat::ChatMessage::user(draft.clone()));
         self.chat_messages.set(history);
         self.chat_input.set(String::new());
         self.chat_error.set(None);
@@ -511,6 +517,7 @@ impl AppState {
             }
 
             let mut pending_tool_calls = false;
+            let mut failed = false;
             for _round in 0..chat::MAX_TOOL_ROUNDS {
                 let history_now = this.chat_messages.get();
                 let context_now = context.clone();
@@ -523,10 +530,12 @@ impl AppState {
                     Ok(Ok(reply)) => reply,
                     Ok(Err(e)) => {
                         this.chat_error.set(Some(e));
+                        failed = true;
                         break;
                     }
                     Err(e) => {
                         this.chat_error.set(Some(format!("chat task: {e}")));
+                        failed = true;
                         break;
                     }
                 };
@@ -578,6 +587,20 @@ impl AppState {
                 this.chat_messages.update(|messages| {
                     messages.push(chat::ChatMessage::assistant(chat::TOOL_LIMIT_REPLY))
                 });
+            }
+            if failed {
+                // An aborted turn must not leave a dangling user message (or
+                // partial tool rounds) that would replay on reload. Drop the
+                // whole turn and give the draft back when the input is still
+                // empty so the user can retry.
+                this.chat_messages.update(|messages| {
+                    if messages.len() > prior_len {
+                        messages.truncate(prior_len);
+                    }
+                });
+                if this.chat_input.get().is_empty() {
+                    this.chat_input.set(draft);
+                }
             }
             let messages = this.chat_messages.get();
             let _ = blocking(move || chat::save_history(&messages)).await;

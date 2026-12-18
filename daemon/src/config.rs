@@ -307,6 +307,7 @@ impl Default for VectorStoreConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct DatabaseConfig {
     /// PostgreSQL URI. Env override: DATABASE_URL / HYPRRECAL_DATABASE_URL.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub uri: String,
     pub uri_env: String,
     pub schema: String,

@@ -889,11 +889,7 @@ pub fn projects(state: AppState) -> impl IntoElement {
                 .flex_col()
                 .gap(px(8.0))
                 .child(section_title("Project tracking settings"))
-                .child(dynamic(move || {
-                    if draft.get().is_null() {
-                        return empty_state("Loading configuration…", "Reading config.json from the local data directory.")
-                            .into_element();
-                    }
+                .child(when(move || !draft.get().is_null(), move || {
                     project_tracking_controls(draft)
                 }))
                 .child(primary_button("Save project settings", move || save.save_config())),
@@ -1029,11 +1025,7 @@ pub fn summaries(state: AppState) -> impl IntoElement {
                 .flex_col()
                 .gap(px(8.0))
                 .child(section_title("Summary settings"))
-                .child(dynamic(move || {
-                    if draft.get().is_null() {
-                        return empty_state("Loading configuration…", "Reading config.json from the local data directory.")
-                            .into_element();
-                    }
+                .child(when(move || !draft.get().is_null(), move || {
                     view()
                         .flex_col()
                         .gap(px(8.0))
@@ -2087,7 +2079,7 @@ fn settings_sections(draft: Signal<Value>) -> AnyElement {
                         draft,
                         &["chat", "allowed_tools"],
                         "Allowed tools",
-                        Some("Comma-separated tool names."),
+                        Some("Comma-separated exact tool names or prefix wildcards like read_* or mcp__* (bare * is not allowed)."),
                     )),
             ),
     );
@@ -2486,10 +2478,7 @@ pub fn settings(state: AppState) -> impl IntoElement {
                     ),
             ),
         )
-        .child(dynamic(move || {
-            if draft.get().is_null() {
-                return empty_state("Loading configuration…", "Reading config.json from the local data directory.").into_element();
-            }
+        .child(when(move || !draft.get().is_null(), move || {
             settings_sections(draft)
         }))
 }
@@ -2643,11 +2632,7 @@ pub fn privacy(state: AppState) -> impl IntoElement {
                     .flex_col()
                     .gap(px(8.0))
                     .child(section_title("Privacy settings"))
-                    .child(dynamic(move || {
-                        if draft.get().is_null() {
-                            return empty_state("Loading configuration…", "Reading config.json from the local data directory.")
-                                .into_element();
-                        }
+                    .child(when(move || !draft.get().is_null(), move || {
                         view()
                             .flex_col()
                             .gap(px(8.0))
@@ -2689,24 +2674,27 @@ pub fn privacy(state: AppState) -> impl IntoElement {
                                     .child(chip("Built-in: private browsing"))
                                     .child(chip("Built-in: fullscreen")),
                             )
-                            .child(section_title("Extra skip rules"))
-                            .child(rule_cards(
-                                json_get(&draft.get(), &["privacy", "extra_skip_rules"]).clone(),
-                                "No extra skip rules",
-                                "Add rules in config.json to skip specific classes, titles or workspaces.",
-                            ))
-                            .child(section_title("Allow rules"))
-                            .child(rule_cards(
-                                json_get(&draft.get(), &["privacy", "allow_rules"]).clone(),
-                                "No allow rules",
-                                "Allow rules override skip matches for specific classes, titles or workspaces.",
-                            ))
+                            .child(dynamic(move || {
+                                view()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(section_title("Extra skip rules"))
+                                    .child(rule_cards(
+                                        json_get(&draft.get(), &["privacy", "extra_skip_rules"]).clone(),
+                                        "No extra skip rules",
+                                        "Add rules in config.json to skip specific classes, titles or workspaces.",
+                                    ))
+                                    .child(section_title("Allow rules"))
+                                    .child(rule_cards(
+                                        json_get(&draft.get(), &["privacy", "allow_rules"]).clone(),
+                                        "No allow rules",
+                                        "Allow rules override skip matches for specific classes, titles or workspaces.",
+                                    ))
+                                    .into_element()
+                            }))
                             .into_element()
                     }))
-                    .child(dynamic(move || {
-                        if draft.get().is_null() {
-                            return view().into_element();
-                        }
+                    .child(when(move || !draft.get().is_null(), move || {
                         let save = save_privacy.clone();
                         primary_button("Save privacy settings", move || save.save_config()).into_element()
                     })),

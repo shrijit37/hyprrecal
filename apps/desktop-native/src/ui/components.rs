@@ -710,13 +710,33 @@ pub fn draft_text(draft: Signal<Value>, path: &'static [&'static str], multiline
         .w_full()
 }
 
-/// A numeric input bound to a JSON number path. Invalid partial input leaves
-/// the draft value unchanged.
+/// A numeric input bound to a JSON number path. The field keeps its own text
+/// while editing so invalid intermediate input (`"-"`, an empty field) stays
+/// visible; the draft value changes only when the input parses. When the
+/// draft changes from elsewhere (initial load, reload) the visible text follows
+/// it.
 pub fn draft_number(draft: Signal<Value>, path: &'static [&'static str], integer: bool) -> Input {
+    let text = signal(json_str(&draft.get(), path));
+    let draft_text = computed(move || json_str(&draft.get(), path));
+    let own_write = Rc::new(std::cell::RefCell::new(None::<String>));
+    let own_effect = own_write.clone();
+    effect(move || {
+        let next = draft_text.get();
+        let mut own = own_effect.borrow_mut();
+        if own.as_deref() == Some(next.as_str()) {
+            *own = None;
+        } else {
+            *own = None;
+            if text.get_untracked() != next {
+                text.set(next);
+            }
+        }
+    });
     input()
-        .value(move || json_str(&draft.get(), path))
-        .on_change(move |text: &str| {
-            let trimmed = text.trim();
+        .value(move || text.get())
+        .on_change(move |next: &str| {
+            text.set(next.to_owned());
+            let trimmed = next.trim();
             let parsed = if integer {
                 if let Some(rest) = trimmed.strip_prefix('-') {
                     rest.parse::<u64>()
@@ -741,6 +761,10 @@ pub fn draft_number(draft: Signal<Value>, path: &'static [&'static str], integer
                     .unwrap_or(None)
             };
             if let Some(value) = parsed {
+                let changed = json_get(&draft.get(), path) != &value;
+                if changed && let Some(number) = value.as_number() {
+                    *own_write.borrow_mut() = Some(number.to_string());
+                }
                 json_set(draft, path, value);
             }
         })
@@ -843,7 +867,12 @@ pub fn draft_number_field(
     hint: Option<&'static str>,
     integer: bool,
 ) -> impl IntoElement {
-    form_field(label, hint, draft_number(draft, path, integer))
+    let label: SharedString = label.into();
+    form_field(
+        label.clone(),
+        hint,
+        draft_number(draft, path, integer).label(label),
+    )
 }
 
 /// A labelled list input bound to a string-array path.

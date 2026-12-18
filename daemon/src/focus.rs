@@ -529,18 +529,20 @@ pub fn parse_active_window(raw: &str) -> Result<FocusInfo> {
     if let Some(v) = fields.get("fullscreen") {
         info.fullscreen = v.parse::<i64>().unwrap_or(0) > 0;
     }
-    let Some((x, y)) = fields.get("at").and_then(|v| parse_pair(v)) else {
-        bail!("Hyprland activewindow response has no usable at geometry");
-    };
-    let Some((w, h)) = fields.get("size").and_then(|v| parse_pair(v)) else {
-        bail!("Hyprland activewindow response has no usable size geometry");
-    };
-    info.at_x = x;
-    info.at_y = y;
-    info.width = w;
-    info.height = h;
-    if info.capture_region().is_none() {
-        bail!("Hyprland activewindow response has non-positive size geometry");
+    // Geometry is optional metadata for focus inference; only a complete,
+    // positive at/size pair becomes a capture region. Missing or malformed
+    // geometry leaves `capture_region()` as `None` so focused-window capture
+    // fails closed at the call site while focus/skip evaluation still works.
+    if let (Some((x, y)), Some((w, h))) = (
+        fields.get("at").and_then(|v| parse_pair(v)),
+        fields.get("size").and_then(|v| parse_pair(v)),
+    ) && w > 0
+        && h > 0
+    {
+        info.at_x = x;
+        info.at_y = y;
+        info.width = w;
+        info.height = h;
     }
     if let Some(ws) = fields.get("workspace") {
         // Format: "1 (1)" or "name (id)". Use the numeric id in parens when present.
@@ -635,18 +637,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_active_window_requires_usable_geometry() {
+    fn parse_active_window_keeps_focus_data_without_usable_geometry() {
         let valid = "Window 123 -> 456:\n\taddress: 0x123\n\tclass: kitty\n\ttitle: shell\n\tat: 10,20\n\tsize: 800,600\n";
         let info = parse_active_window(valid).unwrap();
         assert_eq!(info.class, "kitty");
         assert_eq!(info.capture_region().unwrap().width, 800);
 
         for incomplete in [
-            "Window 123 -> 456:\n\taddress: 0x123\n\tclass: kitty\n",
-            "Window 123 -> 456:\n\tat: 10,20\n\tsize: 800,0\n",
-            "Window 123 -> 456:\n\tat: malformed\n\tsize: 800,600\n",
+            "Window 123 -> 456:\n\taddress: 0x123\n\tclass: kitty\n\ttitle: shell\n",
+            "Window 123 -> 456:\n\tclass: kitty\n\tat: 10,20\n\tsize: 800,0\n",
+            "Window 123 -> 456:\n\tclass: kitty\n\tat: malformed\n\tsize: 800,600\n",
         ] {
-            assert!(parse_active_window(incomplete).is_err(), "{incomplete}");
+            let info = parse_active_window(incomplete).unwrap();
+            assert_eq!(info.class, "kitty", "{incomplete}");
+            assert!(info.capture_region().is_none(), "{incomplete}");
         }
     }
 
