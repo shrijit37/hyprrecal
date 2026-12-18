@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use hyprrecal_daemon::{api::PostgresSink, config, query, run as daemon_run};
 use std::{io::Write, path::PathBuf};
@@ -117,13 +117,9 @@ fn check(cfg: &Config, path: &std::path::Path) -> Result<()> {
 
 fn reload_config(path: &std::path::Path) -> Result<()> {
     Config::load(path)?;
-    let pid_path = Config::data_dir().join("daemon.pid");
-    let pid = std::fs::read_to_string(&pid_path)
-        .with_context(|| format!("reading daemon pid {}", pid_path.display()))?;
-    let pid: i32 = pid.trim().parse()?;
-    unsafe { libc::kill(pid, libc::SIGUSR2) };
-    info!(pid, path = %path.display(), "sent config reload signal");
+    daemon_run::signal_reload(&Config::data_dir())?;
+    info!(path = %path.display(), "sent config reload signal");
     let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "reload signal sent to pid {pid}")?;
+    writeln!(stdout, "reload signal sent to daemon")?;
     Ok(())
 }

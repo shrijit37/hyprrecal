@@ -145,17 +145,7 @@ pub fn sanitize(mut draft: Value) -> Value {
 }
 
 fn signal_reload() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let pid_path = Config::data_dir().join("daemon.pid");
-        let pid: i32 = std::fs::read_to_string(&pid_path)?.trim().parse()?;
-        if pid > 0 {
-            unsafe {
-                libc::kill(pid, libc::SIGUSR2);
-            }
-        }
-    }
-    Ok(())
+    hyprrecal_daemon::run::signal_reload(&Config::data_dir())
 }
 
 #[cfg(test)]
