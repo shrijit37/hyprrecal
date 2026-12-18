@@ -18,10 +18,10 @@ Implemented / working now:
 
 - Hyprland-first focus observation (class, title, workspace, monitor, pid, fullscreen, geometry) + default skip/privacy rules (video, games, private/incognito, password managers, user regex/workspace rules)
 - Interval capture + pixel-diff change detection (grayscale, XOR/absolute difference, connected-component regions, idle threshold)
-- Focused-window capture: when `capture.capture_focused_window` is on, `grim` uses the reported focused window geometry (`-g`); other screenshot commands fall back to their configured behavior
+- Focused-window capture: when `capture.capture_focused_window` is on, `grim` uses the reported focused window geometry (`-g`) and the run is skipped if geometry is missing; other screenshot commands fall back to their configured behavior
 - Idle debounce (`capture.idle_debounce_secs`) delays the next capture after an idle frame
 - Local append-only LevelDB event log (time-backed) + local Unix-socket snapshot endpoint for GUI reads
-- Retention cleanup: hourly (and startup) deletion of events, crop directories, and full-frame files older than `privacy.retention_days`
+- Retention cleanup: hourly (and startup) deletion of events, crop directories, and full-frame files older than `privacy.retention_days`, using recorded capture-run timestamps (not file mtimes)
 - Retention modes: `off`, `hash_only`, `cropped_diff` (default; crop PNGs only), `full_frame` (explicit opt-in full screenshots stored under `frames/`)
 - Rust-native NSH desktop app with structured native UI components (cards, tables, badges, meters, forms — no raw JSON dumps) and one embedded daemon process:
   - Dashboard (live snapshot/health, today's timeline, idle ratio, skipped windows)

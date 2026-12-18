@@ -85,7 +85,8 @@ dedicated `docs/` directory is introduced.
 3. Capture: `daemon/src/capture.rs` runs the configured screenshot command
    (default `grim -t png -`) once per interval (default 90 s). When
    `capture.capture_focused_window` is enabled and the compositor reported
-   geometry, `grim` gets `-g "x,y wxh"`; other screenshot commands fall back to
+   usable geometry, `grim` gets `-g "x,y wxh"`; missing/malformed geometry
+   skips the run (fail closed) and other screenshot commands fall back to
    their configured behavior. Idle frames debounce the next capture by
    `capture.idle_debounce_secs`.
 4. Change detection: convert the PNG to grayscale when configured, compare
@@ -194,7 +195,10 @@ Data directory contains:
 
 Retention cleanup runs hourly (and on startup): events older than
 `privacy.retention_days` are deleted from LevelDB in bounded batches, along with
-expired crop directories and full-frame files. `off` and `hash_only` store no
+expired crop directories and full-frame files. Artifacts carry capture-run
+timestamp sidecars (`.captured_at` / `<frame>.captured_at`) and expire by that
+recorded time rather than filesystem mtime; legacy artifacts without sidecars
+fall back to mtime. `off` and `hash_only` store no
 image files; metadata and hashes are still time-backed.
 
 ## PostgreSQL and migrations

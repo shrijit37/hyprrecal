@@ -14,7 +14,7 @@ use std::{
 use tokio::{sync::Mutex, task::JoinHandle};
 use tracing::{info, warn};
 
-use crate::{api::ApiAdapters, config::Config, descriptions, store::SharedStore};
+use crate::{api::ApiAdapters, artifacts, config::Config, descriptions, store::SharedStore};
 
 pub struct JobScheduler {
     cfg: Arc<Mutex<Config>>,
@@ -78,21 +78,26 @@ impl JobScheduler {
             let store = self.store.clone();
             self.handles.push(tokio::spawn(async move {
                 loop {
-                    let (active, wait) = {
+                    let wait = {
                         let c = cfg.lock().await;
                         let enabled = match kind {
                             "hourly" => c.summaries.hourly_enabled,
                             _ => c.summaries.daily_enabled,
                         };
-                        (
-                            enabled && !c.llm.endpoint.is_empty(),
-                            job_wait(enabled, period),
-                        )
+                        job_wait(enabled, period)
                     };
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {
-                            if !active { continue; }
+                            // Re-read after sleeping so enabling the job from
+                            // Settings during a short disabled wait takes
+                            // effect on this wake instead of waiting a full
+                            // period.
                             let c = cfg.lock().await.clone();
+                            let enabled = match kind {
+                                "hourly" => c.summaries.hourly_enabled,
+                                _ => c.summaries.daily_enabled,
+                            };
+                            if !enabled || c.llm.endpoint.is_empty() { continue; }
                             if let Err(e) = run_summary(&c, &store, kind).await {
                                 warn!(error = %e, kind, "summary job failed");
                             }
@@ -108,19 +113,20 @@ impl JobScheduler {
         let store = self.store.clone();
         self.handles.push(tokio::spawn(async move {
             loop {
-                let (active, wait) = {
+                let wait = {
                     let c = cfg.lock().await;
                     let interval =
                         Duration::from_secs(c.capture_descriptions.interval_secs.max(60));
-                    (
-                        c.capture_descriptions.enabled && !c.llm.endpoint.is_empty(),
-                        job_wait(c.capture_descriptions.enabled, interval),
-                    )
+                    job_wait(c.capture_descriptions.enabled, interval)
                 };
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {
-                        if !active { continue; }
+                        // Re-read after the sleep; a Settings toggle during a
+                        // disabled 60s wake must be honored immediately.
                         let c = cfg.lock().await.clone();
+                        if !c.capture_descriptions.enabled || c.llm.endpoint.is_empty() {
+                            continue;
+                        }
                         if let Err(e) = run_capture_descriptions(&c, &store).await {
                             warn!(error = %e, "capture description job failed");
                         }
@@ -203,7 +209,17 @@ pub async fn prune_expired(cfg: &Config, store: &SharedStore) -> Result<(usize, 
     Ok((events, dirs, files))
 }
 
-/// Remove artifact directories older than `cutoff_ms`. Missing roots are fine.
+/// Epoch-ms modification time fallback for legacy artifacts without sidecar.
+fn modified_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(i64::MAX)
+}
+
+/// Remove artifact directories whose capture timestamp is older than
+/// `cutoff_ms`. Missing roots are fine.
 async fn prune_artifact_dirs(root: &Path, cutoff_ms: i64) -> Result<usize> {
     let mut entries = match tokio::fs::read_dir(root).await {
         Ok(entries) => entries,
@@ -217,13 +233,11 @@ async fn prune_artifact_dirs(root: &Path, cutoff_ms: i64) -> Result<usize> {
             Ok(meta) if meta.is_dir() => meta,
             _ => continue,
         };
-        let modified_ms = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(i64::MAX);
-        if modified_ms < cutoff_ms {
+        let fallback = modified_ms(&meta);
+        let captured_ms = artifacts::read_timestamp(&artifacts::crop_timestamp_path(&path))
+            .await
+            .unwrap_or(fallback);
+        if captured_ms < cutoff_ms {
             tokio::fs::remove_dir_all(&path).await?;
             removed += 1;
         }
@@ -231,7 +245,8 @@ async fn prune_artifact_dirs(root: &Path, cutoff_ms: i64) -> Result<usize> {
     Ok(removed)
 }
 
-/// Remove flat full-frame files older than `cutoff_ms`. Missing roots are fine.
+/// Remove flat full-frame files whose capture timestamp is older than
+/// `cutoff_ms` (and their timestamp sidecars). Missing roots are fine.
 async fn prune_artifact_files(root: &Path, cutoff_ms: i64) -> Result<usize> {
     let mut entries = match tokio::fs::read_dir(root).await {
         Ok(entries) => entries,
@@ -241,18 +256,25 @@ async fn prune_artifact_files(root: &Path, cutoff_ms: i64) -> Result<usize> {
     let mut removed = 0;
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
+        if artifacts::is_timestamp_sidecar(&path) {
+            continue;
+        }
         let meta = match tokio::fs::metadata(&path).await {
             Ok(meta) if meta.is_file() => meta,
             _ => continue,
         };
-        let modified_ms = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(i64::MAX);
-        if modified_ms < cutoff_ms {
+        let fallback = modified_ms(&meta);
+        let sidecar = artifacts::frame_timestamp_path(&path);
+        let captured_ms = artifacts::read_timestamp(&sidecar)
+            .await
+            .unwrap_or(fallback);
+        if captured_ms < cutoff_ms {
             tokio::fs::remove_file(&path).await?;
+            match tokio::fs::remove_file(&sidecar).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
             removed += 1;
         }
     }
@@ -791,6 +813,58 @@ mod tests {
                 .unwrap(),
             0
         );
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn retention_uses_artifact_timestamps_not_fresh_mtimes() {
+        let root = std::env::temp_dir().join(format!("hyprrecal-prune-ts-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        let crops = root.join("crops");
+        let frames = root.join("frames");
+        tokio::fs::create_dir_all(crops.join("run-old"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(crops.join("run-new"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(&frames).await.unwrap();
+        // Files have fresh mtimes (just written), but their sidecars carry
+        // the capture run time used for retention.
+        tokio::fs::write(crops.join("run-old").join("000.png"), b"old")
+            .await
+            .unwrap();
+        artifacts::write_timestamp(&artifacts::crop_timestamp_path(&crops.join("run-old")), 500)
+            .await
+            .unwrap();
+        tokio::fs::write(crops.join("run-new").join("000.png"), b"old")
+            .await
+            .unwrap();
+        artifacts::write_timestamp(
+            &artifacts::crop_timestamp_path(&crops.join("run-new")),
+            2_000,
+        )
+        .await
+        .unwrap();
+        let old_frame = frames.join("run-old.png");
+        let new_frame = frames.join("run-new.png");
+        tokio::fs::write(&old_frame, b"old").await.unwrap();
+        artifacts::write_timestamp(&artifacts::frame_timestamp_path(&old_frame), 500)
+            .await
+            .unwrap();
+        tokio::fs::write(&new_frame, b"old").await.unwrap();
+        artifacts::write_timestamp(&artifacts::frame_timestamp_path(&new_frame), 2_000)
+            .await
+            .unwrap();
+
+        let cutoff = 1_000;
+        assert_eq!(prune_artifact_dirs(&crops, cutoff).await.unwrap(), 1);
+        assert!(!crops.join("run-old").exists());
+        assert!(crops.join("run-new").join("000.png").exists());
+        assert_eq!(prune_artifact_files(&frames, cutoff).await.unwrap(), 1);
+        assert!(!old_frame.exists());
+        assert!(!artifacts::frame_timestamp_path(&old_frame).exists());
+        assert!(new_frame.exists());
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }

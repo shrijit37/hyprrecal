@@ -529,13 +529,18 @@ pub fn parse_active_window(raw: &str) -> Result<FocusInfo> {
     if let Some(v) = fields.get("fullscreen") {
         info.fullscreen = v.parse::<i64>().unwrap_or(0) > 0;
     }
-    if let Some((x, y)) = fields.get("at").and_then(|v| parse_pair(v)) {
-        info.at_x = x;
-        info.at_y = y;
-    }
-    if let Some((w, h)) = fields.get("size").and_then(|v| parse_pair(v)) {
-        info.width = w;
-        info.height = h;
+    let Some((x, y)) = fields.get("at").and_then(|v| parse_pair(v)) else {
+        bail!("Hyprland activewindow response has no usable at geometry");
+    };
+    let Some((w, h)) = fields.get("size").and_then(|v| parse_pair(v)) else {
+        bail!("Hyprland activewindow response has no usable size geometry");
+    };
+    info.at_x = x;
+    info.at_y = y;
+    info.width = w;
+    info.height = h;
+    if info.capture_region().is_none() {
+        bail!("Hyprland activewindow response has non-positive size geometry");
     }
     if let Some(ws) = fields.get("workspace") {
         // Format: "1 (1)" or "name (id)". Use the numeric id in parens when present.
@@ -627,6 +632,22 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         std::mem::forget(listener);
         path
+    }
+
+    #[test]
+    fn parse_active_window_requires_usable_geometry() {
+        let valid = "Window 123 -> 456:\n\taddress: 0x123\n\tclass: kitty\n\ttitle: shell\n\tat: 10,20\n\tsize: 800,600\n";
+        let info = parse_active_window(valid).unwrap();
+        assert_eq!(info.class, "kitty");
+        assert_eq!(info.capture_region().unwrap().width, 800);
+
+        for incomplete in [
+            "Window 123 -> 456:\n\taddress: 0x123\n\tclass: kitty\n",
+            "Window 123 -> 456:\n\tat: 10,20\n\tsize: 800,0\n",
+            "Window 123 -> 456:\n\tat: malformed\n\tsize: 800,600\n",
+        ] {
+            assert!(parse_active_window(incomplete).is_err(), "{incomplete}");
+        }
     }
 
     #[test]
