@@ -1,8 +1,14 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use hyprrecal_daemon::{config::Config, query::query_logs_tail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::{
+    io::{Read, Write},
+    os::unix::{fs::MetadataExt, net::UnixStream},
+    path::Path,
+    time::Duration,
+};
 
 const RECENT_WINDOW_SEC: i64 = 2 * 60 * 60;
 const EVENT_LIMIT: usize = 1_000;
@@ -32,6 +38,103 @@ pub struct DaemonHealth {
     pub pid: Option<i32>,
     pub components: Vec<ComponentHealth>,
     pub checked_at: String,
+}
+
+/// Fresh synchronous liveness probe used before destructive local-log
+/// deletion. It deliberately ignores any cached UI health resource and fails
+/// closed if liveness cannot be determined, so an unknown or stale state can
+/// never authorize removing a live daemon's LevelDB directory.
+pub fn probe_daemon_running() -> Result<bool> {
+    let config_path = Config::default_path();
+    let config = if config_path.exists() {
+        Config::load(&config_path).context("loading config for daemon liveness probe")?
+    } else {
+        Config::default()
+    };
+    probe_daemon_running_at(
+        &Config::data_dir(),
+        &hyprrecal_daemon::ipc::socket_path(&config),
+    )
+}
+
+fn probe_daemon_running_at(data_dir: &Path, socket_path: &Path) -> Result<bool> {
+    // A socket that accepts a request and answers is a live daemon, even if
+    // its pid file was replaced or removed.
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(_) => match UnixStream::connect(socket_path) {
+            Ok(mut stream) => {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(1_000)))
+                    .context("setting IPC probe read timeout")?;
+                stream
+                    .set_write_timeout(Some(Duration::from_millis(1_000)))
+                    .context("setting IPC probe write timeout")?;
+                stream
+                    .write_all(
+                        b"GET /snapshot?limit=1 HTTP/1.1\r\nHost: hyprrecal\r\nConnection: close\r\n\r\n",
+                    )
+                    .context("probing daemon IPC socket")?;
+                let mut reply = [0u8; 32];
+                let read = stream
+                    .read(&mut reply)
+                    .context("waiting for daemon IPC probe reply")?;
+                if read == 0 {
+                    bail!("daemon IPC socket closed without a reply");
+                }
+                return Ok(true);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                // Stale socket from a stopped/crashed daemon: fall through to
+                // the pid file instead of trusting the stale filesystem entry.
+            }
+            Err(error) => return Err(error).context("probing daemon IPC socket"),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("checking daemon IPC socket"),
+    }
+
+    let pid_path = data_dir.join("daemon.pid");
+    let meta = match std::fs::symlink_metadata(&pid_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("checking daemon pid file"),
+    };
+    if !meta.file_type().is_file() {
+        bail!("cannot determine daemon liveness: pid file is not a regular file");
+    }
+    if meta.mode() & 0o022 != 0 {
+        bail!("cannot determine daemon liveness: pid file is group/world writable");
+    }
+    // SAFETY: geteuid takes no pointers and has no preconditions.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        bail!("cannot determine daemon liveness: pid file is owned by another user");
+    }
+    let raw = std::fs::read_to_string(&pid_path).context("reading daemon pid file")?;
+    let pid: i32 = raw
+        .trim()
+        .parse()
+        .context("cannot determine daemon liveness: invalid daemon pid")?;
+    if pid <= 0 {
+        bail!("cannot determine daemon liveness: invalid daemon pid");
+    }
+    // SAFETY: kill(pid, 0) performs only an existence/permission check.
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(false),
+        // EPERM means the process exists but belongs to another user; treat
+        // it as live rather than risking deletion under a running daemon.
+        Some(libc::EPERM) => Ok(true),
+        _ => Err(error).context(format!("cannot determine liveness of daemon pid {pid}")),
+    }
 }
 
 pub fn load_health() -> Result<DaemonHealth> {
@@ -288,6 +391,84 @@ fn simple_signal(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn temp_probe_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hyprrecal-health-probe-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_private(path: &std::path::Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn liveness_probe_reports_stopped_without_pid_or_socket() {
+        let dir = temp_probe_dir("stopped");
+        let running = probe_daemon_running_at(&dir, &dir.join("ipc.sock")).unwrap();
+        assert!(!running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn liveness_probe_reports_live_pid() {
+        let dir = temp_probe_dir("live-pid");
+        write_private(&dir.join("daemon.pid"), &std::process::id().to_string());
+        let running = probe_daemon_running_at(&dir, &dir.join("ipc.sock")).unwrap();
+        assert!(running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn liveness_probe_fails_closed_on_unknown_or_unsafe_state() {
+        let dir = temp_probe_dir("unknown");
+        let socket = dir.join("ipc.sock");
+
+        write_private(&dir.join("daemon.pid"), "not-a-pid");
+        assert!(probe_daemon_running_at(&dir, &socket).is_err());
+
+        std::fs::remove_file(dir.join("daemon.pid")).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", dir.join("daemon.pid")).unwrap();
+        assert!(probe_daemon_running_at(&dir, &socket).is_err());
+
+        let _ = std::fs::remove_file(dir.join("daemon.pid"));
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string()).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.join("daemon.pid"),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        assert!(probe_daemon_running_at(&dir, &socket).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn liveness_probe_checks_live_socket_and_ignores_stale_one() {
+        let dir = temp_probe_dir("socket");
+        let socket = dir.join("ipc.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        });
+        assert!(probe_daemon_running_at(&dir, &socket).unwrap());
+        server.join().unwrap();
+
+        // Dropping the listener leaves the socket path behind; connect must
+        // be refused and the probe must fall back to the pid file (absent
+        // here), not treat the stale socket as a live daemon.
+        assert!(!probe_daemon_running_at(&dir, &socket).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn running_daemon_health_uses_recent_events() {

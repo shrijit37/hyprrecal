@@ -631,20 +631,16 @@ impl AppState {
         if self.confirm_delete.get() {
             self.confirm_delete.set(false);
             let this = self.clone();
-            let running = self
-                .health
-                .get()
-                .flatten()
-                .map(|h| h.daemon_running)
-                .unwrap_or(false);
-            if running {
-                self.save_status.set(Some(SaveStatus::err(
-                    "Stop the daemon before deleting its event log.",
-                )));
-                return;
-            }
             self.spawn_app(async move {
                 let result = blocking(|| -> Result<(), String> {
+                    // Fresh synchronous probe immediately before deletion;
+                    // cached UI health can be stale or unknown while loading.
+                    // Fail closed if liveness cannot be verified.
+                    let running = health::probe_daemon_running()
+                        .map_err(|e| format!("Cannot verify the daemon is stopped: {e}"))?;
+                    if running {
+                        return Err("Stop the daemon before deleting its event log.".into());
+                    }
                     let path = hyprrecal_daemon::config::Config::data_dir().join("leveldb");
                     if path.exists() {
                         std::fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
