@@ -2,10 +2,8 @@ use hyprrecal_daemon::{config::Config, pipeline::Pipeline, query, store::Store};
 use std::{fs, sync::Arc, time::Duration};
 use tempfile::TempDir;
 
-/// `rusty-leveldb-arc`'s `AsyncDB::close()` acknowledges the close before its
-/// blocking thread drops the underlying `DB` and releases the OS file lock. An
-/// immediate reopen of the same path can therefore fail with `LockError`.
-/// Retry briefly so close -> reopen/query sequences are deterministic.
+/// Retry briefly so close -> reopen/query sequences stay deterministic across
+/// filesystem lock handoff.
 fn retry_while_locked<T>(mut f: impl FnMut() -> anyhow::Result<T>) -> T {
     for attempt in 0..50 {
         match f() {
@@ -32,14 +30,15 @@ fn config_roundtrip_and_gui_settings() {
     let mut gui = cfg.gui_settings.clone();
     gui.theme = "dark".to_string();
     gui.capture_interval_quick_presets = vec![15, 30];
-    let updated = hyprrecal_daemon::config::Config::replace_from_gui(&path, gui).unwrap();
-    assert_eq!(updated.gui_settings.theme, "dark");
-    assert_eq!(
-        updated.gui_settings.capture_interval_quick_presets,
-        vec![15, 30]
-    );
+    let mut updated = cfg;
+    updated.gui_settings = gui;
+    updated.save(&path).unwrap();
     let reloaded = hyprrecal_daemon::config::Config::load(&path).unwrap();
     assert_eq!(reloaded.gui_settings.theme, "dark");
+    assert_eq!(
+        reloaded.gui_settings.capture_interval_quick_presets,
+        vec![15, 30]
+    );
 }
 
 #[test]
@@ -49,6 +48,9 @@ fn invalid_config_is_rejected() {
     assert!(cfg.validate().is_err());
     cfg.capture.interval_secs = 90;
     cfg.diff.algorithm = "bogus".into();
+    assert!(cfg.validate().is_err());
+    cfg.diff.algorithm = "xor".into();
+    cfg.privacy.retention_days = 0;
     assert!(cfg.validate().is_err());
 }
 
@@ -101,22 +103,31 @@ async fn capture_is_skipped_when_focus_is_unavailable() {
     assert!(cfg.privacy.require_focus);
     // Force an unusable socket explicitly: live-socket discovery would
     // otherwise follow this machine's running compositor and make the test
-    // depend on the developer's desktop state.
+    // depend on the developer's desktop state. Point the data dir at the temp
+    // dir too so the retention job can never touch real user artifacts.
     let previous = std::env::var_os("HYPRRECAL_HYPR_SOCKET");
+    let previous_data = std::env::var_os("HYPRRECAL_DATA_DIR");
     let unavailable = dir.path().join("missing.sock");
-    // SAFETY: no other test in this binary reads the socket env var.
-    unsafe { std::env::set_var("HYPRRECAL_HYPR_SOCKET", &unavailable) };
+    // SAFETY: no other test in this binary reads these env vars.
+    unsafe {
+        std::env::set_var("HYPRRECAL_HYPR_SOCKET", &unavailable);
+        std::env::set_var("HYPRRECAL_DATA_DIR", dir.path().join("data"));
+    }
 
     let mut pipeline = Pipeline::new(cfg, store.clone()).await.unwrap();
     pipeline.capture_once().await.unwrap();
     pipeline.shutdown().await.unwrap();
     store.close().await.unwrap();
 
-    // SAFETY: restore before other tests can observe the override.
+    // SAFETY: restore before other tests can observe the overrides.
     unsafe {
         match previous {
             Some(value) => std::env::set_var("HYPRRECAL_HYPR_SOCKET", value),
             None => std::env::remove_var("HYPRRECAL_HYPR_SOCKET"),
+        }
+        match previous_data {
+            Some(value) => std::env::set_var("HYPRRECAL_DATA_DIR", value),
+            None => std::env::remove_var("HYPRRECAL_DATA_DIR"),
         }
     }
 
@@ -129,13 +140,23 @@ async fn capture_is_skipped_when_focus_is_unavailable() {
 
 #[test]
 fn parse_hyprland_window_output() {
-    let raw = "Window 55d09693ab00 -> hyprrecal:\n\tmapped: 1\n\tclass: dev.zed.Zed\n\ttitle: hyprrecal\n\tworkspace: 1 (1)\n\tmonitor: 0\n\tpid: 614789\n\tfullscreen: 0\n\txwayland: 0\n";
+    let raw = "Window 55d09693ab00 -> hyprrecal:\n\tmapped: 1\n\tclass: dev.zed.Zed\n\ttitle: hyprrecal\n\tworkspace: 1 (1)\n\tmonitor: 0\n\tpid: 614789\n\tfullscreen: 0\n\txwayland: 0\n\tat: -10,20\n\tsize: 800,600\n";
     let info = hyprrecal_daemon::focus::parse_active_window(raw).unwrap();
     assert_eq!(info.class, "dev.zed.Zed");
     assert_eq!(info.workspace_id, 1);
     assert_eq!(info.pid, 614789);
     assert_eq!(info.app_key(), "zed");
     assert!(!info.fullscreen);
+    let region = info.capture_region().unwrap();
+    assert_eq!(
+        (region.x, region.y, region.width, region.height),
+        (-10, 20, 800, 600)
+    );
+    assert!(
+        hyprrecal_daemon::focus::FocusInfo::default()
+            .capture_region()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -175,6 +196,48 @@ async fn leveldb_logs_are_time_backed_and_ordered() {
         assert!(seq > last_seq);
         reopened.close().await.unwrap();
     };
+}
+
+#[tokio::test]
+async fn retention_prune_removes_only_old_log_events() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("db");
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    store.init().await.unwrap();
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let old = now - 40 * 86_400_000;
+    store
+        .append("capture_run", old, &serde_json::json!({"id": "old"}))
+        .await
+        .unwrap();
+    store
+        .append_now("capture_run", &serde_json::json!({"id": "new"}))
+        .await
+        .unwrap();
+    let deleted = store.prune_before(now - 30 * 86_400_000).await.unwrap();
+    assert_eq!(deleted, 1);
+    let last_seq = store
+        .append_now("daemon_stop", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(last_seq, 3);
+    store.close().await.unwrap();
+
+    let rows = retry_while_locked(|| query::query_logs(&db_path, None, None, None, 100));
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["payload"]["id"] != "old"));
+    assert!(rows.iter().any(|row| row["payload"]["id"] == "new"));
+
+    // Deleted records stay gone after reopen, and the sequence continues.
+    let reopened = retry_while_locked(|| Store::open(&db_path));
+    reopened.init().await.unwrap();
+    let seq = reopened
+        .append_now("daemon_start", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(seq, 4);
+    reopened.close().await.unwrap();
 }
 
 #[tokio::test]

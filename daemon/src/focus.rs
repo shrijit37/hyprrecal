@@ -7,9 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
-    env,
-    fmt::Write as _,
-    fs,
+    env, fs,
     io::{Read, Write},
     os::unix::{fs::FileTypeExt, net::UnixStream},
     path::{Path, PathBuf},
@@ -38,6 +36,11 @@ pub struct FocusInfo {
     pub fullscreen: bool,
     pub floating: bool,
     pub inhibited_idle: bool,
+    /// Focused window geometry from Hyprland (`at` and `size`).
+    pub at_x: i64,
+    pub at_y: i64,
+    pub width: i64,
+    pub height: i64,
 }
 
 impl FocusInfo {
@@ -48,6 +51,19 @@ impl FocusInfo {
             &self.class
         };
         c.split('.').next_back().unwrap_or(c).to_ascii_lowercase()
+    }
+
+    /// Bounds of the focused window when Hyprland reported usable geometry.
+    pub fn capture_region(&self) -> Option<crate::capture::CaptureRegion> {
+        if self.width <= 0 || self.height <= 0 {
+            return None;
+        }
+        Some(crate::capture::CaptureRegion {
+            x: self.at_x,
+            y: self.at_y,
+            width: self.width,
+            height: self.height,
+        })
     }
 }
 
@@ -513,6 +529,14 @@ pub fn parse_active_window(raw: &str) -> Result<FocusInfo> {
     if let Some(v) = fields.get("fullscreen") {
         info.fullscreen = v.parse::<i64>().unwrap_or(0) > 0;
     }
+    if let Some((x, y)) = fields.get("at").and_then(|v| parse_pair(v)) {
+        info.at_x = x;
+        info.at_y = y;
+    }
+    if let Some((w, h)) = fields.get("size").and_then(|v| parse_pair(v)) {
+        info.width = w;
+        info.height = h;
+    }
     if let Some(ws) = fields.get("workspace") {
         // Format: "1 (1)" or "name (id)". Use the numeric id in parens when present.
         if let Some(open) = ws.rfind('(') {
@@ -529,6 +553,11 @@ pub fn parse_active_window(raw: &str) -> Result<FocusInfo> {
     Ok(info)
 }
 
+fn parse_pair(raw: &str) -> Option<(i64, i64)> {
+    let (a, b) = raw.split_once(',')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
 /// Best-effort process name from /proc for extra inference signal.
 pub fn process_name(pid: i64) -> Option<String> {
     if pid <= 0 {
@@ -536,19 +565,6 @@ pub fn process_name(pid: i64) -> Option<String> {
     }
     let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
     Some(comm.trim().to_string())
-}
-
-#[allow(dead_code)]
-pub fn describe_focus(focus: &FocusInfo) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "app={} class={}", focus.app_key(), focus.class);
-    let _ = writeln!(out, "title={}", focus.title);
-    let _ = writeln!(
-        out,
-        "workspace={} monitor={} pid={}",
-        focus.workspace_id, focus.monitor, focus.pid
-    );
-    out
 }
 
 #[cfg(test)]

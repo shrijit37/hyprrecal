@@ -1,9 +1,9 @@
-//! Configuration shared by the daemon and the future Tauri settings page.
+//! Configuration shared by the daemon and the native desktop app.
 //!
 //! `Config` is a single serializable document. The daemon reads `config.json`
-//! on startup and the GUI can edit the same file, then ask the daemon to
-//! reload via `hyprrecal-daemon reload-config`. Every field is exposed in the
-//! generated JSON schema so the GUI can render controls from one place.
+//! on startup and the GUI edits the same file, then asks the daemon to reload
+//! via `hyprrecal-daemon reload-config` (or SIGUSR2). Every field is exposed
+//! through the generated schema so the GUI can render controls from one place.
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -34,6 +34,7 @@ pub struct Config {
     pub llm: LlmConfig,
     pub project_tracking: ProjectTrackingConfig,
     pub summaries: SummaryConfig,
+    pub capture_descriptions: CaptureDescriptionsConfig,
     pub chat: ChatConfig,
     pub mcp: McpConfig,
     pub gui_settings: GuiSettings,
@@ -54,6 +55,7 @@ impl Default for Config {
             llm: LlmConfig::default(),
             project_tracking: ProjectTrackingConfig::default(),
             summaries: SummaryConfig::default(),
+            capture_descriptions: CaptureDescriptionsConfig::default(),
             chat: ChatConfig::default(),
             mcp: McpConfig::default(),
             gui_settings: GuiSettings::default(),
@@ -94,12 +96,12 @@ pub struct CaptureConfig {
     pub timeout_ms: u64,
     /// External program used to grab the screen, e.g. `grim -t png -o`.
     pub screenshot_command: String,
-    /// Capture only the focused window instead of full screen when supported.
-    // TODO: implement focused-window capture backend (Hyprland geometry + grim -g).
+    /// Capture only the focused window when the compositor reports geometry
+    /// and the screenshot command supports it (grim `-g`).
     pub capture_focused_window: bool,
     /// Whether to evaluate skip rules before capture.
     pub enforce_skip_list: bool,
-    // TODO: apply idle_debounce_secs to avoid rapid re-captures after idle.
+    /// Minimum delay in seconds between captures after an idle frame.
     pub idle_debounce_secs: u64,
 }
 
@@ -138,7 +140,7 @@ pub struct PrivacyConfig {
     pub skip_class_patterns: Vec<String>,
     pub extra_skip_rules: Vec<SkipRule>,
     pub allow_rules: Vec<SkipRule>,
-    // TODO: enforce retention_days with a cleanup job (config exists; deletion not implemented).
+    /// Days to retain local event records and crop artifact directories.
     pub retention_days: u32,
     pub max_cropped_regions: usize,
     pub max_cropped_bytes: usize,
@@ -424,6 +426,31 @@ impl Default for SummaryConfig {
     }
 }
 
+/// AI captions for recent capture runs, shown in the timeline's sidebar and
+/// editable there. Off until the LLM endpoint is configured.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CaptureDescriptionsConfig {
+    pub enabled: bool,
+    /// Seconds between captioning batches.
+    pub interval_secs: u64,
+    /// How many runs one LLM call captions.
+    pub batch_size: usize,
+    /// Only runs this recent are captioned.
+    pub lookback_hours: u32,
+}
+
+impl Default for CaptureDescriptionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: 900,
+            batch_size: 8,
+            lookback_hours: 24,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChatConfig {
@@ -480,8 +507,8 @@ pub struct McpServer {
     pub api_key_env: String,
 }
 
-/// Exactly the values rendered by the future GUI settings page. Keeping them
-/// inside `Config` means there is one file to read and write, not two schemas.
+/// Values rendered by the native settings page. Keeping them inside `Config`
+/// means there is one file to read and write, not two schemas.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GuiSettings {
@@ -549,16 +576,6 @@ impl Config {
         Ok(())
     }
 
-    /// Write a full config document from the GUI settings page.
-    #[allow(dead_code)]
-    pub fn replace_from_gui(path: &Path, gui: GuiSettings) -> Result<Self> {
-        let mut cfg = Self::load_or_default(path)?;
-        cfg.gui_settings = gui;
-        cfg.validate()?;
-        cfg.save(path)?;
-        Ok(cfg)
-    }
-
     pub fn json_schema() -> Result<String> {
         // Manual schema would drift; keep a small generated description for the GUI.
         let template = serde_json::json!({
@@ -567,7 +584,7 @@ impl Config {
             "version": CONFIG_VERSION,
             "sections": ["daemon", "capture", "privacy", "diff", "ocr", "embeddings",
                          "vector_store", "database", "llm", "project_tracking",
-                         "summaries", "chat", "mcp", "gui_settings"],
+                         "summaries", "capture_descriptions", "chat", "mcp", "gui_settings"],
             "gui_settings_fields": GuiSettings::field_metadata(),
         });
         Ok(serde_json::to_string_pretty(&template)?)
@@ -584,6 +601,12 @@ impl Config {
         if self.capture.interval_secs == 0 {
             bail!("capture.interval_secs must be >= 1");
         }
+        if self.capture.screenshot_command.trim().is_empty() {
+            bail!("capture.screenshot_command must not be empty");
+        }
+        if self.privacy.retention_days == 0 {
+            bail!("privacy.retention_days must be >= 1");
+        }
         if !matches!(self.diff.algorithm.as_str(), "xor" | "absdiff") {
             bail!("diff.algorithm must be 'xor' or 'absdiff'");
         }
@@ -598,6 +621,12 @@ impl Config {
         }
         if self.diff.idle_changed_ratio < 0.0 {
             bail!("diff.idle_changed_ratio must be >= 0");
+        }
+        if self.capture_descriptions.batch_size == 0 {
+            bail!("capture_descriptions.batch_size must be >= 1");
+        }
+        if self.capture_descriptions.interval_secs == 0 {
+            bail!("capture_descriptions.interval_secs must be >= 1");
         }
         if self.mcp.enabled && self.mcp.allow_https_only {
             for server in &self.mcp.servers {
@@ -690,7 +719,7 @@ pub struct CompiledRule {
 }
 
 impl GuiSettings {
-    /// Field descriptions consumed by the shadcn settings page.
+    /// Field descriptions consumed by the native settings page.
     pub fn field_metadata() -> Vec<serde_json::Value> {
         vec![
             serde_json::json!({"key":"theme","type":"select","options":["system","dark","light"],"label":"Theme"}),

@@ -1,5 +1,6 @@
 # Rust build artifacts (can be multi-gigabyte)
 /target/
+/dist/
 daemon/target/
 **/target/
 

@@ -1,11 +1,16 @@
-//! Scheduled LLM jobs: project inference, hourly and daily summaries.
+//! Scheduled LLM jobs: project inference, hourly and daily summaries, and
+//! AI captions for recent capture runs.
 //!
 //! Jobs run on separate timers and are no-ops until their endpoints are
 //! configured. Every run is logged to LevelDB with timings and status.
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, UNIX_EPOCH},
+};
 use tokio::{sync::Mutex, task::JoinHandle};
 use tracing::{info, warn};
 
@@ -43,6 +48,7 @@ impl JobScheduler {
             (
                 guard.summaries.hourly_enabled,
                 guard.summaries.daily_enabled,
+                guard.capture_descriptions.enabled,
             )
         };
         self.handles.push(tokio::spawn(async move {
@@ -95,6 +101,73 @@ impl JobScheduler {
                 }
             }));
         }
+
+        if summaries.2 {
+            let cancel = self.cancel.clone();
+            let cfg = self.cfg.clone();
+            let store = self.store.clone();
+            self.handles.push(tokio::spawn(async move {
+                loop {
+                    let interval = {
+                        let c = cfg.lock().await;
+                        Duration::from_secs(c.capture_descriptions.interval_secs.max(60))
+                    };
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {
+                            let c = cfg.lock().await.clone();
+                            if !c.capture_descriptions.enabled || c.llm.endpoint.is_empty() {
+                                continue;
+                            }
+                            if let Err(e) = run_capture_descriptions(&c, &store).await {
+                                warn!(error = %e, "capture description job failed");
+                            }
+                        }
+                        _ = cancel.notified() => break,
+                    }
+                }
+            }));
+        }
+
+        // Retention cleanup runs regardless of whether LLM endpoints are set.
+        let cancel = self.cancel.clone();
+        let cfg = self.cfg.clone();
+        let store = self.store.clone();
+        self.handles.push(tokio::spawn(async move {
+            loop {
+                let c = cfg.lock().await.clone();
+                match prune_expired(&c, &store).await {
+                    Ok((events, dirs, files)) if events > 0 || dirs > 0 || files > 0 => {
+                        info!(
+                            events,
+                            dirs,
+                            files,
+                            retention_days = c.privacy.retention_days,
+                            "retention cleanup removed old data"
+                        );
+                        if let Err(e) = store
+                            .append_now(
+                                "retention_prune",
+                                &json!({
+                                    "events_deleted": events,
+                                    "artifact_dirs_deleted": dirs,
+                                    "artifact_files_deleted": files,
+                                    "retention_days": c.privacy.retention_days,
+                                }),
+                            )
+                            .await
+                        {
+                            warn!(error = %e, "logging retention cleanup failed");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => warn!(error = %e, "retention cleanup failed"),
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                    _ = cancel.notified() => break,
+                }
+            }
+        }));
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
@@ -104,6 +177,74 @@ impl JobScheduler {
         }
         Ok(())
     }
+}
+
+/// Remove expired log events plus crop directories and full-frame files.
+/// Returns `(events, artifact_dirs, artifact_files)`.
+pub async fn prune_expired(cfg: &Config, store: &SharedStore) -> Result<(usize, usize, usize)> {
+    let days = i64::from(cfg.privacy.retention_days);
+    let cutoff_ms = chrono::Utc::now().timestamp_millis() - days * 86_400_000;
+    let events = store.prune_before(cutoff_ms).await?;
+    let data_dir = Config::data_dir();
+    let dirs = prune_artifact_dirs(&data_dir.join("crops"), cutoff_ms).await?;
+    let files = prune_artifact_files(&data_dir.join("frames"), cutoff_ms).await?;
+    Ok((events, dirs, files))
+}
+
+/// Remove artifact directories older than `cutoff_ms`. Missing roots are fine.
+async fn prune_artifact_dirs(root: &Path, cutoff_ms: i64) -> Result<usize> {
+    let mut entries = match tokio::fs::read_dir(root).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut removed = 0;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let meta = match tokio::fs::metadata(&path).await {
+            Ok(meta) if meta.is_dir() => meta,
+            _ => continue,
+        };
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(i64::MAX);
+        if modified_ms < cutoff_ms {
+            tokio::fs::remove_dir_all(&path).await?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Remove flat full-frame files older than `cutoff_ms`. Missing roots are fine.
+async fn prune_artifact_files(root: &Path, cutoff_ms: i64) -> Result<usize> {
+    let mut entries = match tokio::fs::read_dir(root).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut removed = 0;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let meta = match tokio::fs::metadata(&path).await {
+            Ok(meta) if meta.is_file() => meta,
+            _ => continue,
+        };
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(i64::MAX);
+        if modified_ms < cutoff_ms {
+            tokio::fs::remove_file(&path).await?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 async fn run_project_inference(cfg: &Config, store: &SharedStore) -> Result<()> {
@@ -156,4 +297,301 @@ async fn run_summary(cfg: &Config, store: &SharedStore, kind: &str) -> Result<()
         )
         .await?;
     Ok(())
+}
+
+/// The longest OCR text sent for one run, so a batch stays a bounded prompt.
+const MAX_OCR_CHARS: usize = 800;
+
+/// One run to caption: its id, when it happened, and the text OCR read.
+struct CaptionCandidate {
+    run_id: String,
+    timestamp: String,
+    ocr_text: String,
+}
+
+/// Collect the recent changed runs that have OCR text and no caption yet.
+fn caption_candidates(events: &[Value], cfg: &Config) -> Vec<CaptionCandidate> {
+    let cutoff = chrono::Utc::now().timestamp_millis()
+        - i64::from(cfg.capture_descriptions.lookback_hours) * 3_600_000;
+    let mut text_by_run: std::collections::HashMap<&str, String> = Default::default();
+    let mut described: std::collections::HashSet<&str> = Default::default();
+    let mut runs: Vec<(&str, &str)> = Vec::new();
+    for event in events {
+        let kind = event
+            .get("event_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let payload = event.get("payload");
+        match kind {
+            "capture_run" => {
+                if payload
+                    .and_then(|p| p.get("status"))
+                    .and_then(Value::as_str)
+                    != Some("changed")
+                {
+                    continue;
+                }
+                let Some(id) = payload.and_then(|p| p.get("id")).and_then(Value::as_str) else {
+                    continue;
+                };
+                let at = event.get("timestamp").and_then(Value::as_str).unwrap_or("");
+                let ms = chrono::DateTime::parse_from_rfc3339(at)
+                    .map(|t| t.timestamp_millis())
+                    .unwrap_or(0);
+                if ms >= cutoff {
+                    runs.push((id, at));
+                }
+            }
+            "ocr_result" => {
+                if let (Some(id), Some(text)) = (
+                    payload
+                        .and_then(|p| p.get("run_id"))
+                        .and_then(Value::as_str),
+                    payload.and_then(|p| p.get("text")).and_then(Value::as_str),
+                ) {
+                    let entry = text_by_run.entry(id).or_default();
+                    if !entry.is_empty() {
+                        entry.push(' ');
+                    }
+                    entry.push_str(text.trim());
+                }
+            }
+            "capture_description" => {
+                if let Some(id) = payload
+                    .and_then(|p| p.get("run_id"))
+                    .and_then(Value::as_str)
+                {
+                    described.insert(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    runs.into_iter()
+        .rev()
+        .filter(|(id, _)| !described.contains(id))
+        .filter_map(|(id, at)| {
+            let text = text_by_run.remove(id)?;
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(CaptionCandidate {
+                run_id: id.to_string(),
+                timestamp: at.to_string(),
+                ocr_text: text.chars().take(MAX_OCR_CHARS).collect(),
+            })
+        })
+        .take(cfg.capture_descriptions.batch_size)
+        .collect()
+}
+
+/// Read the captions from the model's reply: an array of objects, or an
+/// object with a `descriptions` array.
+fn parse_captions(response: &Value) -> Vec<(String, String)> {
+    let items = response
+        .as_array()
+        .cloned()
+        .or_else(|| {
+            response
+                .get("descriptions")
+                .and_then(Value::as_array)
+                .cloned()
+        })
+        .unwrap_or_default();
+    items
+        .iter()
+        .filter_map(|item| {
+            let run_id = item.get("run_id").and_then(Value::as_str)?;
+            let description = item.get("description").and_then(Value::as_str)?;
+            let description = description.trim();
+            if description.is_empty() {
+                return None;
+            }
+            Some((run_id.to_string(), description.to_string()))
+        })
+        .collect()
+}
+
+async fn run_capture_descriptions(cfg: &Config, store: &SharedStore) -> Result<()> {
+    let events = store.recent_events(crate::store::TAIL_CAP).await;
+    let candidates = caption_candidates(&events, cfg);
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let adapters = ApiAdapters::new(cfg.clone(), store.clone())?;
+    let items: Vec<Value> = candidates
+        .iter()
+        .map(|candidate| {
+            json!({
+                "run_id": candidate.run_id,
+                "timestamp": candidate.timestamp,
+                "ocr_text": candidate.ocr_text,
+            })
+        })
+        .collect();
+    let messages = json!([
+        {
+            "role": "system",
+            "content": "You caption short screen-capture sessions for a personal activity log. \
+    For each item, write one short sentence (max 20 words) saying what the person was doing, \
+    from the OCR text alone. Do not invent details. Reply with a JSON array of \
+    {\"run_id\": string, \"description\": string} and nothing else."
+        },
+        { "role": "user", "content": serde_json::to_string(&items)? }
+    ]);
+    let response = adapters
+        .llm(messages.as_array().unwrap().clone(), Vec::new())
+        .await?;
+    let captions = parse_captions(&response);
+    let known: std::collections::HashSet<&str> =
+        candidates.iter().map(|c| c.run_id.as_str()).collect();
+    let mut written = 0;
+    for (run_id, description) in captions {
+        if !known.contains(run_id.as_str()) {
+            continue;
+        }
+        store
+            .append_now(
+                "capture_description",
+                &json!({
+                    "run_id": run_id,
+                    "description": description,
+                    "source": "ai",
+                    "model": cfg.llm.model,
+                }),
+            )
+            .await?;
+        written += 1;
+    }
+    info!(
+        written,
+        candidates = candidates.len(),
+        "capture descriptions complete"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(kind: &str, at: &str, payload: Value) -> Value {
+        json!({ "event_type": kind, "timestamp": at, "payload": payload })
+    }
+
+    #[test]
+    fn candidates_are_recent_changed_runs_with_text_and_no_caption() {
+        let cfg = Config::default();
+        let now = chrono::Utc::now().to_rfc3339();
+        let old = (chrono::Utc::now() - chrono::Duration::hours(48)).to_rfc3339();
+        let events = vec![
+            event(
+                "capture_run",
+                &old,
+                json!({"id": "old", "status": "changed"}),
+            ),
+            event("capture_run", &now, json!({"id": "a", "status": "changed"})),
+            event("capture_run", &now, json!({"id": "b", "status": "changed"})),
+            event("capture_run", &now, json!({"id": "idle", "status": "idle"})),
+            event("capture_run", &now, json!({"id": "c", "status": "changed"})),
+            event("ocr_result", &now, json!({"run_id": "a", "text": "hello"})),
+            event("ocr_result", &now, json!({"run_id": "a", "text": "world"})),
+            event(
+                "ocr_result",
+                &now,
+                json!({"run_id": "old", "text": "stale"}),
+            ),
+            event(
+                "capture_description",
+                &now,
+                json!({"run_id": "b", "description": "done"}),
+            ),
+        ];
+        let candidates = caption_candidates(&events, &cfg);
+        let ids: Vec<_> = candidates.iter().map(|c| c.run_id.as_str()).collect();
+        assert_eq!(ids, ["a"]);
+        assert_eq!(candidates[0].ocr_text, "hello world");
+    }
+
+    #[test]
+    fn candidates_are_capped_by_batch_size() {
+        let mut cfg = Config::default();
+        cfg.capture_descriptions.batch_size = 1;
+        let now = chrono::Utc::now().to_rfc3339();
+        let events = vec![
+            event("capture_run", &now, json!({"id": "a", "status": "changed"})),
+            event("capture_run", &now, json!({"id": "b", "status": "changed"})),
+            event("ocr_result", &now, json!({"run_id": "a", "text": "one"})),
+            event("ocr_result", &now, json!({"run_id": "b", "text": "two"})),
+        ];
+        // Newest first: b comes before a.
+        let candidates = caption_candidates(&events, &cfg);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].run_id, "b");
+    }
+
+    #[test]
+    fn captions_parse_from_arrays_and_wrapped_objects() {
+        let array = json!([{"run_id": "a", "description": " Wrote code "}]);
+        assert_eq!(parse_captions(&array), [("a".into(), "Wrote code".into())]);
+        let wrapped = json!({"descriptions": [{"run_id": "b", "description": "Read mail"}]});
+        assert_eq!(parse_captions(&wrapped), [("b".into(), "Read mail".into())]);
+        let junk =
+            json!([{"run_id": "c"}, {"description": "no id"}, {"run_id": "d", "description": ""}]);
+        assert!(parse_captions(&junk).is_empty());
+    }
+
+    #[tokio::test]
+    async fn artifact_dirs_are_pruned_only_when_older_than_cutoff() {
+        let root =
+            std::env::temp_dir().join(format!("hyprrecal-prune-test-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        tokio::fs::create_dir_all(root.join("run-old"))
+            .await
+            .unwrap();
+        tokio::fs::write(root.join("run-old").join("000.png"), b"x")
+            .await
+            .unwrap();
+        tokio::fs::write(root.join("not-a-dir"), b"y")
+            .await
+            .unwrap();
+
+        // Future cutoff removes expired run dirs but leaves plain files.
+        let removed = prune_artifact_dirs(&root, i64::MAX / 2).await.unwrap();
+        assert_eq!(removed, 1);
+        assert!(!root.join("run-old").exists());
+        assert!(root.join("not-a-dir").exists());
+
+        // A cutoff in the past keeps everything still present.
+        let removed = prune_artifact_dirs(&root, 0).await.unwrap();
+        assert_eq!(removed, 0);
+        assert!(root.join("not-a-dir").exists());
+
+        // Missing root is a no-op.
+        assert_eq!(
+            prune_artifact_dirs(&root.join("missing"), 0).await.unwrap(),
+            0
+        );
+
+        // Full frames are flat files: expired ones are removed, dirs skipped.
+        let frames = root.join("frames");
+        tokio::fs::create_dir_all(frames.join("nested"))
+            .await
+            .unwrap();
+        tokio::fs::write(frames.join("old.png"), b"z")
+            .await
+            .unwrap();
+        let removed = prune_artifact_files(&frames, i64::MAX / 2).await.unwrap();
+        assert_eq!(removed, 1);
+        assert!(!frames.join("old.png").exists());
+        assert!(frames.join("nested").exists());
+        assert_eq!(prune_artifact_files(&frames, 0).await.unwrap(), 0);
+        assert_eq!(
+            prune_artifact_files(&root.join("missing"), 0)
+                .await
+                .unwrap(),
+            0
+        );
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
 }

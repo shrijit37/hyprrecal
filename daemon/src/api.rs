@@ -212,7 +212,6 @@ impl ApiAdapters {
         self.cfg.ocr.enabled
     }
 
-    #[allow(dead_code)]
     pub fn update_config(&mut self, cfg: Config) {
         self.cfg = cfg;
     }
@@ -385,22 +384,6 @@ impl ApiAdapters {
             bail!("vector store rejected upsert");
         }
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub async fn vector_query(&self, query: &[f32], top_k: usize, filter: &Value) -> Result<Value> {
-        let payload = serde_json::json!({
-            "collection": self.cfg.vector_store.collection,
-            "query": query,
-            "top_k": top_k,
-            "filter": filter,
-        });
-        self.send_json(
-            &self.cfg.vector_store.endpoint,
-            &self.cfg.vector_store.api_key_env,
-            &payload,
-        )
-        .await
     }
 
     pub async fn llm(&self, messages: Vec<Value>, tools: Vec<Value>) -> Result<Value> {
@@ -587,6 +570,10 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+/// Forward-only migrations, embedded so the packaged app carries them.
+/// Every migration must be idempotent: versions are recorded after running.
+const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../migrations/0001_runs.sql"))];
+
 /// Plain PostgreSQL persistence adapter. Uses a configurable URI; logs each
 /// write to LevelDB through Store. Uses the `psql` client so the daemon has no
 /// heavyweight database driver dependency; swap for a driver when needed.
@@ -607,18 +594,40 @@ impl PostgresSink {
         }
     }
 
-    #[allow(dead_code)]
     pub fn enabled(&self) -> bool {
         self.enabled
     }
 
+    /// Create the schema and apply every pending migration exactly once.
+    /// A no-op when no database is configured.
+    pub async fn migrate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !valid_schema_identifier(&self.schema) {
+            bail!("invalid database schema identifier");
+        }
+        let mut script = format!(
+            "CREATE SCHEMA IF NOT EXISTS {schema};\n\
+             CREATE TABLE IF NOT EXISTS {schema}.schema_migrations (\n\
+                 version integer PRIMARY KEY,\n\
+                 applied_at timestamptz NOT NULL DEFAULT now()\n\
+             );\n",
+            schema = self.schema
+        );
+        for (version, sql) in MIGRATIONS {
+            script.push_str(&render_migration(sql, &self.schema));
+            script.push_str(&format!(
+                "INSERT INTO {}.schema_migrations (version) VALUES ({version}) ON CONFLICT DO NOTHING;\n",
+                self.schema
+            ));
+        }
+        // One transaction: a failed migration leaves no partial schema.
+        self.run_psql(&script, true).await
+    }
+
     /// Insert a run record. Read the URI from the environment. Do not write
     /// the URI to the event log.
-    ///
-    /// TODO: replace the psql shell-out with a driver and true bound parameters
-    /// once a PostgreSQL crate is introduced. Until then the JSON uses a
-    /// dollar-quoted literal with a collision-free tag and the identifier is
-    /// validated here.
     pub async fn insert_run(&self, record: &Value) -> Result<()> {
         if !self.enabled {
             return Ok(());
@@ -626,19 +635,26 @@ impl PostgresSink {
         if !valid_schema_identifier(&self.schema) {
             bail!("invalid database schema identifier");
         }
-        let uri = self.uri.clone().context("database URI unavailable")?;
-        let pg_env = pg_env_from_uri(&uri)?;
         let sql = format!(
             "INSERT INTO {}.runs (recorded_at, payload) VALUES (now(), {}::jsonb)",
             self.schema,
             dollar_quoted_literal(&record.to_string())
         );
+        self.run_psql(&sql, false).await
+    }
+
+    /// Run `sql` through psql. The URI goes in the environment, never argv;
+    /// the password is redacted from any error text.
+    async fn run_psql(&self, sql: &str, single_transaction: bool) -> Result<()> {
+        let uri = self.uri.clone().context("database URI unavailable")?;
+        let pg_env = pg_env_from_uri(&uri)?;
         let mut cmd = tokio::process::Command::new("psql");
-        cmd.arg("-v")
-            .arg("ON_ERROR_STOP=1")
-            .arg("-q")
-            .arg("-c")
-            .arg(&sql)
+        cmd.arg("-v").arg("ON_ERROR_STOP=1").arg("-q");
+        if single_transaction {
+            cmd.arg("-1");
+        }
+        cmd.arg("-c")
+            .arg(sql)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
         // Drop ambient PG* settings so omitted URI fields cannot fall back to
@@ -661,10 +677,16 @@ impl PostgresSink {
                     message = message.replace(value, "[redacted]");
                 }
             }
-            bail!("postgres insert failed: {message}");
+            bail!("postgres command failed: {message}");
         }
         Ok(())
     }
+}
+
+/// Fill the schema placeholder of a migration. The schema is validated
+/// before this runs, so the result is a plain identifier.
+fn render_migration(sql: &str, schema: &str) -> String {
+    sql.replace("{{schema}}", schema)
 }
 
 fn base64_encode(data: &[u8]) -> String {
@@ -800,6 +822,29 @@ mod tests {
         assert!(env.contains(&("PGDATABASE".to_string(), "mydb".to_string())));
         assert!(env.contains(&("PGSSLMODE".to_string(), "require".to_string())));
         assert!(pg_env_from_uri("not-a-uri").is_err());
+    }
+
+    #[test]
+    fn migrations_are_ordered_and_idempotent_sql() {
+        assert_eq!(MIGRATIONS.first().map(|(v, _)| *v), Some(1));
+        for pair in MIGRATIONS.windows(2) {
+            assert!(pair[1].0 > pair[0].0, "migration versions ascend");
+        }
+        let all: String = MIGRATIONS.iter().map(|(_, sql)| *sql).collect();
+        assert!(all.contains("CREATE TABLE IF NOT EXISTS"));
+        assert!(all.contains("runs_recorded_at_idx"));
+        assert!(all.contains("runs_status_idx"));
+    }
+
+    #[test]
+    fn migrations_render_only_a_validated_schema() {
+        let sql = render_migration(MIGRATIONS[0].1, "hyprrecal");
+        assert!(sql.contains("hyprrecal.runs"));
+        assert!(!sql.contains("{{schema}}"));
+        assert!(valid_schema_identifier("hyprrecal"));
+        assert!(!valid_schema_identifier("bad; DROP TABLE runs"));
+        assert!(!valid_schema_identifier("1starts_with_digit"));
+        assert!(!valid_schema_identifier(""));
     }
 
     #[test]

@@ -23,6 +23,22 @@ pub struct CaptureResult {
     pub backend: String,
 }
 
+/// Focused window bounds in compositor coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureRegion {
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+impl CaptureRegion {
+    /// `grim -g` accepts `"x,y wxh"`.
+    pub fn grim_geometry(self) -> String {
+        format!("{},{} {}x{}", self.x, self.y, self.width, self.height)
+    }
+}
+
 pub struct Screenshotter {
     command: String,
     timeout: Duration,
@@ -36,15 +52,13 @@ impl Screenshotter {
         }
     }
 
-    pub async fn capture(&self) -> Result<CaptureResult> {
-        let mut parts = shell_words(&self.command);
-        if parts.is_empty() {
-            bail!("empty screenshot_command");
-        }
-        let program = parts.remove(0);
+    /// Run the configured screenshot command. When `region` is present and
+    /// the command is `grim`, add `-g` so only the focused window is grabbed.
+    pub async fn capture(&self, region: Option<CaptureRegion>) -> Result<CaptureResult> {
+        let (program, args) = build_capture_command(&self.command, region)?;
         let result = timeout(self.timeout, async {
             Command::new(&program)
-                .args(&parts)
+                .args(&args)
                 .stdin(Stdio::null())
                 .stderr(Stdio::piped())
                 .output()
@@ -66,6 +80,30 @@ impl Screenshotter {
         }
         decode_png(&result.stdout, &program)
     }
+}
+
+/// Split the configured command and, for grim, add the focused region flag.
+/// Other screenshot backends keep their own command untouched ("when supported").
+fn build_capture_command(
+    command: &str,
+    region: Option<CaptureRegion>,
+) -> Result<(String, Vec<String>)> {
+    let mut parts = shell_words(command);
+    if parts.is_empty() {
+        bail!("empty screenshot_command");
+    }
+    let program = parts.remove(0);
+    if let Some(region) = region {
+        let basename = std::path::Path::new(&program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&program);
+        if basename == "grim" && !parts.iter().any(|arg| arg == "-g") {
+            parts.insert(0, region.grim_geometry());
+            parts.insert(0, "-g".to_string());
+        }
+    }
+    Ok((program, parts))
 }
 
 pub fn decode_png(bytes: &[u8], backend: &str) -> Result<CaptureResult> {
@@ -163,5 +201,24 @@ mod tests {
             shell_words("grim -t png -o 'DP-1' -"),
             vec!["grim", "-t", "png", "-o", "DP-1", "-"]
         );
+    }
+
+    #[test]
+    fn focused_region_adds_grim_geometry() {
+        let region = CaptureRegion {
+            x: 10,
+            y: -20,
+            width: 800,
+            height: 600,
+        };
+        let (program, args) = build_capture_command("grim -t png -", Some(region)).unwrap();
+        assert_eq!(program, "grim");
+        assert_eq!(args, vec!["-g", "10,-20 800x600", "-t", "png", "-"]);
+
+        // Existing explicit geometry wins; other backends are left untouched.
+        let (_, custom) = build_capture_command("grim -g '1,1 2x2' -", Some(region)).unwrap();
+        assert_eq!(custom, vec!["-g", "1,1 2x2", "-"]);
+        let (_, other) = build_capture_command("wayshot -o -", Some(region)).unwrap();
+        assert_eq!(other, vec!["-o", "-"]);
     }
 }

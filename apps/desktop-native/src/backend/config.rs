@@ -1,0 +1,241 @@
+//! Structured config draft loading/saving for the Settings form.
+//!
+//! The form edits a JSON value tree bound to native controls. Saving
+//! validates through `Config` before writing `config.json`, preserves a
+//! redacted database URI (when the field was not replaced), sanitizes empty
+//! list rows and asks a running daemon to reload via SIGUSR2.
+
+use anyhow::{Context, Result};
+use hyprrecal_daemon::config::Config;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+fn config_path() -> PathBuf {
+    Config::default_path()
+}
+
+pub fn load_config_value() -> Result<Value> {
+    load_config_value_at(&config_path())
+}
+
+pub fn load_config_value_at(path: &Path) -> Result<Value> {
+    let cfg = if path.exists() {
+        Config::load(path)?
+    } else {
+        Config::default()
+    };
+    let mut value = serde_json::to_value(&cfg)?;
+    redact(&mut value);
+    Ok(value)
+}
+
+pub fn save_config_value(draft: &Value) -> Result<Value> {
+    let saved = save_config_value_at(&config_path(), draft)?;
+    let _ = signal_reload();
+    Ok(saved)
+}
+
+pub fn save_config_value_at(path: &Path, draft: &Value) -> Result<Value> {
+    let existing = if path.exists() {
+        Config::load(path).ok()
+    } else {
+        None
+    };
+    let mut incoming = sanitize(draft.clone());
+    preserve_redacted_secret(&mut incoming, existing.as_ref());
+    let mut cfg: Config = serde_json::from_value(incoming).context("invalid config")?;
+    if cfg.version == 0 {
+        cfg.version = existing
+            .as_ref()
+            .map(|e| e.version)
+            .unwrap_or(hyprrecal_daemon::config::CONFIG_VERSION);
+    }
+    cfg.validate().context("invalid config")?;
+    cfg.save(path).context("could not save config")?;
+    let mut out = serde_json::to_value(&cfg)?;
+    redact(&mut out);
+    Ok(out)
+}
+
+fn redact(value: &mut Value) {
+    if let Some(db) = value.get_mut("database").and_then(Value::as_object_mut) {
+        let has = db
+            .get("uri")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && s != "[redacted]");
+        if has {
+            db.insert("uri".into(), Value::String("[redacted]".into()));
+        }
+    }
+}
+
+fn preserve_redacted_secret(incoming: &mut Value, existing: Option<&Config>) {
+    let Some(db) = incoming.get_mut("database").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let uri = db.get("uri").and_then(Value::as_str).unwrap_or("");
+    if uri.is_empty() || uri == "[redacted]" {
+        let replacement = existing.map(|c| c.database.uri.clone()).unwrap_or_default();
+        db.insert("uri".into(), Value::String(replacement));
+    }
+}
+
+fn non_empty_strings(value: Option<&mut Value>) -> Option<()> {
+    let arr = value?.as_array_mut()?;
+    arr.retain(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()));
+    for item in arr.iter_mut() {
+        if let Some(s) = item.as_str() {
+            *item = Value::String(s.trim().to_string());
+        }
+    }
+    Some(())
+}
+
+fn filter_array(value: Option<&mut Value>, keep: impl Fn(&Value) -> bool) -> Option<()> {
+    let arr = value?.as_array_mut()?;
+    arr.retain(keep);
+    Some(())
+}
+
+fn has_text(value: &Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn rule_is_meaningful(rule: &Value) -> bool {
+    has_text(rule, "id")
+        || has_text(rule, "reason")
+        || has_text(rule, "class_regex")
+        || has_text(rule, "title_regex")
+        || rule.get("workspace").and_then(Value::as_i64).is_some()
+}
+
+fn server_is_meaningful(server: &Value) -> bool {
+    has_text(server, "name") || has_text(server, "url")
+}
+
+/// Remove blank rows the form may have added, so list editors behave like
+/// immediate chips without requiring a separate "commit" step.
+pub fn sanitize(mut draft: Value) -> Value {
+    if let Some(privacy) = draft.get_mut("privacy") {
+        non_empty_strings(privacy.get_mut("skip_title_patterns"));
+        non_empty_strings(privacy.get_mut("skip_class_patterns"));
+        filter_array(privacy.get_mut("extra_skip_rules"), rule_is_meaningful);
+        filter_array(privacy.get_mut("allow_rules"), rule_is_meaningful);
+    }
+    if let Some(chat) = draft.get_mut("chat") {
+        non_empty_strings(chat.get_mut("allowed_tools"));
+    }
+    if let Some(tracking) = draft.get_mut("project_tracking") {
+        filter_array(tracking.get_mut("predefined_rules"), rule_is_meaningful);
+    }
+    if let Some(gui) = draft.get_mut("gui_settings")
+        && let Some(arr) = gui
+            .get_mut("capture_interval_quick_presets")
+            .and_then(Value::as_array_mut)
+    {
+        arr.retain(|v| v.as_u64().is_some_and(|n| n > 0));
+    }
+    if let Some(mcp) = draft.get_mut("mcp") {
+        filter_array(mcp.get_mut("servers"), server_is_meaningful);
+    }
+    draft
+}
+
+fn signal_reload() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let pid_path = Config::data_dir().join("daemon.pid");
+        let pid: i32 = std::fs::read_to_string(&pid_path)?.trim().parse()?;
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGUSR2);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hyprrecal-config-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn roundtrip_redacts_database_uri_and_preserves_it_on_save() {
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("config.json");
+        let mut initial = Config::default();
+        initial.database.uri = "postgres://user:secret@localhost/hyprrecal".into();
+        initial.chat.allowed_tools = vec!["read_note".into(), "  ".into()];
+        initial.save(&path).unwrap();
+
+        let loaded = load_config_value_at(&path).unwrap();
+        assert_eq!(loaded["database"]["uri"], "[redacted]");
+        assert!(
+            !serde_json::to_string(&loaded).unwrap().contains("secret"),
+            "loaded draft must not contain the database secret"
+        );
+
+        // Edit one structured field; leave the redacted URI untouched.
+        let mut draft = loaded;
+        draft["capture"]["interval_secs"] = json!(45);
+        draft["privacy"]["skip_title_patterns"] = json!(["incognito", "", "  "]);
+        draft["mcp"]["servers"] = json!([
+            { "name": "docs", "url": "https://mcp.example", "enabled": true, "api_key_env": "" },
+            { "name": "", "url": "", "enabled": false, "api_key_env": "" }
+        ]);
+        let saved = save_config_value_at(&path, &draft).unwrap();
+        assert_eq!(saved["capture"]["interval_secs"], 45);
+        assert_eq!(saved["database"]["uri"], "[redacted]");
+        assert_eq!(
+            saved["privacy"]["skip_title_patterns"],
+            json!(["incognito"])
+        );
+        assert_eq!(saved["mcp"]["servers"].as_array().unwrap().len(), 1);
+
+        let on_disk = Config::load(&path).unwrap();
+        assert_eq!(on_disk.capture.interval_secs, 45);
+        assert_eq!(on_disk.chat.allowed_tools, vec!["read_note".to_string()]);
+        assert_eq!(
+            on_disk.database.uri,
+            "postgres://user:secret@localhost/hyprrecal"
+        );
+        assert_eq!(
+            on_disk.privacy.skip_title_patterns,
+            vec!["incognito".to_string()]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_form_values() {
+        let dir = temp_dir("invalid");
+        let path = dir.join("config.json");
+        let draft = serde_json::to_value(Config::default()).unwrap();
+
+        let mut bad = draft.clone();
+        bad["capture"]["interval_secs"] = json!(0);
+        assert!(save_config_value_at(&path, &bad).is_err());
+        assert!(!path.exists(), "invalid drafts are never written");
+
+        let mut bad = draft;
+        bad["mcp"]["enabled"] = json!(true);
+        bad["mcp"]["allow_https_only"] = json!(true);
+        bad["mcp"]["servers"] = json!([
+            { "name": "local", "url": "http://127.0.0.1/mcp", "enabled": true, "api_key_env": "" }
+        ]);
+        assert!(save_config_value_at(&path, &bad).is_err());
+    }
+}

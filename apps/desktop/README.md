@@ -1,7 +1,10 @@
-# Tauri + React + Typescript
+# HyprRecal legacy desktop (Tauri + React)
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+This directory contains the earlier Tauri + React (shadcn/Kino) desktop
+prototype. It is kept as reference and may contain in-progress user changes;
+it is **not** the primary app and is not built or packaged by `scripts/`.
 
-## Recommended IDE Setup
-
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+The shipped app lives in [`../desktop-native`](../desktop-native) — a
+Rust-native Native Shell (NSH) GUI with an embedded daemon in a single binary.
+New features go there, not here. If legacy UI code must be touched, keep using
+shadcn components only (no additional component libraries).

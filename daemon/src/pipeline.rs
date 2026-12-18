@@ -6,12 +6,12 @@
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::{path::PathBuf, time::Duration};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    api::{ApiAdapters, OcrResponse, PostgresSink},
+    api::{ApiAdapters, PostgresSink},
     capture::Screenshotter,
     config::Config,
     diff::{self, DiffStats, GrayImage, Rect},
@@ -25,8 +25,6 @@ pub struct WorkItem {
     pub run_id: String,
     pub focus: FocusInfo,
     pub skips: Vec<SkipDecision>,
-    #[allow(dead_code)]
-    pub diff: DiffStats,
     pub crops: Vec<CropRecord>,
 }
 
@@ -45,9 +43,11 @@ pub struct Pipeline {
     screenshot: Screenshotter,
     previous: Option<GrayImage>,
     work_tx: mpsc::Sender<WorkItem>,
+    config_tx: watch::Sender<Config>,
     worker: Option<tokio::task::JoinHandle<()>>,
     jobs: JobScheduler,
     next_tick: tokio::time::Instant,
+    last_idle: bool,
 }
 
 impl Pipeline {
@@ -57,7 +57,13 @@ impl Pipeline {
         let mut jobs = JobScheduler::new(cfg.clone(), store.clone())?;
         jobs.start().await;
         let (work_tx, work_rx) = mpsc::channel(8);
-        let worker = tokio::spawn(Self::worker_loop(cfg.clone(), store.clone(), work_rx));
+        let (config_tx, config_rx) = watch::channel(cfg.clone());
+        let worker = tokio::spawn(Self::worker_loop(
+            cfg.clone(),
+            store.clone(),
+            work_rx,
+            config_rx,
+        ));
         Ok(Self {
             cfg,
             store,
@@ -65,9 +71,11 @@ impl Pipeline {
             screenshot,
             previous: None,
             work_tx,
+            config_tx,
             worker: Some(worker),
             jobs,
             next_tick: tokio::time::Instant::now(),
+            last_idle: false,
         })
     }
 
@@ -76,20 +84,29 @@ impl Pipeline {
         self.screenshot = Screenshotter::new(&cfg);
         self.jobs.update_config(cfg.clone())?;
         self.cfg = cfg;
+        let _ = self.config_tx.send(self.cfg.clone());
         Ok(())
     }
 
-    /// Wait until the next scheduled capture, then run one capture.
+    /// Wait until the next scheduled capture, then run one capture. After an
+    /// idle frame the next capture is delayed by at least `idle_debounce_secs`.
     pub async fn tick(&mut self) -> Result<()> {
         tokio::time::sleep_until(self.next_tick).await;
-        self.next_tick = tokio::time::Instant::now()
-            + self.cfg.capture.interval().min(Duration::from_secs(86_400));
-        self.capture_once().await
+        let result = self.capture_once().await;
+        let delay = next_capture_delay(
+            self.cfg.capture.interval(),
+            self.cfg.capture.idle_debounce_secs,
+            self.last_idle,
+        )
+        .min(Duration::from_secs(86_400));
+        self.next_tick = tokio::time::Instant::now() + delay;
+        result
     }
 
     pub async fn capture_once(&mut self) -> Result<()> {
         let run_id = Uuid::new_v4().to_string();
         let started = chrono::Utc::now();
+        self.last_idle = false;
         let (focus, focus_unavailable) = focus_state(self.focus.current());
         // Without a focus signal, class/title/workspace skip rules cannot be
         // evaluated. Fail closed before evaluating any rule or recording a
@@ -162,11 +179,27 @@ impl Pipeline {
             return Ok(());
         }
 
+        let region = if self.cfg.capture.capture_focused_window {
+            focus.capture_region()
+        } else {
+            None
+        };
         let capture = self
             .screenshot
-            .capture()
+            .capture(region)
             .await
             .with_context(|| "taking screenshot")?;
+        let stored_frame = if self.cfg.privacy.retention_mode == "full_frame" {
+            match self.save_full_frame(&run_id, &capture.png_bytes).await {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    warn!(error = %e, "could not store full frame");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         self.store
             .append_now(
                 "frame",
@@ -177,6 +210,7 @@ impl Pipeline {
                     "height": capture.height,
                     "sha256": capture.sha256,
                     "backend": capture.backend,
+                    "stored_frame": stored_frame,
                 }),
             )
             .await?;
@@ -236,12 +270,12 @@ impl Pipeline {
                 )
                 .await?;
             info!(run_id = %run_id, "idle: no meaningful diff");
+            self.last_idle = true;
         } else {
             let work = WorkItem {
                 run_id: run_id.clone(),
                 focus,
                 skips: skips.clone(),
-                diff: stats.clone(),
                 crops: crops.clone(),
             };
             match self.work_tx.try_send(work) {
@@ -311,6 +345,28 @@ impl Pipeline {
         Ok(out)
     }
 
+    /// Persist the full screenshot only when the user explicitly selects
+    /// `retention_mode = full_frame`. Returns the stored path string.
+    async fn save_full_frame(&self, run_id: &str, png: &[u8]) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        if png.len() > self.cfg.privacy.max_cropped_bytes {
+            anyhow::bail!("full frame exceeds max_cropped_bytes");
+        }
+        let dir = Config::data_dir().join("frames");
+        tokio::fs::create_dir_all(&dir).await?;
+        let path = dir.join(format!("{run_id}.png"));
+        tokio::fs::write(&path, png).await?;
+        let mut hasher = Sha256::new();
+        hasher.update(png);
+        debug!(
+            run_id,
+            sha256 = %hex(&hasher.finalize()),
+            bytes = png.len(),
+            "stored full frame"
+        );
+        Ok(path.display().to_string())
+    }
+
     async fn record_run(
         &self,
         run_id: &str,
@@ -340,7 +396,12 @@ impl Pipeline {
         Ok(())
     }
 
-    async fn worker_loop(cfg: Config, store: SharedStore, mut rx: mpsc::Receiver<WorkItem>) {
+    async fn worker_loop(
+        cfg: Config,
+        store: SharedStore,
+        mut rx: mpsc::Receiver<WorkItem>,
+        mut config_rx: watch::Receiver<Config>,
+    ) {
         let mut adapters = match ApiAdapters::new(cfg, store.clone()) {
             Ok(a) => a,
             Err(e) => {
@@ -349,6 +410,10 @@ impl Pipeline {
             }
         };
         while let Some(item) = rx.recv().await {
+            if config_rx.has_changed().unwrap_or(false) {
+                let new_cfg = config_rx.borrow_and_update().clone();
+                adapters.update_config(new_cfg);
+            }
             if let Err(e) = Self::process_work(&mut adapters, &store, &item).await {
                 warn!(run_id = %item.run_id, error = %e, "downstream inference failed");
                 let _ = store
@@ -468,8 +533,13 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-#[allow(dead_code)]
-fn _ocr_type_marker(_: Option<OcrResponse>) {}
+fn next_capture_delay(interval: Duration, idle_debounce_secs: u64, idle: bool) -> Duration {
+    if idle {
+        interval.max(Duration::from_secs(idle_debounce_secs))
+    } else {
+        interval
+    }
+}
 
 /// Map a focus query result to a focus record plus an optional unavailability
 /// reason. Only a failed query is "unavailable": no focused window is normal.
@@ -509,6 +579,25 @@ mod tests {
         let (focus, unavailable) = focus_state(Ok(None));
         assert!(!focus.timestamp.is_empty());
         assert!(unavailable.is_none());
+    }
+
+    #[test]
+    fn idle_debounce_extends_delay_only_after_idle_frames() {
+        let interval = Duration::from_secs(90);
+        assert_eq!(next_capture_delay(interval, 0, false), interval);
+        assert_eq!(next_capture_delay(interval, 0, true), interval);
+        assert_eq!(
+            next_capture_delay(interval, 300, false),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            next_capture_delay(interval, 300, true),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            next_capture_delay(interval, 30, true),
+            Duration::from_secs(90)
+        );
     }
 
     #[test]
