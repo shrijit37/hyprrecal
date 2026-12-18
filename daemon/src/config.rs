@@ -685,6 +685,15 @@ impl Config {
         Ok(out)
     }
 
+    /// LevelDB directory for this config: explicit `daemon.db_path` or the
+    /// data directory's default `leveldb` folder.
+    pub fn event_log_dir(&self) -> PathBuf {
+        self.daemon
+            .db_path
+            .clone()
+            .unwrap_or_else(|| Self::data_dir().join("leveldb"))
+    }
+
     pub fn default_path() -> PathBuf {
         if let Ok(p) = env::var("HYPRRECAL_CONFIG") {
             return PathBuf::from(p);

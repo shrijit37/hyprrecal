@@ -79,11 +79,7 @@ fn main() -> Result<()> {
             event_type,
             limit,
         } => {
-            let db_path = cfg
-                .daemon
-                .db_path
-                .clone()
-                .unwrap_or_else(|| Config::data_dir().join("leveldb"));
+            let db_path = cfg.event_log_dir();
             let rows = query::query_logs(&db_path, from_ms, to_ms, event_type.as_deref(), limit)?;
             println!("{}", serde_json::to_string_pretty(&rows)?);
             Ok(())

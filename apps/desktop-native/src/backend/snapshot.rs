@@ -117,11 +117,7 @@ fn split_response(raw: &[u8]) -> Result<(&[u8], &[u8])> {
 }
 
 fn disk_events_raw(config: &Config, limit: usize) -> (Vec<Value>, bool, &'static str) {
-    let path = config
-        .daemon
-        .db_path
-        .clone()
-        .unwrap_or_else(|| Config::data_dir().join("leveldb"));
+    let path = config.event_log_dir();
     if !path.join("CURRENT").exists() {
         return (Vec::new(), false, "log-file");
     }

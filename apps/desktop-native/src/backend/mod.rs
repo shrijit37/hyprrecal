@@ -635,19 +635,32 @@ impl AppState {
             let this = self.clone();
             self.spawn_app(async move {
                 let result = blocking(|| -> Result<(), String> {
-                    // Fresh synchronous probe immediately before deletion;
-                    // cached UI health can be stale or unknown while loading.
-                    // Fail closed if liveness cannot be verified.
-                    let running = health::probe_daemon_running()
+                    let config_path = hyprrecal_daemon::config::Config::default_path();
+                    let config = if config_path.exists() {
+                        hyprrecal_daemon::config::Config::load(&config_path)
+                            .map_err(|e| format!("Cannot verify the daemon is stopped: {e}"))?
+                    } else {
+                        hyprrecal_daemon::config::Config::default()
+                    };
+                    let path = config.event_log_dir();
+                    // Hold the same exclusive lock the daemon takes before
+                    // opening LevelDB across the liveness probe and deletion.
+                    // A daemon cannot start in between, and a live daemon or
+                    // another deletion makes acquisition fail closed.
+                    let _lock = hyprrecal_daemon::lock::EventLogLock::try_acquire(&path)
+                        .map_err(|e| format!("Cannot delete the event log: {e}"))?;
+                    // Fresh synchronous probe under the lock; cached UI health
+                    // can be stale or unknown while loading.
+                    let running = health::probe_daemon_running_with(&config)
                         .map_err(|e| format!("Cannot verify the daemon is stopped: {e}"))?;
                     if running {
                         return Err("Stop the daemon before deleting its event log.".into());
                     }
-                    let path = hyprrecal_daemon::config::Config::data_dir().join("leveldb");
-                    if path.exists() {
-                        std::fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+                    match std::fs::remove_dir_all(&path) {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(error) => Err(error.to_string()),
                     }
-                    Ok(())
                 })
                 .await;
                 match result {

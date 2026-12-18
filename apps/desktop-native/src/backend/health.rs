@@ -41,19 +41,14 @@ pub struct DaemonHealth {
 }
 
 /// Fresh synchronous liveness probe used before destructive local-log
-/// deletion. It deliberately ignores any cached UI health resource and fails
-/// closed if liveness cannot be determined, so an unknown or stale state can
-/// never authorize removing a live daemon's LevelDB directory.
-pub fn probe_daemon_running() -> Result<bool> {
-    let config_path = Config::default_path();
-    let config = if config_path.exists() {
-        Config::load(&config_path).context("loading config for daemon liveness probe")?
-    } else {
-        Config::default()
-    };
+/// deletion while the caller holds the event-log lock. It deliberately ignores
+/// any cached UI health resource and fails closed if liveness cannot be
+/// determined, so an unknown or stale state can never authorize removing a
+/// live daemon's LevelDB directory.
+pub fn probe_daemon_running_with(config: &Config) -> Result<bool> {
     probe_daemon_running_at(
         &Config::data_dir(),
-        &hyprrecal_daemon::ipc::socket_path(&config),
+        &hyprrecal_daemon::ipc::socket_path(config),
     )
 }
 
@@ -170,11 +165,7 @@ fn daemon_pid() -> Option<i32> {
 }
 
 fn disk_events(config: &Config) -> Vec<Value> {
-    let path = config
-        .daemon
-        .db_path
-        .clone()
-        .unwrap_or_else(|| Config::data_dir().join("leveldb"));
+    let path = config.event_log_dir();
     if !path.join("CURRENT").exists() {
         return Vec::new();
     }

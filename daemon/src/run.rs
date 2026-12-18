@@ -9,7 +9,9 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
 
 use crate::{
     config::Config,
-    ipc, pipeline, query,
+    ipc,
+    lock::EventLogLock,
+    pipeline, query,
     store::{SharedStore, Store},
 };
 
@@ -34,11 +36,10 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
 
     let data_dir = Config::data_dir();
     std::fs::create_dir_all(&data_dir)?;
-    let db_path = cfg
-        .daemon
-        .db_path
-        .clone()
-        .unwrap_or_else(|| data_dir.join("leveldb"));
+    let db_path = cfg.event_log_dir();
+    // Held for the daemon's whole lifetime. Deletion takes this same lock
+    // around its liveness probe and remove, closing the start/delete race.
+    let _event_log_lock = EventLogLock::try_acquire(&db_path)?;
     std::fs::create_dir_all(&db_path)?;
     write_pid_file(&data_dir)?;
     // Every failure after this point must remove the pid file, otherwise a
