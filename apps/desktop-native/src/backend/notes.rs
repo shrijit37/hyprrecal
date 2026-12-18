@@ -1,5 +1,5 @@
+use crate::daemon::config::Config;
 use anyhow::{Context, Result, bail};
-use hyprrecal_daemon::config::Config;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,

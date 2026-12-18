@@ -1,4 +1,4 @@
-use hyprrecal_daemon::{config::Config, pipeline::Pipeline, query, store::Store};
+use hyprrecal_desktop_native::daemon::{config::Config, pipeline::Pipeline, query, store::Store};
 use std::{fs, sync::Arc, time::Duration};
 use tempfile::TempDir;
 
@@ -19,7 +19,7 @@ fn retry_while_locked<T>(mut f: impl FnMut() -> anyhow::Result<T>) -> T {
 fn config_roundtrip_and_gui_settings() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("config.json");
-    let cfg = hyprrecal_daemon::config::Config::load_or_default(&path).unwrap();
+    let cfg = hyprrecal_desktop_native::daemon::config::Config::load_or_default(&path).unwrap();
     assert_eq!(cfg.capture.interval_secs, 90);
     assert_eq!(cfg.gui_settings.timeline_days, 7);
 
@@ -33,7 +33,7 @@ fn config_roundtrip_and_gui_settings() {
     let mut updated = cfg;
     updated.gui_settings = gui;
     updated.save(&path).unwrap();
-    let reloaded = hyprrecal_daemon::config::Config::load(&path).unwrap();
+    let reloaded = hyprrecal_desktop_native::daemon::config::Config::load(&path).unwrap();
     assert_eq!(reloaded.gui_settings.theme, "dark");
     assert_eq!(
         reloaded.gui_settings.capture_interval_quick_presets,
@@ -43,7 +43,7 @@ fn config_roundtrip_and_gui_settings() {
 
 #[test]
 fn invalid_config_is_rejected() {
-    let mut cfg = hyprrecal_daemon::config::Config::default();
+    let mut cfg = hyprrecal_desktop_native::daemon::config::Config::default();
     cfg.capture.interval_secs = 0;
     assert!(cfg.validate().is_err());
     cfg.capture.interval_secs = 90;
@@ -56,16 +56,19 @@ fn invalid_config_is_rejected() {
 
 #[test]
 fn skip_rules_match_video_and_allow_override() {
-    let cfg = hyprrecal_daemon::config::Config::default();
-    let focus = hyprrecal_daemon::focus::FocusInfo {
+    let cfg = hyprrecal_desktop_native::daemon::config::Config::default();
+    let focus = hyprrecal_desktop_native::daemon::focus::FocusInfo {
         class: "mpv".into(),
         title: "movie.mkv".into(),
         fullscreen: false,
         ..Default::default()
     };
-    let inference = hyprrecal_daemon::focus::FocusInference::new(&cfg).unwrap();
-    let decision =
-        inference.evaluate_phase(&focus, &cfg, hyprrecal_daemon::focus::SkipPhase::Capture);
+    let inference = hyprrecal_desktop_native::daemon::focus::FocusInference::new(&cfg).unwrap();
+    let decision = inference.evaluate_phase(
+        &focus,
+        &cfg,
+        hyprrecal_desktop_native::daemon::focus::SkipPhase::Capture,
+    );
     assert!(decision.skipped);
     assert!(decision.reason.contains("video"));
 
@@ -73,7 +76,7 @@ fn skip_rules_match_video_and_allow_override() {
     allow_cfg
         .privacy
         .allow_rules
-        .push(hyprrecal_daemon::config::SkipRule {
+        .push(hyprrecal_desktop_native::daemon::config::SkipRule {
             id: "allow-mpv".into(),
             class_regex: Some("^mpv$".into()),
             skip_capture: false,
@@ -83,11 +86,12 @@ fn skip_rules_match_video_and_allow_override() {
             reason: "user approved".into(),
             ..Default::default()
         });
-    let inference = hyprrecal_daemon::focus::FocusInference::new(&allow_cfg).unwrap();
+    let inference =
+        hyprrecal_desktop_native::daemon::focus::FocusInference::new(&allow_cfg).unwrap();
     let decision = inference.evaluate_phase(
         &focus,
         &allow_cfg,
-        hyprrecal_daemon::focus::SkipPhase::Capture,
+        hyprrecal_desktop_native::daemon::focus::SkipPhase::Capture,
     );
     assert!(!decision.skipped);
 }
@@ -141,7 +145,7 @@ async fn capture_is_skipped_when_focus_is_unavailable() {
 #[test]
 fn parse_hyprland_window_output() {
     let raw = "Window 55d09693ab00 -> hyprrecal:\n\tmapped: 1\n\tclass: dev.zed.Zed\n\ttitle: hyprrecal\n\tworkspace: 1 (1)\n\tmonitor: 0\n\tpid: 614789\n\tfullscreen: 0\n\txwayland: 0\n\tat: -10,20\n\tsize: 800,600\n";
-    let info = hyprrecal_daemon::focus::parse_active_window(raw).unwrap();
+    let info = hyprrecal_desktop_native::daemon::focus::parse_active_window(raw).unwrap();
     assert_eq!(info.class, "dev.zed.Zed");
     assert_eq!(info.workspace_id, 1);
     assert_eq!(info.pid, 614789);
@@ -153,7 +157,7 @@ fn parse_hyprland_window_output() {
         (-10, 20, 800, 600)
     );
     assert!(
-        hyprrecal_daemon::focus::FocusInfo::default()
+        hyprrecal_desktop_native::daemon::focus::FocusInfo::default()
             .capture_region()
             .is_none()
     );
@@ -164,7 +168,7 @@ async fn leveldb_logs_are_time_backed_and_ordered() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("db");
     let last_seq = {
-        let store = hyprrecal_daemon::store::Store::open(&path).unwrap();
+        let store = hyprrecal_desktop_native::daemon::store::Store::open(&path).unwrap();
         store.init().await.unwrap();
         let now = chrono::Utc::now().timestamp_millis();
         let seq1 = store
@@ -186,7 +190,8 @@ async fn leveldb_logs_are_time_backed_and_ordered() {
         seq3
     };
     // Reopen and confirm sequence continuity.
-    let reopened = retry_while_locked(|| hyprrecal_daemon::store::Store::open(&path));
+    let reopened =
+        retry_while_locked(|| hyprrecal_desktop_native::daemon::store::Store::open(&path));
     {
         reopened.init().await.unwrap();
         let seq = reopened

@@ -13,6 +13,8 @@ use tokio::sync::Mutex;
 
 use rusty_leveldb_arc::{DB, LdbIterator, Options};
 
+use crate::daemon::activity::{ActivityTracker, ActivityWindow, is_activity_event};
+
 pub const LOG_PREFIX: &str = "log/";
 pub const META_PREFIX: &str = "meta/";
 
@@ -31,6 +33,9 @@ pub struct Store {
     /// Newest-last copy of the most recent log envelopes. The daemon serves
     /// live GUI queries from this bounded tail without reopening the log.
     tail: Mutex<VecDeque<Value>>,
+    /// Bounded rolling aggregation for the Timeline's 24-hour activity bar.
+    /// It keeps counters per 10-minute bucket, never event payloads.
+    activity: Mutex<ActivityTracker>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +61,7 @@ impl Store {
             db: Mutex::new(db),
             sequence: Mutex::new(0),
             tail: Mutex::new(VecDeque::with_capacity(TAIL_CAP)),
+            activity: Mutex::new(ActivityTracker::new()),
         })
     }
 
@@ -78,6 +84,18 @@ impl Store {
         let tail = self.tail.lock().await;
         let skip = tail.len().saturating_sub(limit.min(TAIL_CAP));
         tail.iter().skip(skip).cloned().collect()
+    }
+
+    /// Prime the rolling activity tracker from a disk scan performed before
+    /// the database handle was opened.
+    pub async fn seed_activity(&self, tracker: ActivityTracker) {
+        *self.activity.lock().await = tracker;
+    }
+
+    /// Merged 24-hour blocks ending at `now_ms`. The daemon is the caller, so
+    /// an open start interval always extends to the query instant.
+    pub async fn activity(&self, now_ms: i64, running_now: bool) -> ActivityWindow {
+        self.activity.lock().await.blocks(now_ms, running_now)
     }
 
     pub async fn init(&self) -> Result<()> {
@@ -110,7 +128,7 @@ impl Store {
             seq,
             timestamp: chrono::DateTime::from_timestamp_millis(timestamp_ms)
                 .map(|at| at.to_rfc3339())
-                .unwrap_or_else(crate::config::now_iso),
+                .unwrap_or_else(crate::daemon::config::now_iso),
             event_type: event_type.to_string(),
             payload,
         };
@@ -125,6 +143,13 @@ impl Store {
         // Persist sequence lazily via meta; cheap enough at one write/sec.
         if seq % 64 == 0 {
             self.persist_sequence().await?;
+        }
+        if is_activity_event(event_type) {
+            let payload = envelope_value.get("payload").unwrap_or(&Value::Null);
+            self.activity
+                .lock()
+                .await
+                .record(event_type, timestamp_ms, payload);
         }
         // Only expose events that were persisted successfully.
         let mut tail = self.tail.lock().await;

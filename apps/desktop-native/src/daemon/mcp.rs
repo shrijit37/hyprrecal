@@ -5,7 +5,7 @@
 //! on the tools it exposes. Server URLs come from config; API keys come from
 //! the environment variable each server names, never from config or logs.
 
-use crate::config::{McpConfig, McpServer};
+use crate::daemon::config::{McpConfig, McpServer};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

@@ -4,6 +4,8 @@
 //! writes the user's profile, and never starts the embedded daemon. The
 //! environment is process-global, so a lock keeps tests from racing.
 
+#![cfg(feature = "gui")]
+
 use hyprrecal_desktop_native::App;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
@@ -104,7 +106,7 @@ fn assert_no_raw_dumps(app: &Headless) {
 /// snapshot opens the same log in-process.
 fn wait_until_log_readable(path: &std::path::Path) {
     for _ in 0..200 {
-        if hyprrecal_daemon::query::query_logs_tail(path, None, 10).is_ok() {
+        if hyprrecal_desktop_native::daemon::query::query_logs_tail(path, None, 10).is_ok() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -136,7 +138,8 @@ fn timeline_shows_a_capture_run_and_its_crops() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let store = hyprrecal_daemon::store::Store::open(&data.join("leveldb")).unwrap();
+        let store =
+            hyprrecal_desktop_native::daemon::store::Store::open(&data.join("leveldb")).unwrap();
         store.init().await.unwrap();
         store
             .append_now(
@@ -362,7 +365,7 @@ fn chat_runs_a_tool_call_and_persists_the_transcript() {
     .unwrap();
 
     let (endpoint, requests) = mock_llm_server();
-    let mut config = hyprrecal_daemon::config::Config::default();
+    let mut config = hyprrecal_desktop_native::daemon::config::Config::default();
     config.llm.endpoint = endpoint;
     config.llm.api_key_env = String::new();
     std::fs::write(
@@ -450,7 +453,8 @@ fn structured_pages_project_events_into_components() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let store = hyprrecal_daemon::store::Store::open(&data.join("leveldb")).unwrap();
+        let store =
+            hyprrecal_desktop_native::daemon::store::Store::open(&data.join("leveldb")).unwrap();
         store.init().await.unwrap();
         store
             .append_now(
@@ -609,12 +613,12 @@ fn saving_settings_reports_reload_failure_after_writing_config() {
     app.press("Save config").unwrap();
     app.wait_for(r"text:/Settings saved to config\.json, but daemon reload failed/")
         .unwrap();
-    let path = hyprrecal_daemon::config::Config::default_path();
+    let path = hyprrecal_desktop_native::daemon::config::Config::default_path();
     assert!(
         path.exists(),
         "config.json is committed even when daemon reload fails"
     );
-    let loaded = hyprrecal_daemon::config::Config::load(&path).unwrap();
+    let loaded = hyprrecal_desktop_native::daemon::config::Config::load(&path).unwrap();
     assert_eq!(loaded.capture.interval_secs, 90);
 }
 
@@ -623,7 +627,7 @@ fn failed_chat_send_rolls_back_dangling_user_turn() {
     let (_guard, dir) = isolate("chat-failure");
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let mut config = hyprrecal_daemon::config::Config::default();
+    let mut config = hyprrecal_desktop_native::daemon::config::Config::default();
     config.llm.endpoint = mock_failing_llm_server();
     config.llm.api_key_env = String::new();
     std::fs::write(
@@ -658,4 +662,226 @@ fn failed_chat_send_rolls_back_dangling_user_turn() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     panic!("chat history was not persisted after the failed send");
+}
+
+fn iso_ms(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap()
+        .to_rfc3339()
+}
+
+/// Seed the daemon log with one capture in each lifecycle state across the
+/// last 24 hours, then check the Timeline bar's legend, keyboard focus, and
+/// structured hover tooltips.
+#[test]
+fn timeline_activity_bar_explains_rolling_status_blocks() {
+    use std::time::{Duration, SystemTime};
+
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{Clock, ColorScheme, Environment, Points, Size};
+
+    let (_guard, dir) = isolate("activity");
+    let data = dir.join("data");
+    std::fs::create_dir_all(data.join("leveldb")).unwrap();
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let min = 60_000_i64;
+    let hour = 60 * min;
+    let started = now - 4 * hour;
+    let processed_at = now - 2 * hour;
+    let skipped_at = now - hour;
+    let pending_at = now - 2 * min;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store =
+            hyprrecal_desktop_native::daemon::store::Store::open(&data.join("leveldb")).unwrap();
+        store.init().await.unwrap();
+        store
+            .append("daemon_start", started, &serde_json::json!({"pid": 1}))
+            .await
+            .unwrap();
+        store
+            .append(
+                "capture_run",
+                processed_at,
+                &serde_json::json!({
+                    "run_id": "run-processed",
+                    "status": "changed",
+                    "started_at": iso_ms(processed_at),
+                    "diff": { "changed_pixels": 12, "regions": 1 },
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "capture_processed",
+                processed_at + 5_000,
+                &serde_json::json!({
+                    "run_id": "run-processed",
+                    "started_at": iso_ms(processed_at),
+                    "outcome": "processed",
+                    "reason": null,
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "capture_run",
+                skipped_at,
+                &serde_json::json!({
+                    // The daemon's capture_run shape uses `id`.
+                    "id": "run-skipped",
+                    "status": "skipped",
+                    "started_at": iso_ms(skipped_at),
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "capture_run",
+                pending_at,
+                &serde_json::json!({
+                    "run_id": "run-pending",
+                    "status": "changed",
+                    "started_at": iso_ms(pending_at),
+                    "diff": { "changed_pixels": 8, "regions": 1 },
+                }),
+            )
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+        store.close().await.unwrap();
+    });
+    drop(rt);
+    wait_until_log_readable(&data.join("leveldb"));
+
+    let mut config = EngineConfig::new(Root::of::<App>());
+    config.viewport = Size::new(Points(1280.0), Points(900.0));
+    config.environment = Environment {
+        color_scheme: ColorScheme::Light,
+        os: Os::Linux,
+        idiom: Idiom::Desktop,
+        ..Environment::default()
+    };
+    config.clock = Clock::manual(SystemTime::now());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Timeline").unwrap();
+    app.wait_for("Last 24 hours").unwrap();
+    app.wait_for("Capture runs").unwrap();
+    // The capture-run list accepts both the daemon's `id` shape and `run_id`.
+    app.wait_for("run-skipped").unwrap();
+    for status in ["Inactive", "Skipped", "Pending", "Processed"] {
+        app.wait_for(status).unwrap();
+    }
+    assert!(
+        !app.shows("Daemon inactive — no data available"),
+        "tooltips stay hidden until hovered or focused"
+    );
+
+    // Keyboard focus reaches each block and shows its explanation at once.
+    let explanations = [
+        "Daemon inactive — no data available",
+        "Daemon active — no data available",
+        "1 item remaining to process",
+        "1 item skipped",
+        "1 capture",
+    ];
+    let shown = |app: &Headless| explanations.iter().any(|text| app.shows(text));
+    let mut focused = false;
+    for _ in 0..96 {
+        app.press_key("tab").unwrap();
+        if shown(&app) {
+            focused = true;
+            break;
+        }
+    }
+    assert!(
+        focused,
+        "Tab must reach the focusable activity blocks and open their tooltips"
+    );
+    assert!(app.shows("Daemon inactive — no data available"));
+    // Moving focus to the next block replaces the previous explanation.
+    app.press_key("tab").unwrap();
+    assert!(!app.shows("Daemon inactive — no data available"));
+    assert!(app.shows("Daemon active — no data available"));
+
+    // Leaving the bar dismisses the focus tooltip.
+    let mut left = false;
+    for _ in 0..64 {
+        app.press_key("tab").unwrap();
+        if !shown(&app) {
+            left = true;
+            break;
+        }
+    }
+    assert!(
+        left,
+        "moving focus off the bar closes the focused block's tooltip"
+    );
+
+    // Hover each status: structured tooltip counts and an update between
+    // blocks (no stale tooltip content).
+    app.hover("label:/^Pending:/").unwrap();
+    app.run_for(Duration::from_millis(220)).unwrap();
+    app.wait_for("1 item remaining to process").unwrap();
+    app.wait_for("Captures").unwrap();
+    app.wait_for("1 capture").unwrap();
+    app.wait_for("Captured and waiting for processing").unwrap();
+
+    app.hover("label:/^Skipped:/").unwrap();
+    app.run_for(Duration::from_millis(220)).unwrap();
+    app.wait_for("1 item skipped").unwrap();
+    assert!(
+        !app.shows("Captured and waiting for processing"),
+        "the previous block's tooltip closes when the pointer moves"
+    );
+
+    app.hover("label:/^Processed:/").unwrap();
+    app.run_for(Duration::from_millis(220)).unwrap();
+    app.wait_for("1 capture").unwrap();
+    app.wait_for("Captured and fully processed").unwrap();
+    assert!(!app.shows("1 item skipped"));
+
+    // Grey blocks distinguish a stopped daemon from an active daemon that
+    // recorded no captures.
+    app.hover("label:/^Inactive: Daemon inactive/ >> nth=0")
+        .unwrap();
+    app.run_for(Duration::from_millis(220)).unwrap();
+    app.wait_for("Daemon inactive — no data available").unwrap();
+    assert!(!app.shows("Captured and fully processed"));
+
+    app.hover("label:/^Inactive: Daemon active/ >> nth=0")
+        .unwrap();
+    app.run_for(Duration::from_millis(220)).unwrap();
+    app.wait_for("Daemon active — no data available").unwrap();
+
+    assert_no_raw_dumps(&app);
+}
+
+#[test]
+fn activity_theme_tokens_parse_in_light_and_dark() {
+    let (theme, ignored) =
+        nsh_base::Theme::from_json_lenient(include_str!("../theme.json")).unwrap();
+    assert!(ignored.is_empty(), "theme.json ignored tokens: {ignored:?}");
+    for name in [
+        "activity-inactive",
+        "activity-skipped",
+        "activity-pending",
+        "activity-processed",
+    ] {
+        let color = theme
+            .color(name)
+            .unwrap_or_else(|| panic!("theme token {name} must resolve"));
+        assert!(color.light.a > 0.0, "{name} light color must be visible");
+        assert!(color.dark.a > 0.0, "{name} dark color must be visible");
+        assert_ne!(
+            color.light, color.dark,
+            "{name} must adapt between light and dark"
+        );
+    }
 }

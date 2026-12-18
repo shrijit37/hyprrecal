@@ -34,9 +34,11 @@ pub struct Config {
     pub llm: LlmConfig,
     pub project_tracking: ProjectTrackingConfig,
     pub summaries: SummaryConfig,
+    pub memory: MemoryConfig,
     pub capture_descriptions: CaptureDescriptionsConfig,
     pub chat: ChatConfig,
     pub mcp: McpConfig,
+    pub web_search: WebSearchConfig,
     pub gui_settings: GuiSettings,
 }
 
@@ -55,9 +57,11 @@ impl Default for Config {
             llm: LlmConfig::default(),
             project_tracking: ProjectTrackingConfig::default(),
             summaries: SummaryConfig::default(),
+            memory: MemoryConfig::default(),
             capture_descriptions: CaptureDescriptionsConfig::default(),
             chat: ChatConfig::default(),
             mcp: McpConfig::default(),
+            web_search: WebSearchConfig::default(),
             gui_settings: GuiSettings::default(),
         }
     }
@@ -90,7 +94,10 @@ impl Default for DaemonConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CaptureConfig {
-    /// Seconds between screenshots. Default 90.
+    /// Trigger mode: `interval` (time-based) or `smart` (event-driven with
+    /// cooldown and heartbeat).
+    pub mode: String,
+    /// Seconds between screenshots in interval mode. Default 90.
     pub interval_secs: u64,
     /// How long to wait for the screenshot backend.
     pub timeout_ms: u64,
@@ -103,17 +110,24 @@ pub struct CaptureConfig {
     pub enforce_skip_list: bool,
     /// Minimum delay in seconds between captures after an idle frame.
     pub idle_debounce_secs: u64,
+    /// Minimum seconds between captures in smart mode.
+    pub smart_min_interval_secs: u64,
+    /// Maximum seconds without a capture in smart mode.
+    pub smart_max_interval_secs: u64,
 }
 
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
+            mode: "interval".to_string(),
             interval_secs: DEFAULT_CAPTURE_INTERVAL_SECS,
             timeout_ms: 5_000,
             screenshot_command: "grim -t png -".to_string(),
             capture_focused_window: false,
             enforce_skip_list: true,
             idle_debounce_secs: 0,
+            smart_min_interval_secs: 15,
+            smart_max_interval_secs: 180,
         }
     }
 }
@@ -140,8 +154,10 @@ pub struct PrivacyConfig {
     pub skip_class_patterns: Vec<String>,
     pub extra_skip_rules: Vec<SkipRule>,
     pub allow_rules: Vec<SkipRule>,
-    /// Days to retain local event records and crop artifact directories.
+    /// Days to retain local event records and stored artifacts.
     pub retention_days: u32,
+    /// Hours to retain cropped diff images before deletion.
+    pub crop_ttl_hours: u32,
     pub max_cropped_regions: usize,
     pub max_cropped_bytes: usize,
 }
@@ -158,6 +174,7 @@ impl Default for PrivacyConfig {
             extra_skip_rules: Vec::new(),
             allow_rules: Vec::new(),
             retention_days: 30,
+            crop_ttl_hours: 3,
             max_cropped_regions: 16,
             max_cropped_bytes: 8 * 1024 * 1024,
         }
@@ -281,6 +298,7 @@ impl Default for EmbeddingsConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct VectorStoreConfig {
     pub enabled: bool,
+    /// `local` (JSONL under the data directory) or `http` (cloud endpoint).
     pub adapter: String,
     pub endpoint: String,
     pub api_key_env: String,
@@ -292,8 +310,8 @@ pub struct VectorStoreConfig {
 impl Default for VectorStoreConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            adapter: "http".to_string(),
+            enabled: true,
+            adapter: "local".to_string(),
             endpoint: String::new(),
             api_key_env: "HYPRRECAL_VECTOR_API_KEY".to_string(),
             collection: "hyprrecal".to_string(),
@@ -406,11 +424,19 @@ pub struct ProjectRule {
 pub struct SummaryConfig {
     pub hourly_enabled: bool,
     pub daily_enabled: bool,
+    pub weekly_enabled: bool,
     pub hourly_cron: String,
     pub daily_cron: String,
+    pub weekly_cron: String,
     pub timezone_offset_minutes: i32,
     pub include_ocr_text: bool,
     pub include_diff_regions: bool,
+    /// Allow summary jobs to delete stored originals in `curated` mode.
+    pub curation_enabled: bool,
+    /// Maximum capture runs sent in one summary prompt.
+    pub max_runs: usize,
+    /// Maximum characters of capture context sent in one summary prompt.
+    pub max_context_chars: usize,
 }
 
 impl Default for SummaryConfig {
@@ -418,11 +444,40 @@ impl Default for SummaryConfig {
         Self {
             hourly_enabled: false,
             daily_enabled: false,
+            weekly_enabled: false,
             hourly_cron: "0 * * * *".to_string(),
             daily_cron: "0 0 * * *".to_string(),
+            weekly_cron: "0 0 * * 0".to_string(),
             timezone_offset_minutes: 0,
             include_ocr_text: true,
             include_diff_regions: false,
+            curation_enabled: true,
+            max_runs: 120,
+            max_context_chars: 16_000,
+        }
+    }
+}
+
+/// Advisory pattern detection over recent summaries and captures. The job
+/// only writes `memory_insight` events; it never changes config or projects.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryConfig {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub lookback_days: u32,
+    pub min_runs: usize,
+    pub min_confidence: f32,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: 3_600,
+            lookback_days: 7,
+            min_runs: 10,
+            min_confidence: 0.6,
         }
     }
 }
@@ -473,7 +528,59 @@ impl Default for ChatConfig {
                 "vector_query".to_string(),
                 "read_note".to_string(),
                 "update_note".to_string(),
+                "search_captures".to_string(),
+                "get_capture".to_string(),
+                "list_summaries".to_string(),
+                "list_projects".to_string(),
+                "memory_insights".to_string(),
+                "web_search".to_string(),
             ],
+        }
+    }
+}
+
+/// Explicit web search for the chat copilot. Disabled by default; when
+/// enabled the tool sends only the sanitized query text to the configured
+/// provider and never forwards local capture content. API keys come from
+/// `api_key_env`, never from config.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebSearchConfig {
+    pub enabled: bool,
+    /// `brave`, `tavily`, or `custom` (JSON POST endpoint).
+    pub provider: String,
+    /// Override endpoint. Empty uses the provider default (not for custom).
+    pub endpoint: String,
+    pub api_key_env: String,
+    pub timeout_ms: u64,
+    pub max_results: usize,
+}
+
+impl Default for WebSearchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "brave".to_string(),
+            endpoint: String::new(),
+            api_key_env: "HYPRRECAL_WEB_SEARCH_API_KEY".to_string(),
+            timeout_ms: 15_000,
+            max_results: 5,
+        }
+    }
+}
+
+impl WebSearchConfig {
+    /// Effective endpoint for the configured provider, or an empty string
+    /// when a custom provider has no endpoint configured.
+    pub fn resolved_endpoint(&self) -> &str {
+        let trimmed = self.endpoint.trim();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+        match self.provider.as_str() {
+            "brave" => "https://api.search.brave.com/res/v1/web/search",
+            "tavily" => "https://api.tavily.com/search",
+            _ => "",
         }
     }
 }
@@ -585,7 +692,8 @@ impl Config {
             "version": CONFIG_VERSION,
             "sections": ["daemon", "capture", "privacy", "diff", "ocr", "embeddings",
                          "vector_store", "database", "llm", "project_tracking",
-                         "summaries", "capture_descriptions", "chat", "mcp", "gui_settings"],
+                         "summaries", "memory", "capture_descriptions", "chat", "mcp",
+                         "web_search", "gui_settings"],
             "gui_settings_fields": GuiSettings::field_metadata(),
         });
         Ok(serde_json::to_string_pretty(&template)?)
@@ -602,20 +710,72 @@ impl Config {
         if self.capture.interval_secs == 0 {
             bail!("capture.interval_secs must be >= 1");
         }
+        if !matches!(self.capture.mode.as_str(), "interval" | "smart") {
+            bail!("capture.mode must be 'interval' or 'smart'");
+        }
+        if self.capture.smart_min_interval_secs == 0 {
+            bail!("capture.smart_min_interval_secs must be >= 1");
+        }
+        if self.capture.smart_max_interval_secs < self.capture.smart_min_interval_secs {
+            bail!("capture.smart_max_interval_secs must be >= capture.smart_min_interval_secs");
+        }
         if self.capture.screenshot_command.trim().is_empty() {
             bail!("capture.screenshot_command must not be empty");
         }
         if self.privacy.retention_days == 0 {
             bail!("privacy.retention_days must be >= 1");
         }
+        if self.privacy.crop_ttl_hours == 0 {
+            bail!("privacy.crop_ttl_hours must be >= 1");
+        }
         if !matches!(self.diff.algorithm.as_str(), "xor" | "absdiff") {
             bail!("diff.algorithm must be 'xor' or 'absdiff'");
         }
         if !matches!(
             self.privacy.retention_mode.as_str(),
-            "off" | "hash_only" | "cropped_diff" | "full_frame"
+            "off" | "hash_only" | "cropped_diff" | "full_frame" | "curated"
         ) {
             bail!("invalid privacy.retention_mode");
+        }
+        if !matches!(self.vector_store.adapter.as_str(), "local" | "http") {
+            bail!("vector_store.adapter must be 'local' or 'http'");
+        }
+        if self.vector_store.collection.trim().is_empty() {
+            bail!("vector_store.collection must not be empty");
+        }
+        if self.vector_store.enabled && self.vector_store.adapter == "http" {
+            let endpoint = self.vector_store.endpoint.trim();
+            if endpoint.is_empty() {
+                bail!("vector_store.endpoint must be set for the http adapter");
+            }
+            if !endpoint.starts_with("https://")
+                && !endpoint.starts_with("http://localhost")
+                && !endpoint.starts_with("http://127.0.0.1")
+                && !endpoint.starts_with("http://[::1]")
+            {
+                bail!("vector_store.endpoint must use https (http is allowed only for localhost)");
+            }
+        }
+        crate::daemon::cron::CronSchedule::parse(&self.summaries.hourly_cron)
+            .context("summaries.hourly_cron")?;
+        crate::daemon::cron::CronSchedule::parse(&self.summaries.daily_cron)
+            .context("summaries.daily_cron")?;
+        crate::daemon::cron::CronSchedule::parse(&self.summaries.weekly_cron)
+            .context("summaries.weekly_cron")?;
+        if self.summaries.max_runs == 0 {
+            bail!("summaries.max_runs must be >= 1");
+        }
+        if self.summaries.max_context_chars < 500 {
+            bail!("summaries.max_context_chars must be >= 500");
+        }
+        if self.memory.interval_secs == 0 {
+            bail!("memory.interval_secs must be >= 1");
+        }
+        if self.memory.lookback_days == 0 {
+            bail!("memory.lookback_days must be >= 1");
+        }
+        if !(0.0..=1.0).contains(&self.memory.min_confidence) {
+            bail!("memory.min_confidence must be between 0 and 1");
         }
         if !(0.0..=1.0).contains(&self.project_tracking.threshold) {
             bail!("project_tracking.threshold must be between 0 and 1");
@@ -628,6 +788,28 @@ impl Config {
         }
         if self.capture_descriptions.interval_secs == 0 {
             bail!("capture_descriptions.interval_secs must be >= 1");
+        }
+        if !matches!(
+            self.web_search.provider.as_str(),
+            "brave" | "tavily" | "custom"
+        ) {
+            bail!("web_search.provider must be 'brave', 'tavily' or 'custom'");
+        }
+        if self.web_search.max_results == 0 || self.web_search.max_results > 10 {
+            bail!("web_search.max_results must be between 1 and 10");
+        }
+        if self.web_search.enabled {
+            let endpoint = self.web_search.resolved_endpoint();
+            if endpoint.is_empty() {
+                bail!("web_search.endpoint must be set for the custom provider");
+            }
+            if !endpoint.starts_with("https://")
+                && !endpoint.starts_with("http://localhost")
+                && !endpoint.starts_with("http://127.0.0.1")
+                && !endpoint.starts_with("http://[::1]")
+            {
+                bail!("web_search endpoint must use https (http is allowed only for localhost)");
+            }
         }
         if self.mcp.enabled && self.mcp.allow_https_only {
             for server in &self.mcp.servers {

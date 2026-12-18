@@ -6,19 +6,19 @@
 //! by config, and returned as crop rectangles.
 
 use anyhow::{Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-use crate::config::DiffConfig;
+use crate::daemon::config::DiffConfig;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffAlgorithm {
     Xor,
     AbsDiff,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: u32,
     pub y: u32,
@@ -52,7 +52,7 @@ impl Rect {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffStats {
     pub algorithm: DiffAlgorithm,
     pub width: u32,
@@ -90,6 +90,31 @@ impl GrayImage {
             pixels,
         })
     }
+}
+
+/// Stats for an unchanged frame. Lets the capture loop skip gray conversion
+/// and pixel diffing when the screenshot bytes match the previous frame.
+pub fn no_change_stats(width: u32, height: u32, cfg: &DiffConfig) -> Result<DiffStats> {
+    if width == 0 || height == 0 {
+        bail!("frame dimensions must be non-zero");
+    }
+    let algorithm = match cfg.algorithm.as_str() {
+        "xor" => DiffAlgorithm::Xor,
+        "absdiff" => DiffAlgorithm::AbsDiff,
+        other => bail!("unknown diff algorithm '{other}'"),
+    };
+    Ok(DiffStats {
+        algorithm,
+        width,
+        height,
+        threshold: cfg.pixel_threshold,
+        changed_pixels: 0,
+        changed_ratio: 0.0,
+        components: 0,
+        is_idle: true,
+        regions: Vec::new(),
+        computed_at: crate::daemon::config::now_iso(),
+    })
 }
 
 /// Compute diff and CCL regions from two grayscale frames.
@@ -187,7 +212,7 @@ pub fn compute(
         components: if is_idle { 0 } else { regions.len() },
         is_idle,
         regions,
-        computed_at: crate::config::now_iso(),
+        computed_at: crate::daemon::config::now_iso(),
     })
 }
 
@@ -301,7 +326,7 @@ pub fn rgba_to_gray(rgba: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::DiffConfig;
+    use crate::daemon::config::DiffConfig;
 
     fn img(w: u32, h: u32, v: u8) -> GrayImage {
         GrayImage::new(w, h, vec![v; w as usize * h as usize]).unwrap()

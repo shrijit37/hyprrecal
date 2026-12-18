@@ -14,7 +14,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::config::Config;
+use crate::daemon::config::Config;
 
 pub const CAPTURE_DESCRIPTIONS_FILE: &str = "capture_descriptions.json";
 

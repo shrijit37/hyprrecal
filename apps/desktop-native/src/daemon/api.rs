@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::{env, time::Duration};
 use uuid::Uuid;
 
-use crate::{config::Config, store::SharedStore};
+use crate::daemon::{config::Config, store::SharedStore};
 
 /// Hard cap for every HTTP response body. Keeps a hostile endpoint from
 /// exhausting daemon memory.
@@ -54,7 +54,7 @@ impl ApiCallRecord {
             adapter: adapter.to_string(),
             endpoint_host: endpoint_host(endpoint),
             method: method.to_string(),
-            started_at: crate::config::now_iso(),
+            started_at: crate::daemon::config::now_iso(),
             completed_at: String::new(),
             duration_ms: 0,
             status: "pending".to_string(),
@@ -71,7 +71,7 @@ impl ApiCallRecord {
         started: std::time::Instant,
         result: &Result<(u16, usize, String)>,
     ) -> Self {
-        self.completed_at = crate::config::now_iso();
+        self.completed_at = crate::daemon::config::now_iso();
         self.duration_ms = started.elapsed().as_millis() as u64;
         match result {
             Ok((status, bytes, _)) => {
@@ -210,6 +210,14 @@ impl ApiAdapters {
 
     pub fn ocr_enabled(&self) -> bool {
         self.cfg.ocr.enabled
+    }
+
+    pub fn embeddings_enabled(&self) -> bool {
+        self.cfg.embeddings.enabled
+    }
+
+    pub fn vector_store_enabled(&self) -> bool {
+        self.cfg.vector_store.enabled
     }
 
     pub fn update_config(&mut self, cfg: Config) {
@@ -364,6 +372,19 @@ impl ApiAdapters {
     pub async fn vector_upsert(&self, id: &str, vector: &[f32], metadata: &Value) -> Result<()> {
         if !self.cfg.vector_store.enabled {
             bail!("vector store adapter disabled");
+        }
+        if self.cfg.vector_store.adapter == "local" {
+            let record = crate::daemon::vector::VectorRecord {
+                id: id.to_string(),
+                vector: vector.to_vec(),
+                metadata: metadata.clone(),
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
+            };
+            return crate::daemon::vector::upsert_local(
+                &crate::daemon::vector::store_path(&self.cfg),
+                &record,
+            )
+            .await;
         }
         let payload = serde_json::json!({
             "collection": self.cfg.vector_store.collection,
@@ -572,7 +593,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 
 /// Forward-only migrations, embedded so the packaged app carries them.
 /// Every migration must be idempotent: versions are recorded after running.
-const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../migrations/0001_runs.sql"))];
+const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../../migrations/0001_runs.sql"))];
 
 /// Plain PostgreSQL persistence adapter. Uses a configurable URI; logs each
 /// write to LevelDB through Store. Uses the `psql` client so the daemon has no

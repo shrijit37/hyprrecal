@@ -1,13 +1,19 @@
+use crate::daemon::{
+    activity::{self, ActivityTracker, ActivityWindow},
+    config::Config,
+    query::query_snapshot_state,
+};
 use anyhow::{Context, Result, bail};
-use chrono::Local;
-use hyprrecal_daemon::{config::Config, query::query_logs_tail};
+use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    fs,
     io::{Read, Write},
     os::unix::net::UnixStream,
-    path::Path,
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, UNIX_EPOCH},
 };
 
 const MAX_EVENTS: usize = 2_000;
@@ -23,6 +29,7 @@ pub struct UiSnapshot {
     pub config: Value,
     pub events: Vec<Value>,
     pub notice: Option<String>,
+    pub activity: ActivityWindow,
     pub dashboard: Value,
 }
 
@@ -31,19 +38,27 @@ struct LiveSnapshot {
     pid: i32,
     config: Config,
     events: Vec<Value>,
+    /// Older daemons do not send the pre-aggregated rolling window; the GUI
+    /// then derives one from the event tail.
+    #[serde(default)]
+    activity: Option<ActivityWindow>,
 }
 
 pub fn load_snapshot() -> Result<UiSnapshot> {
     let config_path = Config::default_path();
     let local_config = Config::load(&config_path).ok();
     let config = local_config.clone().unwrap_or_default();
-    let socket = hyprrecal_daemon::ipc::socket_path(&config);
+    let socket = crate::daemon::ipc::socket_path(&config);
     let limit = MAX_EVENTS;
 
     if socket.exists() {
         match fetch_live(&socket, limit) {
             Ok(live) => {
                 let pid = Some(live.pid).filter(|p| *p > 0);
+                let now_ms = Utc::now().timestamp_millis();
+                let activity = live
+                    .activity
+                    .unwrap_or_else(|| activity::from_events(&live.events, now_ms, true));
                 let dashboard = build_dashboard(&live.config, pid, &live.events, true);
                 return Ok(UiSnapshot {
                     generated_at: Local::now().to_rfc3339(),
@@ -52,12 +67,13 @@ pub fn load_snapshot() -> Result<UiSnapshot> {
                     config: redact_config(&live.config),
                     events: live.events,
                     notice: None,
+                    activity,
                     dashboard,
                 });
             }
             Err(_) => {
                 let pid = daemon_pid();
-                let (raw, available, source) = disk_events_raw(&config, limit);
+                let (raw, activity, available, source) = disk_data(&config, limit, pid.is_some());
                 let dashboard = build_dashboard(&config, pid, &raw, available);
                 return Ok(UiSnapshot {
                     generated_at: Local::now().to_rfc3339(),
@@ -68,6 +84,7 @@ pub fn load_snapshot() -> Result<UiSnapshot> {
                     notice: Some(
                         "The daemon socket is unavailable; showing the on-disk log tail.".into(),
                     ),
+                    activity,
                     dashboard,
                 });
             }
@@ -75,7 +92,7 @@ pub fn load_snapshot() -> Result<UiSnapshot> {
     }
 
     let pid = daemon_pid();
-    let (raw, available, source) = disk_events_raw(&config, limit);
+    let (raw, activity, available, source) = disk_data(&config, limit, pid.is_some());
     let dashboard = build_dashboard(&config, pid, &raw, available);
     Ok(UiSnapshot {
         generated_at: Local::now().to_rfc3339(),
@@ -84,6 +101,7 @@ pub fn load_snapshot() -> Result<UiSnapshot> {
         config: redact_config(&config),
         events: raw,
         notice: None,
+        activity,
         dashboard,
     })
 }
@@ -116,26 +134,106 @@ fn split_response(raw: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok((&raw[..at], &raw[at + marker.len()..]))
 }
 
-fn disk_events_raw(config: &Config, limit: usize) -> (Vec<Value>, bool, &'static str) {
-    let path = config.event_log_dir();
-    if !path.join("CURRENT").exists() {
-        return (Vec::new(), false, "log-file");
+type FileStamp = (String, u64, u128);
+
+struct DiskSnapshotCache {
+    path: PathBuf,
+    limit: usize,
+    fingerprint: Vec<FileStamp>,
+    events: Vec<Value>,
+    tracker: ActivityTracker,
+}
+
+/// One cached disk scan. While the daemon is stopped the LevelDB files do
+/// not change, so reopening the database every 5 seconds would only waste
+/// work (and each read leaks a block-cache cycle in rusty-leveldb-arc).
+static DISK_CACHE: Mutex<Option<DiskSnapshotCache>> = Mutex::new(None);
+
+fn log_fingerprint(path: &Path) -> Option<Vec<FileStamp>> {
+    let mut stamps = Vec::new();
+    for entry in fs::read_dir(path).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // LevelDB rotates its info log and touches LOCK on open; those files
+        // do not carry event data and would defeat the cache.
+        if matches!(name.as_ref(), "LOG" | "LOG.old" | "LOCK") {
+            continue;
+        }
+        let meta = entry.metadata().ok()?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos());
+        stamps.push((name.into_owned(), meta.len(), modified));
     }
-    // LevelDB allows one open handle per path; concurrent snapshot loads in
-    // the GUI must not race each other for the lock.
-    static READ_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = READ_LOCK
+    stamps.sort();
+    Some(stamps)
+}
+
+fn disk_data(
+    config: &Config,
+    limit: usize,
+    running_now: bool,
+) -> (Vec<Value>, ActivityWindow, bool, &'static str) {
+    let path = config.event_log_dir();
+    let now_ms = Utc::now().timestamp_millis();
+    if !path.join("CURRENT").exists() {
+        return (
+            Vec::new(),
+            activity::from_events(&[], now_ms, running_now),
+            false,
+            "log-file",
+        );
+    }
+    // LevelDB allows one open handle per path. Serializing GUI reads also
+    // protects the one-entry disk cache below.
+    let mut cache = DISK_CACHE
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    // A transient lock is normal while the daemon (or a previous query in
-    // this process) releases the database; retry briefly before giving up.
+    if cache
+        .as_ref()
+        .is_some_and(|entry| entry.path != path || entry.limit != limit)
+    {
+        *cache = None;
+    }
+    if let Some(fingerprint) = log_fingerprint(&path)
+        && let Some(entry) = cache.as_ref()
+        && entry.fingerprint == fingerprint
+    {
+        let mut tracker = entry.tracker.clone();
+        let activity = tracker.blocks(now_ms, running_now);
+        return (entry.events.clone(), activity, true, "log-file");
+    }
+    // A transient lock is normal while the daemon (or another reader)
+    // releases the database; retry briefly before giving up.
     for attempt in 0..6 {
-        match query_logs_tail(&path, None, limit) {
-            Ok(events) => return (events, true, "log-file"),
+        match query_snapshot_state(&path, limit, now_ms) {
+            Ok((events, tracker)) => {
+                let mut view = tracker.clone();
+                let activity = view.blocks(now_ms, running_now);
+                // Capture the post-open fingerprint: opening LevelDB may
+                // recover or rotate metadata before the cache is reused.
+                let fingerprint = log_fingerprint(&path).unwrap_or_default();
+                *cache = Some(DiskSnapshotCache {
+                    path: path.clone(),
+                    limit,
+                    fingerprint,
+                    events: events.clone(),
+                    tracker,
+                });
+                return (events, activity, true, "log-file");
+            }
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1))),
         }
     }
-    (Vec::new(), false, "log-file")
+    (
+        Vec::new(),
+        activity::from_events(&[], now_ms, running_now),
+        false,
+        "log-file",
+    )
 }
 
 fn daemon_pid() -> Option<i32> {
@@ -261,4 +359,142 @@ fn build_dashboard(
         "logAvailable": log_available,
         "notice": if pid.is_some() && !log_available { Some("Daemon socket unavailable; showing log tail.") } else { None },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn iso(ms: i64) -> String {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .unwrap()
+            .to_rfc3339()
+    }
+
+    fn info_log_fds(path: &Path) -> usize {
+        fs::read_dir("/proc/self/fd")
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter_map(|entry| fs::read_link(entry.path()).ok())
+                    .filter(|target| {
+                        target.parent() == Some(path)
+                            && target
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| name.starts_with("LOG"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn cached_disk_snapshot_reuses_unchanged_log_and_refreshes_when_it_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("hyprrecal-snapshot-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now().timestamp_millis();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let store = crate::daemon::store::Store::open(&dir).unwrap();
+            store.init().await.unwrap();
+            store
+                .append("daemon_start", now - 60_000, &serde_json::json!({"pid": 1}))
+                .await
+                .unwrap();
+            store
+                .append(
+                    "capture_run",
+                    now - 30_000,
+                    &serde_json::json!({
+                        "id": "run-1",
+                        "status": "changed",
+                        "started_at": iso(now - 30_000),
+                    }),
+                )
+                .await
+                .unwrap();
+            store.close().await.unwrap();
+        });
+        let mut config = Config::default();
+        config.daemon.db_path = Some(dir.clone());
+
+        let (events, activity, available, source) = disk_data(&config, 10, true);
+        assert!(available);
+        assert_eq!(source, "log-file");
+        assert_eq!(events.len(), 2);
+        assert_eq!(activity.totals.captures, 1);
+        assert_eq!(activity.totals.pending, 1);
+        // The fingerprint captured after opening must match the directory as
+        // it stands afterwards, otherwise every refresh would miss the cache.
+        {
+            let cache = DISK_CACHE.lock().unwrap();
+            let entry = cache.as_ref().expect("disk snapshot cached");
+            assert_eq!(entry.fingerprint, log_fingerprint(&dir).unwrap());
+        }
+
+        let fds = info_log_fds(&dir);
+        for _ in 0..4 {
+            let (cached, window, available, _) = disk_data(&config, 10, true);
+            assert!(available);
+            assert_eq!(cached.len(), 2);
+            assert_eq!(window.totals.captures, 1);
+        }
+        // Cache hits must not reopen LevelDB (each one-shot read leaks the
+        // crate's info-log descriptor through its block cache).
+        assert_eq!(
+            info_log_fds(&dir),
+            fds,
+            "cached disk reads must not open another LevelDB handle"
+        );
+
+        rt.block_on(async {
+            let store = crate::daemon::store::Store::open(&dir).unwrap();
+            store.init().await.unwrap();
+            store
+                .append(
+                    "capture_run",
+                    now - 20_000,
+                    &serde_json::json!({
+                        "id": "run-2",
+                        "status": "changed",
+                        "started_at": iso(now - 20_000),
+                    }),
+                )
+                .await
+                .unwrap();
+            store.close().await.unwrap();
+        });
+        let (events, activity, available, _) = disk_data(&config, 10, true);
+        assert!(available);
+        assert_eq!(events.len(), 3);
+        assert_eq!(activity.totals.captures, 2);
+        assert_eq!(activity.totals.pending, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fingerprint_ignores_leveldb_info_log_and_tracks_data_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "hyprrecal-snapshot-fingerprint-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+        fs::write(dir.join("000001.log"), b"a").unwrap();
+        let first = log_fingerprint(&dir).unwrap();
+
+        fs::write(dir.join("LOG"), b"info").unwrap();
+        fs::write(dir.join("LOG.old"), b"old").unwrap();
+        fs::write(dir.join("LOCK"), b"").unwrap();
+        assert_eq!(log_fingerprint(&dir).unwrap(), first);
+
+        std::thread::sleep(Duration::from_millis(2));
+        fs::write(dir.join("000001.log"), b"ab").unwrap();
+        assert_ne!(log_fingerprint(&dir).unwrap(), first);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

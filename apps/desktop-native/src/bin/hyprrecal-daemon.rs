@@ -1,7 +1,11 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use hyprrecal_daemon::{api::PostgresSink, config, query, run as daemon_run};
-use std::{io::Write, path::PathBuf};
+use hyprrecal_desktop_native::daemon::{api::PostgresSink, config, ipc, query, run as daemon_run};
+use std::{
+    io::{Read, Write},
+    path::PathBuf,
+    time::Duration,
+};
 use tracing::info;
 
 use config::Config;
@@ -35,6 +39,17 @@ enum Commands {
     GuiSchema,
     /// Print a default config document
     InitConfig,
+    /// Trigger a custom summary for the trailing N minutes in a running daemon
+    Summarize {
+        /// Length of the summary window in minutes (1-43200)
+        #[arg(long, default_value_t = 60)]
+        minutes: u32,
+        /// Short reason recorded in logs (no secrets)
+        #[arg(long, default_value = "custom")]
+        reason: String,
+    },
+    /// Run the stdio MCP server exposing capture memory tools
+    McpServer,
     /// Query recorded LevelDB events (time-backed, newest last)
     Query {
         #[arg(long)]
@@ -73,6 +88,17 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&Config::default())?);
             Ok(())
         }
+        Commands::Summarize { minutes, reason } => {
+            if !(1..=43_200).contains(&minutes) {
+                bail!("minutes must be between 1 and 43200");
+            }
+            if cfg.llm.endpoint.trim().is_empty() {
+                bail!("llm.endpoint is not configured; custom summaries need the LLM endpoint");
+            }
+            trigger_summary(&cfg, minutes, &reason)?;
+            Ok(())
+        }
+        Commands::McpServer => hyprrecal_desktop_native::daemon::mcp_server::run_stdio(&cfg),
         Commands::Query {
             from_ms,
             to_ms,
@@ -91,6 +117,7 @@ fn check(cfg: &Config, path: &std::path::Path) -> Result<()> {
     cfg.validate()?;
     println!("config: {}", path.display());
     println!("status: ok");
+    println!("capture mode: {}", cfg.capture.mode);
     println!("capture interval: {}s", cfg.capture.interval_secs);
     println!("diff algorithm: {}", cfg.diff.algorithm);
     println!("skip builtins: {}", cfg.privacy.use_builtin_skip_rules);
@@ -108,6 +135,51 @@ fn check(cfg: &Config, path: &std::path::Path) -> Result<()> {
         "gui settings fields: {}",
         config::GuiSettings::field_metadata().len()
     );
+    Ok(())
+}
+
+/// Send `POST /summary?minutes=N&reason=...` to a running daemon over its
+/// user-only Unix socket and print the accepted response.
+fn trigger_summary(cfg: &Config, minutes: u32, reason: &str) -> Result<()> {
+    use std::os::unix::net::UnixStream;
+    let path = ipc::socket_path(cfg);
+    let mut stream = UnixStream::connect(&path)
+        .with_context(|| format!("connecting to daemon IPC at {}", path.display()))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let encoded_reason = ipc::encode_query_component(reason);
+    let request = format!(
+        "POST /summary?minutes={minutes}&reason={encoded_reason} HTTP/1.1\r\nHost: hyprrecal\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        let read = stream.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        if raw.len().saturating_add(read) > 64 * 1024 {
+            bail!("daemon IPC response too large");
+        }
+        raw.extend_from_slice(&buf[..read]);
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_ref(), ""));
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        bail!(
+            "daemon rejected summary trigger (HTTP {status}): {}",
+            body.trim()
+        );
+    }
+    println!("{}", body.trim());
     Ok(())
 }
 

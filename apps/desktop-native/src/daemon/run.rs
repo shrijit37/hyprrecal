@@ -7,7 +7,7 @@ use std::{
 use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::{
+use crate::daemon::{
     config::Config,
     ipc,
     lock::EventLogLock,
@@ -49,11 +49,22 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
 
     let seed_since = chrono::Utc::now().timestamp_millis() - 86_400_000;
     let seed = if db_path.join("CURRENT").exists() {
-        query::query_logs_tail(&db_path, Some(seed_since), crate::store::TAIL_CAP)
+        query::query_logs_tail(&db_path, Some(seed_since), crate::daemon::store::TAIL_CAP)
             .unwrap_or_default()
     } else {
         Vec::new()
     };
+    // The activity bar needs the whole 24-hour window, not the bounded event
+    // tail. Fold the relevant records once before the store opens its handle.
+    let mut activity = crate::daemon::activity::ActivityTracker::new();
+    let window_start = chrono::Utc::now().timestamp_millis() - crate::daemon::activity::WINDOW_MS;
+    if db_path.join("CURRENT").exists() {
+        if let Err(e) = query::fold_activity(&db_path, Some(window_start), None, &mut activity) {
+            warn!(error = %e, "could not seed activity window");
+        } else {
+            activity.extend_active_to_window_start(window_start);
+        }
+    }
     let ipc_path = ipc::socket_path(&cfg);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -63,7 +74,7 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     let result = rt.block_on(async move {
         // Apply pending PostgreSQL migrations before writes start. Failure is
         // not fatal: the LevelDB log stays the source of truth.
-        let sink = crate::api::PostgresSink::new(&cfg);
+        let sink = crate::daemon::api::PostgresSink::new(&cfg);
         if sink.enabled() {
             match sink.migrate().await {
                 Ok(()) => info!("postgres schema ready"),
@@ -73,16 +84,22 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
         let store: SharedStore = Arc::new(Store::open(&db_path)?);
         store.init().await?;
         store.seed_tail(seed).await?;
+        store.seed_activity(activity).await;
         store.append_now("daemon_start", &serde_json::json!({
             "pid": std::process::id(),
             "config_path": config_path.display().to_string(),
             "version": env!("CARGO_PKG_VERSION"),
         })).await?;
 
-        let (ipc_listener, ipc_path) = ipc::bind(&ipc_path)?;
-        let ipc_task = tokio::spawn(ipc::serve(ipc_listener, store.clone(), Arc::new(cfg.clone())));
-
         let mut engine = pipeline::Pipeline::new(cfg.clone(), store.clone()).await?;
+        let job_commands = engine.job_commands();
+        let (ipc_listener, ipc_path) = ipc::bind(&ipc_path)?;
+        let ipc_task = tokio::spawn(ipc::serve(
+            ipc_listener,
+            store.clone(),
+            Arc::new(cfg.clone()),
+            Some(job_commands),
+        ));
         let mut reload_rx = install_reload_handler()?;
 
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -177,8 +194,9 @@ fn write_pid_file(data_dir: &Path) -> Result<()> {
 ///
 /// The pid file is mutable input and PIDs are recycled, so the target is
 /// pinned with a pidfd and verified before any signal is sent. Accepted
-/// targets are an external `hyprrecal-daemon` process, or this same process
-/// when it is the desktop app hosting the embedded daemon.
+/// targets are an external HyprRecal daemon process, or this same process
+/// when it hosts the embedded daemon. Self reloads are delivered in-process
+/// so no OS signal can hit the default action before the handler is installed.
 pub fn signal_reload(data_dir: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -219,10 +237,22 @@ pub fn signal_reload(data_dir: &Path) -> Result<()> {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        if !trusted_daemon_name(name, pid == std::process::id() as i32) {
+        let is_self = pid == std::process::id() as i32;
+        if !trusted_daemon_name(name, is_self) {
             // SAFETY: fd was returned by pidfd_open and has not been closed.
             unsafe { libc::close(fd) };
             bail!("pid {pid} ({name}) is not a HyprRecal daemon");
+        }
+        if is_self {
+            // SAFETY: fd was returned by pidfd_open and has not been closed.
+            unsafe { libc::close(fd) };
+            // Deliver directly to the reload subscribers in this process.
+            // Sending SIGUSR2 to ourselves before the handler is installed
+            // would terminate the app with the default signal action.
+            if notify_reload() {
+                return Ok(());
+            }
+            bail!("daemon is not running in this process");
         }
 
         // SAFETY: fd is an open pidfd and null siginfo requests default delivery.
@@ -247,14 +277,13 @@ pub fn signal_reload(data_dir: &Path) -> Result<()> {
 
 #[cfg(any(target_os = "linux", test))]
 fn trusted_daemon_name(name: &str, is_self: bool) -> bool {
-    if name == "hyprrecal-daemon" {
+    if is_self || name == "hyprrecal-daemon" {
         return true;
     }
-    is_self
-        && matches!(
-            name,
-            "HyprRecal" | "hyprrecal-desktop" | "hyprrecal-desktop-native"
-        )
+    matches!(
+        name,
+        "HyprRecal" | "hyprrecal-desktop" | "hyprrecal-desktop-native"
+    ) || name.starts_with("nsh-app-hyprrecal-")
 }
 
 /// Process-wide SIGUSR2 fan-out. The embedded app can call `run()` again
@@ -285,19 +314,36 @@ fn reload_hub() -> Result<&'static ReloadHub> {
     });
     std::thread::spawn(move || {
         for _ in signals.forever() {
-            let mut subscribers = hub
-                .subscribers
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            subscribers.retain(|tx| match tx.try_send(()) {
-                Ok(()) => true,
-                // Keep a full queue: the receiver is alive and will drain it.
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
-            });
+            notify_reload();
         }
     });
     Ok(hub)
+}
+
+/// Deliver a reload request to every active subscriber in this process.
+/// Returns false when no daemon run is listening.
+fn notify_reload() -> bool {
+    let Some(hub) = RELOAD_HUB.get() else {
+        return false;
+    };
+    let mut subscribers = hub
+        .subscribers
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let mut delivered = false;
+    subscribers.retain(|tx| match tx.try_send(()) {
+        Ok(()) => {
+            delivered = true;
+            true
+        }
+        // Keep a full queue: the receiver is alive and will drain it.
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            delivered = true;
+            true
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+    });
+    delivered
 }
 
 fn install_reload_handler() -> Result<tokio::sync::mpsc::Receiver<()>> {
@@ -326,11 +372,41 @@ mod tests {
     #[test]
     fn trusted_process_names_cover_external_and_embedded_binaries() {
         assert!(trusted_daemon_name("hyprrecal-daemon", false));
-        assert!(trusted_daemon_name("HyprRecal", true));
-        assert!(trusted_daemon_name("hyprrecal-desktop", true));
-        assert!(trusted_daemon_name("hyprrecal-desktop-native", true));
-        assert!(!trusted_daemon_name("HyprRecal", false));
-        assert!(!trusted_daemon_name("sleep", true));
+        assert!(trusted_daemon_name("HyprRecal", false));
+        assert!(trusted_daemon_name("hyprrecal-desktop", false));
+        assert!(trusted_daemon_name("hyprrecal-desktop-native", false));
+        assert!(trusted_daemon_name(
+            "nsh-app-hyprrecal-desktop-native-rust-linux",
+            false
+        ));
+        // The current process may have any binary name (for example an NSH
+        // development host binary).
+        assert!(trusted_daemon_name(
+            "nsh-app-hyprrecal-desktop-native-rust-linux",
+            true
+        ));
+        assert!(trusted_daemon_name("sleep", true));
+        assert!(!trusted_daemon_name("sleep", false));
+    }
+
+    #[test]
+    fn self_reload_notifies_the_embedded_daemon_without_os_signal() {
+        let dir = temp_dir("self-reload");
+        let mut rx = install_reload_handler().unwrap();
+        let pid_path = dir.join("daemon.pid");
+        std::fs::write(&pid_path, std::process::id().to_string()).unwrap();
+        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        signal_reload(&dir).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut got = false;
+        while std::time::Instant::now() < deadline && !got {
+            got = rx.try_recv().is_ok();
+            if !got {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(got, "embedded daemon did not receive the reload request");
     }
 
     #[test]

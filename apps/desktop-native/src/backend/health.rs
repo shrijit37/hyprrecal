@@ -1,6 +1,6 @@
+use crate::daemon::config::Config;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use hyprrecal_daemon::{config::Config, query::query_logs_tail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -11,7 +11,6 @@ use std::{
 };
 
 const RECENT_WINDOW_SEC: i64 = 2 * 60 * 60;
-const EVENT_LIMIT: usize = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,7 +47,7 @@ pub struct DaemonHealth {
 pub fn probe_daemon_running_with(config: &Config) -> Result<bool> {
     probe_daemon_running_at(
         &Config::data_dir(),
-        &hyprrecal_daemon::ipc::socket_path(config),
+        &crate::daemon::ipc::socket_path(config),
     )
 }
 
@@ -133,24 +132,18 @@ fn probe_daemon_running_at(data_dir: &Path, socket_path: &Path) -> Result<bool> 
 }
 
 pub fn load_health() -> Result<DaemonHealth> {
-    let config_path = Config::default_path();
-    let config = if config_path.exists() {
-        Config::load(&config_path).unwrap_or_default()
-    } else {
-        Config::default()
-    };
     let pid = daemon_pid();
     let running = pid.is_some();
     // When the daemon is live, its IPC snapshot is the only safe way to read
-    // the event tail (it owns the LevelDB lock). Fall back to the on-disk log
-    // when the socket is unavailable or the daemon is stopped.
+    // the event tail (it owns the LevelDB lock). A stopped daemon cannot write
+    // new events and compute_health ignores the list in that branch, so skip
+    // the disk read instead of contending with the snapshot's LevelDB pass.
     let events = if running {
-        match crate::backend::snapshot::load_snapshot() {
-            Ok(snapshot) => snapshot.events,
-            Err(_) => disk_events(&config),
-        }
+        crate::backend::snapshot::load_snapshot()
+            .map(|snapshot| snapshot.events)
+            .unwrap_or_default()
     } else {
-        disk_events(&config)
+        Vec::new()
     };
     Ok(compute_health(running, pid, &events))
 }
@@ -162,14 +155,6 @@ fn daemon_pid() -> Option<i32> {
         return None;
     }
     (unsafe { libc::kill(pid, 0) } == 0).then_some(pid)
-}
-
-fn disk_events(config: &Config) -> Vec<Value> {
-    let path = config.event_log_dir();
-    if !path.join("CURRENT").exists() {
-        return Vec::new();
-    }
-    query_logs_tail(&path, None, EVENT_LIMIT).unwrap_or_default()
 }
 
 fn event_kind(event: &Value) -> &str {

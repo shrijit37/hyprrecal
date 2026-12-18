@@ -4,7 +4,7 @@
 //! Results are typed and carry timestamps for time-backed records.
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
@@ -15,9 +15,9 @@ use std::{
 };
 use tracing::{debug, warn};
 
-use crate::config::{CompiledRule, Config};
+use crate::daemon::config::{CompiledRule, Config};
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FocusInfo {
     pub timestamp: String,
     pub address: String,
@@ -54,17 +54,25 @@ impl FocusInfo {
     }
 
     /// Bounds of the focused window when Hyprland reported usable geometry.
-    pub fn capture_region(&self) -> Option<crate::capture::CaptureRegion> {
+    pub fn capture_region(&self) -> Option<crate::daemon::capture::CaptureRegion> {
         if self.width <= 0 || self.height <= 0 {
             return None;
         }
-        Some(crate::capture::CaptureRegion {
+        Some(crate::daemon::capture::CaptureRegion {
             x: self.at_x,
             y: self.at_y,
             width: self.width,
             height: self.height,
         })
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowContext {
+    pub process: Option<String>,
+    pub browser_tab: Option<String>,
+    pub terminal_child: Option<String>,
+    pub terminal_cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -92,7 +100,7 @@ impl SkipDecision {
             reason: String::new(),
             rule_id: String::new(),
             phase,
-            evaluated_at: crate::config::now_iso(),
+            evaluated_at: crate::daemon::config::now_iso(),
         }
     }
 }
@@ -281,7 +289,7 @@ impl FocusInference {
                 reason: "fullscreen window".to_string(),
                 rule_id: "builtin-fullscreen".to_string(),
                 phase,
-                evaluated_at: crate::config::now_iso(),
+                evaluated_at: crate::daemon::config::now_iso(),
             };
         }
 
@@ -299,7 +307,7 @@ impl FocusInference {
                         reason: (*reason).to_string(),
                         rule_id: format!("builtin-{needle}"),
                         phase,
-                        evaluated_at: crate::config::now_iso(),
+                        evaluated_at: crate::daemon::config::now_iso(),
                     };
                 }
             }
@@ -312,7 +320,7 @@ impl FocusInference {
                     reason: format!("class pattern {}", pattern.as_str()),
                     rule_id: "class-pattern".to_string(),
                     phase,
-                    evaluated_at: crate::config::now_iso(),
+                    evaluated_at: crate::daemon::config::now_iso(),
                 };
             }
         }
@@ -323,7 +331,7 @@ impl FocusInference {
                     reason: format!("title pattern {}", pattern.as_str()),
                     rule_id: "title-pattern".to_string(),
                     phase,
-                    evaluated_at: crate::config::now_iso(),
+                    evaluated_at: crate::daemon::config::now_iso(),
                 };
             }
         }
@@ -348,7 +356,7 @@ impl FocusInference {
                     },
                     rule_id: rule.id.clone(),
                     phase,
-                    evaluated_at: crate::config::now_iso(),
+                    evaluated_at: crate::daemon::config::now_iso(),
                 };
             }
         }
@@ -475,7 +483,7 @@ pub fn socket_candidates(instance: &str) -> Result<Vec<PathBuf>> {
 /// Kept separate from IPC so it is unit-testable without Hyprland.
 pub fn parse_active_window(raw: &str) -> Result<FocusInfo> {
     let mut info = FocusInfo {
-        timestamp: crate::config::now_iso(),
+        timestamp: crate::daemon::config::now_iso(),
         ..Default::default()
     };
     let mut fields: HashMap<&str, String> = HashMap::new();
@@ -571,7 +579,100 @@ pub fn process_name(pid: i64) -> Option<String> {
         return None;
     }
     let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    Some(comm.trim().to_string())
+    let comm = comm.trim();
+    (!comm.is_empty()).then(|| comm.to_string())
+}
+
+/// Extra context for the focused window. This is best-effort metadata and
+/// never reads command-line arguments, which can contain secrets.
+pub fn window_context(focus: &FocusInfo) -> WindowContext {
+    let classes = format!("{} {}", focus.class, focus.initial_class).to_ascii_lowercase();
+    let browser = is_browser_class(&classes);
+    let terminal = is_terminal_class(&classes);
+    let mut context = WindowContext {
+        process: process_name(focus.pid),
+        browser_tab: browser
+            .then(|| browser_tab_from_title(&focus.title))
+            .flatten(),
+        ..Default::default()
+    };
+    if terminal && let Some((child, cwd)) = terminal_child_context(focus.pid) {
+        context.terminal_child = Some(child);
+        context.terminal_cwd = cwd;
+    }
+    context
+}
+
+fn is_browser_class(classes: &str) -> bool {
+    [
+        "firefox",
+        "chromium",
+        "chrome",
+        "brave",
+        "vivaldi",
+        "opera",
+        "librewolf",
+        "floorp",
+        "qutebrowser",
+        "epiphany",
+        "falkon",
+    ]
+    .iter()
+    .any(|token| classes.contains(token))
+}
+
+fn is_terminal_class(classes: &str) -> bool {
+    [
+        "kitty",
+        "alacritty",
+        "foot",
+        "wezterm",
+        "ghostty",
+        "konsole",
+        "xterm",
+        "terminator",
+        "tilix",
+        "urxvt",
+        "terminal",
+    ]
+    .iter()
+    .any(|token| classes.contains(token))
+}
+
+/// Extract the active tab title from a browser window title. Browsers put the
+/// page title first, followed by a separator and the browser name.
+fn browser_tab_from_title(title: &str) -> Option<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    for separator in [" — ", " - ", " | "] {
+        if let Some((tab, _)) = title.split_once(separator) {
+            let tab = tab.trim();
+            if !tab.is_empty() {
+                return Some(tab.to_string());
+            }
+        }
+    }
+    Some(title.to_string())
+}
+
+fn terminal_child_context(pid: i64) -> Option<(String, Option<String>)> {
+    if pid <= 0 {
+        return None;
+    }
+    let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
+    let child = children.split_whitespace().next()?;
+    let child_pid: i64 = child.parse().ok()?;
+    let comm = fs::read_to_string(format!("/proc/{child_pid}/comm"))
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())?;
+    let cwd = fs::read_link(format!("/proc/{child_pid}/cwd"))
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+        .filter(|path| !path.is_empty());
+    Some((comm, cwd))
 }
 
 #[cfg(test)]

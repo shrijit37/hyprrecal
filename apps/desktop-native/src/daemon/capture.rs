@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::{io::Cursor, process::Stdio, time::Duration};
 use tokio::{process::Command, time::timeout};
 
-use crate::config::Config;
+use crate::daemon::config::Config;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CaptureResult {
@@ -131,7 +131,7 @@ pub fn decode_png(bytes: &[u8], backend: &str) -> Result<CaptureResult> {
     hasher.update(bytes);
     let hash = hex_encode(hasher.finalize().as_slice());
     Ok(CaptureResult {
-        timestamp: crate::config::now_iso(),
+        timestamp: crate::daemon::config::now_iso(),
         width,
         height,
         rgba,
