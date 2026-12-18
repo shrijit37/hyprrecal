@@ -62,7 +62,7 @@ pub fn load_notes() -> Result<Vec<Note>> {
 
 pub fn upsert_note(mut note: Note) -> Result<Note> {
     let _guard = lock();
-    let mut notes = load_notes_unlocked().unwrap_or_default();
+    let mut notes = load_notes_unlocked()?;
     let now = chrono::Utc::now().to_rfc3339();
     if note.id.trim().is_empty() {
         note.id = format!("note_{}", chrono::Utc::now().timestamp_millis());
@@ -139,7 +139,7 @@ pub fn update_note(
 
 pub fn delete_note(id: &str) -> Result<()> {
     let _guard = lock();
-    let mut notes = load_notes_unlocked().unwrap_or_default();
+    let mut notes = load_notes_unlocked()?;
     notes.retain(|n| n.id != id);
     save_notes_unlocked(&notes)?;
     Ok(())
@@ -210,6 +210,29 @@ mod tests {
             let notes = load_notes().unwrap();
             assert_eq!(notes[0].title, "v2");
             assert_eq!(notes[0].version, 2);
+        });
+    }
+
+    #[test]
+    fn corrupt_notes_file_is_never_overwritten() {
+        with_data_dir("corrupt", || {
+            let path = notes_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{not valid json").unwrap();
+
+            let error = upsert_note(new_note("n1")).unwrap_err().to_string();
+            assert!(error.contains("invalid notes.json"), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
+
+            let error = delete_note("n1").unwrap_err().to_string();
+            assert!(error.contains("invalid notes.json"), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
+
+            let error = update_note("n1", 1, Some("v2"), None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid notes.json"), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
         });
     }
 
