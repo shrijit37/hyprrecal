@@ -6,12 +6,12 @@
 //! preserves insertion order for identical timestamps.
 
 use anyhow::{Context, Result};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use serde_json::Value;
 use std::{collections::VecDeque, path::Path, sync::Arc};
 use tokio::sync::Mutex;
 
-use rusty_leveldb_arc::{AsyncDB, Options};
+use rusty_leveldb_arc::{DB, LdbIterator, Options};
 
 pub const LOG_PREFIX: &str = "log/";
 pub const META_PREFIX: &str = "meta/";
@@ -20,13 +20,16 @@ pub const META_PREFIX: &str = "meta/";
 /// purpose: this is a read cache, not a second source of truth.
 pub const TAIL_CAP: usize = 2_000;
 
+/// Bound on keys removed per prune batch so retention cleanup keeps memory flat.
+const PRUNE_BATCH_KEYS: usize = 10_000;
+
 pub type SharedStore = Arc<Store>;
 
 pub struct Store {
-    db: Mutex<AsyncDB>,
+    db: Mutex<DB>,
     sequence: Mutex<u64>,
-    /// Newest-last copy of the most recent log envelopes. AsyncDB cannot
-    /// iterate, so the daemon serves live GUI queries from this bounded tail.
+    /// Newest-last copy of the most recent log envelopes. The daemon serves
+    /// live GUI queries from this bounded tail without reopening the log.
     tail: Mutex<VecDeque<Value>>,
 }
 
@@ -47,12 +50,11 @@ impl Store {
             block_size: 4 << 10,
             ..Default::default()
         };
-        let db = AsyncDB::new(path, opts)
+        let db = DB::open(path, opts)
             .with_context(|| format!("opening LevelDB at {}", path.display()))?;
-        let seq = Self::current_sequence(&db)?;
         Ok(Self {
             db: Mutex::new(db),
-            sequence: Mutex::new(seq),
+            sequence: Mutex::new(0),
             tail: Mutex::new(VecDeque::with_capacity(TAIL_CAP)),
         })
     }
@@ -78,20 +80,9 @@ impl Store {
         tail.iter().skip(skip).cloned().collect()
     }
 
-    fn current_sequence(db: &AsyncDB) -> Result<u64> {
-        // AsyncDB has no iteration; sequence survives restarts via meta key.
-        // Read is done synchronously on next init() call; here we start at 0
-        // and let init() load the persisted value.
-        let _ = db;
-        Ok(0)
-    }
-
     pub async fn init(&self) -> Result<()> {
-        let db = self.db.lock().await;
-        if let Some(bytes) = db
-            .get(format!("{META_PREFIX}sequence").into_bytes())
-            .await?
-        {
+        let mut db = self.db.lock().await;
+        if let Some(bytes) = db.get(format!("{META_PREFIX}sequence").as_bytes()) {
             let s = String::from_utf8_lossy(&bytes);
             let value: u64 = s
                 .parse()
@@ -117,19 +108,20 @@ impl Store {
         let seq = self.next_seq().await;
         let envelope = LogEnvelope {
             seq,
-            timestamp: crate::config::now_iso(),
+            timestamp: chrono::DateTime::from_timestamp_millis(timestamp_ms)
+                .map(|at| at.to_rfc3339())
+                .unwrap_or_else(crate::config::now_iso),
             event_type: event_type.to_string(),
             payload,
         };
         let key = format!("{LOG_PREFIX}{timestamp_ms:020}/{seq:020}/{event_type}");
         let envelope_value = serde_json::to_value(&envelope)?;
         let value = serde_json::to_vec(&envelope_value)?;
-        self.db
-            .lock()
-            .await
-            .put(key.into_bytes(), value)
-            .await
-            .with_context(|| format!("appending log event {event_type}"))?;
+        {
+            let mut db = self.db.lock().await;
+            db.put(key.as_bytes(), &value)
+                .with_context(|| format!("appending log event {event_type}"))?;
+        }
         // Persist sequence lazily via meta; cheap enough at one write/sec.
         if seq % 64 == 0 {
             self.persist_sequence().await?;
@@ -150,70 +142,75 @@ impl Store {
 
     async fn persist_sequence(&self) -> Result<()> {
         let seq = *self.sequence.lock().await;
-        self.db
-            .lock()
-            .await
-            .put(
-                format!("{META_PREFIX}sequence").into_bytes(),
-                seq.to_string().into_bytes(),
-            )
-            .await?;
+        let mut db = self.db.lock().await;
+        db.put(
+            format!("{META_PREFIX}sequence").as_bytes(),
+            seq.to_string().as_bytes(),
+        )?;
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub async fn put_meta<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
-        let bytes = serde_json::to_vec(value)?;
-        self.db
-            .lock()
-            .await
-            .put(format!("{META_PREFIX}{key}").into_bytes(), bytes)
-            .await?;
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub async fn get_meta<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        let bytes = self
-            .db
-            .lock()
-            .await
-            .get(format!("{META_PREFIX}{key}").into_bytes())
-            .await?;
-        match bytes {
-            Some(b) => Ok(Some(serde_json::from_slice(&b)?)),
-            None => Ok(None),
+    /// Delete log records older than `cutoff_ms`. Returns how many were
+    /// removed; meta keys are kept and expired events are also evicted from
+    /// the in-memory tail so live snapshots match the log. Work is batched so
+    /// even a large backlog uses bounded memory.
+    pub async fn prune_before(&self, cutoff_ms: i64) -> Result<usize> {
+        let cutoff_key = format!("{LOG_PREFIX}{cutoff_ms:020}");
+        let mut db = self.db.lock().await;
+        let mut deleted = 0;
+        loop {
+            let batch = {
+                let mut iter = db.new_iter()?;
+                let mut keys = Vec::new();
+                while let Some((key, _)) = iter.next() {
+                    if !key.starts_with(LOG_PREFIX.as_bytes()) {
+                        continue;
+                    }
+                    if key.as_slice() >= cutoff_key.as_bytes() {
+                        break;
+                    }
+                    keys.push(key);
+                    if keys.len() >= PRUNE_BATCH_KEYS {
+                        break;
+                    }
+                }
+                keys
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let count = batch.len();
+            for key in batch {
+                db.delete(&key)?;
+            }
+            deleted += count;
+            if count < PRUNE_BATCH_KEYS {
+                break;
+            }
         }
-    }
-
-    #[allow(dead_code)]
-    pub async fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        let bytes = self.db.lock().await.get(key.as_bytes().to_vec()).await?;
-        match bytes {
-            Some(b) => Ok(Some(serde_json::from_slice(&b)?)),
-            None => Ok(None),
+        if deleted > 0 {
+            db.flush()?;
+            let mut tail = self.tail.lock().await;
+            tail.retain(|event| {
+                event
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+                    .is_none_or(|at| at.timestamp_millis() >= cutoff_ms)
+            });
         }
-    }
-
-    #[allow(dead_code)]
-    pub async fn put_raw(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.db
-            .lock()
-            .await
-            .put(key.as_bytes().to_vec(), value.to_vec())
-            .await?;
-        Ok(())
+        Ok(deleted)
     }
 
     pub async fn flush(&self) -> Result<()> {
         self.persist_sequence().await?;
-        self.db.lock().await.flush().await?;
+        self.db.lock().await.flush()?;
         Ok(())
     }
 
     pub async fn close(&self) -> Result<()> {
         self.flush().await?;
-        self.db.lock().await.close().await?;
+        self.db.lock().await.close()?;
         Ok(())
     }
 }

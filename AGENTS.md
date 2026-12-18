@@ -4,7 +4,11 @@
 
 Hyprland-first, local-first screen memory and work copilot.
 
-This project is a lightweight alternative to Pieces OS optimized for Hyprland. A background daemon observes the focused window, captures screenshots at a configurable interval, detects visual changes, extracts text, stores time-backed records, and exposes an LLM-powered copilot through a Tauri desktop app.
+This project is a lightweight alternative to Pieces OS optimized for Hyprland.
+The Rust daemon observes the focused Hyprland window, captures screenshots at a
+configurable interval, detects visual changes, stores time-backed records, and
+runs optional OCR / embedding / LLM / MCP jobs. A Rust-native desktop app
+(Native Shell) embeds the daemon and exposes the data through native UI.
 
 Core product intent:
 
@@ -18,205 +22,259 @@ Core product intent:
 
 ## Non-negotiables
 
-- Keep daemon and GUI ultra lightweight. Prefer event-driven code over polling; avoid busy loops and unnecessary allocations/copies.
-- Hyprland first. Use native Hyprland interfaces where possible and degrade gracefully elsewhere.
-- Local-first where practical. Network calls must be explicit, bounded, retryable, and never block the capture loop.
-- All recorded data must be rich and time backed. Every observation, derivation, and job output has explicit timestamps and provenance.
-- Never store full screenshots permanently unless the user explicitly enables it. Store cropped diffs plus metadata by default.
-- Respect skip lists and privacy rules. Never infer, upload, OCR, embed, or summarize skipped windows.
-- Secrets (API keys, database URIs, tokens) come from environment variables or OS keyring, never source files or logs.
-- Prefer boring, explicit code: small modules, clear invariants, typed boundaries, no hidden global state.
-- Do not silently narrow scope. If something is not implemented, leave a concrete TODO in code and mention it in the final response.
+- Keep daemon and GUI ultra lightweight. Prefer event-driven code over polling;
+  avoid busy loops and unnecessary allocations/copies.
+- Hyprland first. Use native Hyprland interfaces where possible and degrade
+  gracefully elsewhere.
+- Local-first where practical. Network calls must be explicit, bounded,
+  retryable, and never block the capture loop.
+- All recorded data must be rich and time backed. Every observation,
+  derivation, and job output has explicit timestamps and provenance.
+- Never store full screenshots permanently unless the user explicitly enables
+  it (`privacy.retention_mode = "full_frame"`). The default is cropped diffs
+  plus metadata.
+- Respect skip lists and privacy rules. Never infer, upload, OCR, embed, or
+  summarize skipped windows.
+- Secrets (API keys, database URIs, tokens) come from environment variables,
+  never source files, config logs, or exported snapshots.
+- Prefer boring, explicit code: small modules, clear invariants, typed
+  boundaries, no hidden global state.
+- Remove unused code and dependencies instead of hiding them with
+  `#[allow(dead_code)]`. Do not silently narrow scope; if something is not
+  implemented, leave a concrete TODO in code and mention it in the final reply.
 
-## Architecture
+## Repository layout
 
-Expected top-level layout; create missing directories only when the relevant code is added.
+There is no root Cargo workspace. Each crate is built separately; the desktop
+app depends on the daemon crate by path and links it into one binary.
 
 ```text
+daemon/
+  Cargo.toml, src/       Rust daemon library + `hyprrecal-daemon` CLI binary
+  migrations/            Forward-only SQL migrations ({{schema}}.runs)
+  tests/integration.rs   Daemon integration tests
 apps/
-  desktop/          Tauri app: Rust shell + React/TypeScript UI (shadcn only)
-daemon/             Rust background service: capture, focus inference, diff, scheduling
-core/               Shared domain types, config schema, hashing, time utilities
-ocr/                OCR client abstraction and endpoint implementation
-embeddings/         Cloud embedding API client
-storage/            PostgreSQL persistence, migrations, vector-store adapter
-jobs/               LLM jobs: project tracking, hourly/daily summaries
-mcp/                Custom HTTPS MCP client support
-docs/               Architecture, setup, privacy, configuration reference
+  desktop-native/        Primary app: Rust-native NSH GUI, single binary
+                         (includes embedded daemon; its own [workspace])
+  desktop/               Legacy Tauri + React GUI (reference only, do not
+                         extend for new features; may contain user work)
+scripts/
+  dev.sh                 Run daemon alone in the background
+  start.sh               Run native GUI + embedded daemon in dev
+  package.sh             Build one installable package via `nsh package`
+  install.sh             Install/uninstall packaged binary + desktop entry
+.github/workflows/ci.yml Lint/test jobs for daemon and desktop-native
 ```
 
-Prefer a single Rust workspace for daemon and Tauri shell. Keep shared logic in `core/` so GUI and daemon do not duplicate domain rules.
+There is no separate `core/`, `ocr/`, `embeddings/`, `storage/`, `jobs/`,
+`mcp/`, or `docs/` tree. Shared domain rules live in `daemon/src/` (used by
+both daemon and desktop app). Keep documentation in the READMEs unless a
+dedicated `docs/` directory is introduced.
 
 ## Data flow
 
-1. Focus inference: daemon reads Hyprland focused-window state through the IPC socket, including app class/title, workspace, monitor, and timestamps.
-2. Skip validation: configurable allow/skip rules decide whether the window may be captured, OCR'd, embedded, and summarized.
-3. Capture: take one screenshot per configurable interval (default 90 seconds).
-4. Change detection: compare with previous frame using pixel-wise XOR/absolute difference, then connected component labeling to compute the cropped changed region.
-5. No-op handling: when there is no meaningful diff, record an idle observation with timestamps and do not OCR/embed.
-6. OCR: send only the cropped diff to the configured OCR inference endpoint.
-7. Embeddings: send OCR text and structured context to the configured cloud embedding API.
-8. Vector store: write embeddings and metadata to a highly accurate cloud vector store.
-9. Persistence: record the entire run in PostgreSQL using a configurable database URI.
-10. LLM jobs: use stored, time-backed context for project inference and summaries.
-11. Copilot: expose query, `read_note`, and `update_note` tools to the chat UI, with optional custom HTTPS MCP servers.
+1. Focus inference: `daemon/src/focus.rs` reads Hyprland's `activewindow` over
+   its IPC socket and parses app class/title, workspace, monitor, pid,
+   fullscreen, and geometry (`at`, `size`). When no window is focused it emits
+   no focused observation; when the socket is unavailable it fails closed
+   unless `privacy.require_focus` is disabled.
+2. Skip validation: built-in categories plus configurable class/title/workspace
+   skip and allow rules decide separately whether capture, OCR, embedding, and
+   LLM context are allowed. Skips are evaluated before capture and again before
+   network operations. Skipped observations are logged without frame content.
+3. Capture: `daemon/src/capture.rs` runs the configured screenshot command
+   (default `grim -t png -`) once per interval (default 90 s). When
+   `capture.capture_focused_window` is enabled and the compositor reported
+   usable geometry, `grim` gets `-g "x,y wxh"`; missing/malformed geometry
+   skips the run (fail closed) and other screenshot commands fall back to
+   their configured behavior. Idle frames debounce the next capture by
+   `capture.idle_debounce_secs`.
+4. Change detection: convert the PNG to grayscale when configured, compare
+   with the previous frame using pixel-wise XOR or absolute difference, apply
+   the pixel threshold, and run connected component labeling with padding and
+   bounds to produce cropped changed regions. Each region is cropped to a PNG
+   with stored hash and byte size.
+5. No-op handling: when the changed ratio is below the idle threshold, record
+   an idle observation (`idle` + `diff_result` with `is_idle = true`) and skip
+   OCR/embedding.
+6. Persistence: every record is appended to the LevelDB event log with a
+   timestamped key. Capture runs are also written to PostgreSQL when a database
+   URI is configured.
+7. Async worker: OCR, embeddings, vector-store upserts, and PostgreSQL writes
+   run on a separate worker task fed by a bounded channel so the capture loop
+   never waits on network or database calls. A full queue drops work explicitly
+   and logs `work_dropped`.
+8. Jobs: `daemon/src/jobs.rs` schedules project inference, hourly/daily
+   summaries, AI capture descriptions, and hourly retention cleanup, recording
+   job output events. LLM jobs are disabled until endpoints are configured.
+9. Desktop reads: `daemon/src/ipc.rs` serves a read-only `/snapshot` over a
+   user-only Unix socket with a bounded recent-event tail; the GUI also reloads
+   config and reads local notes/crops directly. The desktop app starts an
+   embedded daemon when no external daemon is running.
+10. Copilot: `apps/desktop-native/src/backend/chat.rs` runs a bounded tool loop
+    with `vector_query`, `read_note`, and `update_note`, plus allow-listed
+    HTTPS MCP tools from `daemon/src/mcp.rs`. Tool calls, results, sources, and
+    errors are rendered as structured UI.
 
 ## Configuration
 
-Store configuration in a typed schema; support environment overrides for secrets.
+Config lives in one typed JSON document:
+`~/.config/hyprrecal/config.json` (override with `HYPRRECAL_CONFIG`).
+`apps/desktop-native` Settings edits this file, validates through
+`Config::validate`, redacts secret values, preserves the stored database URI
+unless replaced, and asks a running daemon to reload via SIGUSR2
+(`hyprrecal-daemon reload-config`). Invalid reloads are rejected while the
+previous config stays active.
 
-Required/expected settings:
+Key settings (nested `config.json` groups; see `daemon/src/config.rs`):
 
-- `DATABASE_URL`: PostgreSQL connection URI (required for persistent mode).
-- `CAPTURE_INTERVAL_SECS`: default `90`.
-- `SCREENSHOT_PATH`, `DIFF_STORAGE_PATH`: storage locations; prefer user data dirs.
-- `SKIP_RULES`, `ALLOW_RULES`: ordered rules based on app class, title regex, workspace, and capture/OCR/embed flags.
-- Skip by default for video players, games, fullscreen apps, password managers, terminal secret-like titles, and browser windows whose title indicates private/incognito mode.
-- `PROJECT_THRESHOLD`: user-tunable confidence threshold for accepting an inferred project.
-- `OCR_ENDPOINT`, `OCR_API_KEY_ENV`, `OCR_TIMEOUT_MS`.
-- `EMBEDDING_ENDPOINT`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY_ENV`, `EMBEDDING_DIMENSIONS`.
-- `VECTOR_STORE_ENDPOINT`, `VECTOR_STORE_API_KEY_ENV`, `VECTOR_STORE_COLLECTION`.
-- `LLM_ENDPOINT`, `LLM_MODEL`, `LLM_API_KEY_ENV`.
-- `MCP_SERVERS`: optional list of HTTPS MCP servers with URL and auth configuration.
-- `IDLE_THRESHOLD`: pixel change threshold below which a frame is idle.
-- `MAX_DIFF_REGIONS`, `MAX_OCR_BYTES`: bounds to prevent runaway cost/memory.
+- `daemon`: Hyprland instance, optional `sock_path` / `db_path`, log level/json.
+- `capture`: `interval_secs` (default 90), `timeout_ms`,
+  `screenshot_command` (default `grim -t png -`),
+  `capture_focused_window`, `enforce_skip_list`, `idle_debounce_secs`.
+- `privacy`: `retention_mode` (`off`, `hash_only`, `cropped_diff` default,
+  `full_frame`), `require_focus`, `use_builtin_skip_rules`, `skip_fullscreen`,
+  title/class patterns, extra skip/allow rules, `retention_days` (default 30),
+  `max_cropped_regions` (16), `max_cropped_bytes` (8 MiB).
+- `diff`: `algorithm` (`absdiff` or `xor`), `pixel_threshold`,
+  `min_component_pixels`, `region_padding`, `idle_changed_ratio`, `grayscale`.
+- `ocr`, `embeddings`, `vector_store`: `enabled`, `endpoint`, `api_key_env`,
+  model/collection settings, timeouts, bounded retries.
+- `database`: PostgreSQL `uri` (or env override, default env var
+  `DATABASE_URL`), schema, pool size, connect timeout.
+- `llm`: endpoint, `api_key_env`, model, timeout, retries, max tokens,
+  temperature.
+- `project_tracking`, `summaries`, `capture_descriptions`: enable flags,
+  thresholds, schedules, predefined project rules.
+- `chat`: enabled, top_k, context limit, allowed local/MCP tools.
+- `mcp`: optional HTTPS-only servers with env var names for API keys.
+- `gui_settings`: editor/UI preferences and quick capture presets.
 
-Validate config at startup with actionable errors. Never log secret values.
+Environment overrides:
 
-## Domain model
+- `HYPRRECAL_CONFIG`: config path.
+- `HYPRRECAL_DATA_DIR`: data directory (default `~/.local/share/hyprrecal`).
+- `HYPRRECAL_HYPR_SOCKET`: explicit Hyprland IPC socket override.
+- `DATABASE_URL`: overrides database URI.
+- API key env names configured per service (`HYPRRECAL_OCR_API_KEY`,
+  `HYPRRECAL_EMBEDDING_API_KEY`, `HYPRRECAL_VECTOR_API_KEY`,
+  `HYPRRECAL_LLM_API_KEY` by default, plus each MCP server's key env).
 
-All timestamps use UTC with millisecond precision. Store local timezone offset separately for human-readable summaries.
-
-Minimum entities:
-
-- `capture_run`: id, started_at, completed_at, duration_ms, trigger, status, error.
-- `focus_observation`: id, timestamp, app_class, app_title, workspace_id, monitor_id, pid, is_fullscreen, is_skipped, skip_reason.
-- `frame`: id, capture_run_id, timestamp, width, height, previous_frame_id, hash, storage_ref, retained.
-- `diff_result`: id, capture_run_id, timestamp, algorithm, threshold, changed_pixel_count, changed_ratio, regions (JSONB), cropped_ref, is_idle.
-- `ocr_result`: id, capture_run_id, timestamp, text, language, confidence, latency_ms, endpoint_version.
-- `embedding`: id, capture_run_id, timestamp, model, dimensions, vector_store_id, latency_ms.
-- `project`: id, name, slug, confidence_threshold, created_at, updated_at, rules (JSONB).
-- `project_inference`: id, timestamp, project_id, confidence, reason, evidence_refs.
-- `summary`: id, period (hourly/daily), project_id, starts_at, ends_at, content, model, prompt_version, token_usage.
-- `note`: id, title, content, project_id, created_at, updated_at, version, source.
-- `mcp_server`: id, name, url, enabled, auth_ref, last_seen_at.
-- `job_run`: id, kind, status, started_at, completed_at, error, retry_count.
-
-Use append-only records for observations; corrections create new rows/versions rather than mutating history. Include `schema_version` where forward migration matters.
-
-## Skip list behavior
+Validate config at startup with actionable errors. Never log or export secret
+values.
 
 Skip rules are evaluated before capture and again before network operations.
 
 Default skip categories:
 
 - Video players: mpv, vlc, totem, celluloid, steam games, lutris/Wine games.
-- Games: any fullscreen game-like app, Steam overlay/game sessions, emulators.
-- Privacy-sensitive: password managers, 1Password, Bitwarden, KeePass, incognito/private browsing windows, secret managers.
-- User-defined: app class/title regex, workspace, monitor, time window.
+- Games: games, Steam overlay/game sessions, emulators, and fullscreen windows
+  when `skip_fullscreen` is enabled.
+- Privacy-sensitive: password managers, 1Password, Bitwarden, KeePass,
+  secret managers, terminals with secret-like titles, and browser windows whose
+  title indicates incognito/private mode.
+- User-defined: class/title regex, workspace, and per-rule flags that may
+  independently disable capture, OCR, embedding, and LLM context.
 
-A skip rule may independently disable capture, OCR, embedding, and LLM context. Record skipped focus observations with reason, but never record frame content for skipped windows.
+## Storage and retention
 
-## Image diff pipeline
+Data directory contains:
 
-- Convert frames to a stable grayscale/normalized representation for diffing.
-- Compute pixel-wise XOR or absolute difference (configurable) against the previous retained frame.
-- Apply threshold and ignore small speckles to avoid cursor/noise churn.
-- Run connected component labeling on the binary diff mask.
-- Merge/expand components into bounded rectangles with padding; cap number and size of regions.
-- Crop only changed regions and encrypt/encode them before upload/storage according to privacy config.
-- If no meaningful diff: record `is_idle = true` with timestamps and skip OCR/embedding.
+- `leveldb/`: append-only event log keyed
+  `log/<utc-ms>/<seq>/<event_type>` plus `meta/sequence`. Event types include
+  `daemon_start`, `daemon_stop`, `daemon_error`, `focus_observation`,
+  `focus_unavailable`, `capture_skipped`, `frame`, `diff_result`, `idle`,
+  `capture_run`, `work_dropped`, `ocr_result`, `embedding`, `project_inference`,
+  `summary`, `capture_description`, `retention_prune`, and `*_error` records.
+- `ipc.sock` and `daemon.pid`: local daemon IPC and pid.
+- `crops/<run_id>/NNN.png`: cropped changed regions in `cropped_diff` and
+  `full_frame` modes.
+- `frames/<run_id>.png`: full screenshots only in explicit `full_frame` mode.
+- `notes.json`: GUI notes; `capture_descriptions.json`: editable capture
+  descriptions.
 
-Correctness requirements:
-
-- Deterministic region ordering.
-- Stable hashes for frames and crops.
-- Bounded memory: streaming/limited decoding; never load unbounded screenshots into memory.
-- Do not keep full screenshots longer than needed for the next comparison.
-
-## OCR and embeddings
-
-- OCR endpoint accepts cropped diff images only and returns text, confidence, language, and timing.
-- Embedding API receives OCR text plus structured context (timestamp, app, project hint, workspace).
-- Cloud vector store upserts embeddings with metadata filters for time range, project, app, workspace, and source type.
-- All network clients have timeouts, bounded retries with backoff, bounded payloads, and structured error logging.
-- Never block capture on OCR/embedding/network calls; queue work with backpressure and drop or fail explicitly when full.
+Retention cleanup runs hourly (and on startup): events older than
+`privacy.retention_days` are deleted from LevelDB in bounded batches, along with
+expired crop directories and full-frame files. Artifacts carry capture-run
+timestamp sidecars (`.captured_at` / `<frame>.captured_at`) and expire by that
+recorded time rather than filesystem mtime; legacy artifacts without sidecars
+fall back to mtime. `off` and `hash_only` store no
+image files; metadata and hashes are still time-backed.
 
 ## PostgreSQL and migrations
 
-- Use a configurable PostgreSQL URI from `DATABASE_URL`/config; support SSL settings.
-- Keep schema changes in forward-only SQL migrations.
-- Use parameterized queries only.
-- Index by time, project, app class, and capture_run_id.
-- Use JSONB for regions/rules/evidence, but keep queryable fields as real columns.
-- Retention policies must be configurable and default to privacy-preserving limits.
+- Forward-only SQL migrations live in `daemon/migrations/`; apply with
+  `hyprrecal-daemon migrate-db` or automatically at daemon startup when the
+  database is configured.
+- Use parameterized queries only; JSONB for structured evidence, real columns
+  for queryable fields, indexes by time/status.
+- Database failures must not block capture; LevelDB stays the local source of
+  truth and errors are logged as events.
+- Never put database credentials in arguments, logs, or source files.
 
-## LLM jobs
+## LLM jobs, chat, and MCP
 
-Jobs are scheduled, idempotent, and recorded in `job_run`.
+- Jobs are scheduled, bounded, and recorded as timestamped events with model
+  and evidence context. Project inference persists confidence and acceptance
+  against `project_tracking.threshold`; it does not silently create or rename
+  projects. Hourly/daily summaries aggregate time-backed evidence.
+- Chat uses a bounded number of tool rounds. Local tools (`vector_query`,
+  `read_note`, `update_note`) are validated; MCP tools must be HTTPS (or
+  explicitly disabled https-only mode for local testing only when `mcp.allow_https_only = false`),
+  match `chat.allowed_tools`, obey timeouts, avoid cross-host redirects, and
+  have bounded tool-result sizes. Never expose secrets or raw skipped-window
+  content to the model.
+- Render chat tool calls/results, sources, and confidence in structured UI
+  components, not raw JSON text.
 
-- Project tracking: infer active project using user-set and predefined rules, embeddings, app/title/workspace signals, and `PROJECT_THRESHOLD`. Persist confidence and evidence; do not rename/create projects below threshold without explicit user action.
-- Hourly summary: aggregate observations, OCR text, diffs, and project inferences for the hour.
-- Daily summary: aggregate hourly summaries and notable events for the day.
-- Summaries include time ranges, project attribution, evidence references, model/prompt version, and token usage.
+## Desktop app (Rust-native NSH)
 
-LLMs must not have unrestricted authority. Tool calls are allow-listed and validated.
+`apps/desktop-native` is the primary app: one binary containing the NSH GUI
+and an embedded daemon started automatically when no external daemon is
+running (`HYPRRECAL_NO_EMBEDDED_DAEMON=1` disables autostart). Do not add a
+webview or reintroduce Tauri for new features.
 
-## Chat copilot
-
-The dedicated chat page should behave like a smart coworker with continuous screen context.
-
-Required capabilities:
-
-- Query the vector store with filters for time, project, app, and workspace.
-- `read_note` and `update_note` tools with validation and version checks.
-- Optional custom HTTPS MCP servers; enforce HTTPS, timeouts, allow-lists, and explicit enablement.
-- Include relevant time-backed context in prompts; cite evidence/timestamps in answers.
-- Show tool calls, sources, and confidence in the UI.
-- Never expose secrets or raw skipped-window content to the model.
-
-## Tauri desktop app
-
-- Tauri shell in Rust; React + TypeScript UI using **shadcn components only** for UI.
-- Do not add another UI component library (MUI, Chakra, Radix directly, Ant, Bootstrap, etc.).
-- Hyprland-friendly behavior: fractional scaling aware, no opaque giant borders, sensible minimum size, global shortcuts via Tauri with Hyprland-friendly keybind docs, wayland-compatible window behavior, no X11-only assumptions.
-- Keep the web bundle small; avoid heavy state management, heavy chart libraries, and large fonts.
-- IPC commands are typed, minimal, and validated on the Rust side.
-
-### UI pages
-
-## UI components
-# icons from:
-  bunx --bun shadcn add @lucide-animated
-This project's UI uses Kino (https://kinoui.com). Its components are in
-`components/kino/`, and the parts they share are in `lib/`.
-
-- Before building a control, look for it in Kino: `npx shadcn@latest search @kino -q "<what you need>"`.
-  Add one with `npx shadcn@latest add @kino/<name>`.
-- Read a component's docs before using it: https://kinoui.com/docs/components/<name>.md
-  (a chart's are at https://kinoui.com/docs/charts/<name>.md).
-  The examples there show how its parts fit together. Each one also installs on its own, as a file
-  of this project's, named after the page and the example's number: `npx shadcn@latest add @kino/<name>-<number>`.
-- Use Kino's [`Button`](https://kinoui.com/docs/components/button) from `components/kino/button` for every button. Import `Button`. Do not write a raw `<button>` or another button component. When a primitive already renders a button, set its `onClick` directly. Do not pass a raw `<button>` to `render`. Mark icons with `data-icon="inline-start"` or `data-icon="inline-end"`. Use an `icon` size only with an `aria-label`.
-- To change how a component looks or behaves, edit its file in `components/kino/`. Don't wrap it.
-- Never write a duration, easing or spring of your own. Time any movement with one of Kino's
-  roles (press, enter, exit, layout, morph, draw):
-  `duration-(--motion-enter-duration) ease-(--motion-enter-easing)`, with a `motion-reduce:` class
-  for anything that travels.
-- Size controls and surfaces with the density tokens, such as `h-(--control-height)` and
-  `p-(--surface-padding)`, and round corners with the shape tokens, such as `rounded-(--control-radius)`.
-- The feel, density and shape are set with `data-feel`, `data-density` and `data-shape` on `<html>`,
-  or on one part of a page. Never per component. - Dashboard: current focus, capture status, today timeline, idle ratio, skipped windows. - Timeline: time-backed observations, diffs, OCR text, projects, and evidence. - Projects: inferred/active projects, thresholds, rules, and overrides. - Summaries: hourly/daily summaries with evidence links. - Chat: copilot with vector query, notes tools, MCP status, and citations. - Notes: note list/editor using shadcn components. - Settings: capture interval, skip rules, endpoints, retention, database, vector store, MCP servers. - Privacy/Data: retention, export, delete, skip-list audit.
+- UI is built with `nsh-core` / `nsh-base` components and stays lightweight:
+  avoid heavy state/JS bundles, large fonts, and unbounded data in memory.
+  Follow the NSH and NSH design skill guides in `.agents/skills/nsh*`.
+- Keep pages structured: render records, config, chat tools, health, and
+  audits with cards, tables, badges, meters, tabs, and typed form fields.
+  Never dump raw JSON/event payloads or plain text logs into the UI.
+- Pages: Dashboard, Timeline, Projects, Summaries, Chat, Notes, Settings,
+  Privacy / Data. Settings edits the real `config.json` with validation and
+  secret redaction; Privacy / Data exposes retention controls, skip audit,
+  export, and confirmed local log deletion.
+- Backend modules in `apps/desktop-native/src/backend/` read IPC snapshots,
+  local config/notes/crops, and run chat tools; keep blocking file I/O off the
+  UI thread.
+- Hyprland-friendly behavior: wayland-compatible, minimum usable window size,
+  no X11-only assumptions.
+- Legacy `apps/desktop/` (Tauri + React) is kept as reference/user work. Do not
+  delete or rewrite it unless explicitly asked. If legacy React UI must be
+  touched, use shadcn components only; do not add another UI component library.
 
 ## Development conventions
 
-- Rust: format with `cargo fmt`, lint with `cargo clippy --all-targets --all-features -- -D warnings` where feasible.
-- TypeScript: strict mode, no `any` unless justified, format/lint via repo config once added.
-- SQL: one migration per change, reversible in intent, no destructive data changes without an explicit migration note.
+- Rust: format with `cargo fmt --all`; lint with
+  `cargo clippy --all-targets --all-features -- -D warnings`; test with
+  `cargo test --all-targets`. Run separately in `daemon/` and
+  `apps/desktop-native/`; avoid parallel cargo builds of the same target.
+- SQL: one forward migration per change; no destructive data changes without an
+  explicit migration note.
 - Errors: typed errors with context; log at boundaries, not in every helper.
-- Tests: deterministic unit tests for diff/CCL, skip rules, config parsing, and time-window queries; integration tests with temporary databases where possible.
-- Benchmarks: track capture/diff latency and memory; regressions that materially increase resource use must be justified.
-- Documentation: keep `docs/` updated when behavior, config keys, schema, or privacy semantics change.
+  Never log secrets.
+- Tests: deterministic unit tests for diff/CCL, skip rules, config parsing,
+  retention pruning, time-window queries, and focused capture args;
+  integration tests with temporary dirs/LevelDB. UI tests render every page
+  and assert no raw JSON dumps.
+- Benchmarks: keep capture/diff latency and memory bounded; justify regressions
+  that materially increase resource use.
+- Documentation: keep `README.md`, `apps/desktop-native/README.md`, and this
+  file accurate when behavior, config keys, schema, or privacy semantics change.
+- Packaging: `./scripts/package.sh` produces the single-binary app in
+  `dist/`; `./scripts/install.sh --user` installs it. Verify the packaged
+  binary (isolated config/data, embedded daemon start, clean SIGTERM exit)
+  after packaging changes.
 
 ## Definition of done
 
@@ -224,7 +282,10 @@ A change is done only when:
 
 1. Behavior matches this document and does not violate skip/privacy rules.
 2. Data written is rich, time backed, and queryable.
-3. Resource impact is measured or reasoned and remains minimal.
-4. The smallest relevant checks pass (format, lint, typecheck, targeted tests).
-5. UI changes are verified with shadcn-only components and Hyprland/Wayland constraints in mind.
+3. Resource impact is measured or reasoned and remains minimal; unused code,
+   dependencies, and stale comments are removed rather than hidden.
+4. The smallest relevant checks pass: format, lint (`-D warnings`), targeted
+   tests, and `nsh check .` for desktop-native UI changes.
+5. UI changes use fitting NSH components, structured rendering, and
+   Hyprland/Wayland constraints.
 6. Secrets are never committed or logged.

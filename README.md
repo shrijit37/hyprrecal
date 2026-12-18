@@ -1,192 +1,161 @@
-# hyprrecal
+# HyprRecal
 
-Hyprland-first, local-first screen memory and work copilot.
+Hyprland-first, local-first screen memory / work copilot (early, Rust-native).
 
-`hyprrecal` is a lightweight background daemon that observes the focused window,
-captures screenshots on a configurable interval, detects visual changes, stores
-rich time-backed records, and prepares context for an LLM-powered copilot. The
-long-term goal is a Tauri desktop app with a chat UI, project tracking, search,
-summaries, and notes — optimized for Hyprland and Wayland, not X11.
+HyprRecal watches the focused Hyprland window, captures screenshots on an interval, detects meaningful visual changes, stores time-backed records locally, and exposes that context to a native desktop GUI.
 
-> **Status:** early scaffold. The Rust daemon builds and has unit/integration
-> tests. The Tauri GUI is scaffolded with a left navigation shell and a
-> "Today at a glance" home page that reads live daemon data through a typed IPC
-> command and a read-only Unix socket. PostgreSQL schema/migrations,
-> vector-store adapter, retention enforcement, and MCP client are not
-> implemented yet. See [Scope and TODOs](#scope-and-todos).
+## What's in this repo
 
-## Design principles
+- `daemon/` — Rust daemon library + `hyprrecal-daemon` CLI (capture, focus inference, diff/OCR/embedding/vector pipeline, jobs, PostgreSQL sink, HTTPS MCP client, local LevelDB event log, local IPC snapshot socket)
+- `apps/desktop-native/` — **Rust-native Native Shell (NSH) desktop GUI** (no webview); primary app, one binary with an embedded daemon
+- `apps/desktop/` — legacy Tauri + React GUI (kept as reference during the shift; not the primary app)
+- `scripts/` — dev/start/install/package helpers
+- `AGENTS.md` — architecture, privacy rules, and development conventions
 
-- **Hyprland first.** Focus is inferred from the Hyprland IPC socket; screenshots
-  use `grim` on Wayland by default.
-- **Local first.** The append-only event log is LevelDB. Network adapters are
-  opt-in, bounded by timeouts/retries, and run off the capture loop.
-- **Privacy by default.** Skipped windows are never captured, OCR'd, embedded,
-  or summarized. Only cropped diffs are retained by default; full screenshots
-  are never persisted permanently.
-- **Time-backed data.** Every observation, diff, OCR result, embedding, and job
-  carries UTC millisecond timestamps and provenance.
+## Status (early but runnable)
 
-## Layout
+Implemented / working now:
 
-```
-apps/desktop/  Tauri v2 shell + React/TypeScript UI (Kino components only)
-daemon/        Rust background service: capture, focus inference, diff, jobs, log
-scripts/       Development and (future) installation helpers
-```
+- Hyprland-first focus observation (class, title, workspace, monitor, pid, fullscreen, geometry) + default skip/privacy rules (video, games, private/incognito, password managers, user regex/workspace rules)
+- Interval capture + pixel-diff change detection (grayscale, XOR/absolute difference, connected-component regions, idle threshold)
+- Focused-window capture: when `capture.capture_focused_window` is on, `grim` uses the reported focused window geometry (`-g`) and the run is skipped if geometry is missing; other screenshot commands fall back to their configured behavior
+- Idle debounce (`capture.idle_debounce_secs`) delays the next capture after an idle frame
+- Local append-only LevelDB event log (time-backed) + local Unix-socket snapshot endpoint for GUI reads
+- Retention cleanup: hourly (and startup) deletion of events, crop directories, and full-frame files older than `privacy.retention_days`, using recorded capture-run timestamps (not file mtimes)
+- Retention modes: `off`, `hash_only`, `cropped_diff` (default; crop PNGs only), `full_frame` (explicit opt-in full screenshots stored under `frames/`)
+- Rust-native NSH desktop app with structured native UI components (cards, tables, badges, meters, forms — no raw JSON dumps) and one embedded daemon process:
+  - Dashboard (live snapshot/health, today's timeline, idle ratio, skipped windows)
+  - Timeline (capture-run cards, crop gallery/lightbox, editable descriptions, event table)
+  - Projects (inferred projects with confidence/threshold meters, tracking rules)
+  - Summaries (hourly/daily summary cards with ranges, model and token metadata)
+  - Chat (structured tool-call/tool-result cards, local notes, vector query, and MCP tools)
+  - Notes (local `notes.json`, create/edit/delete)
+  - Settings (typed controls bound to the real `config.json`; validates, preserves redacted secrets, signals daemon reload; includes focused capture, idle debounce, retention days)
+  - Privacy / Data (skip audit grouped by reason, rule cards, retention controls, export, confirmed delete)
+  - Embedded in-process daemon autostart + refresh/polling
+- Tests: daemon unit/integration (`cargo test --manifest-path daemon/Cargo.toml`) and native headless UI/integration (`cd apps/desktop-native && cargo test`)
 
-The desktop crate depends on `daemon/` as a path dependency and reuses its
-config schema, socket-path helper, and read-only log query instead of
-duplicating domain rules. The daemon serves a bounded, in-memory event tail
-over a user-only Unix socket (`daemon.sock_path`, default
-`$HYPRRECAL_DATA_DIR/ipc.sock`); the GUI reads that socket while the daemon is
-running and falls back to a direct log read when it is stopped. OCR/embedding
-adapters, storage, jobs, MCP, and docs will be split into their own crates as
-the relevant code lands. See `AGENTS.md` for the authoritative architecture
-and conventions.
+Implemented but needing your endpoints/credentials to be live:
 
-## Build and test
+- PostgreSQL persistence: forward-only embedded migrations (`daemon/migrations/`, `hyprrecal-daemon migrate-db`), idempotent schema + `runs` table/indexes, psql writes
+- Vector-store search: chat `vector_query` tool (embeds the query, queries the store)
+- LLM project tracking, summaries, and capture descriptions (daemon jobs)
+- Chat tool execution: notes (`read_note`/`update_note`), vector search, and HTTPS MCP tools
+- MCP HTTPS client: JSON-RPC over Streamable HTTP, https-only by default, timeouts, no redirects, per-server API-key env, bounded tool results
+
+Not included yet:
+
+- Live integration verification against real PostgreSQL / vector store / LLM / MCP endpoints (needs credentials; local test doubles cover parsing/client behavior)
+- Rich screenshot annotation UI beyond the crop viewer
+- Code signing / store distribution (local packaging works: `scripts/package.sh`)
+
+## Requirements
+
+- Linux + Hyprland (Wayland)
+- Rust toolchain (`cargo`)
+- `grim` for screenshots (Wayland screenshot command)
+- Python 3 (for helper scripts)
+- NSH CLI (`nsh`) for `nsh run/check` and packaging workflows (optional for `cargo run`)
+
+## Quick start (dev)
+
+Build and run the native GUI with its embedded daemon (one process):
 
 ```bash
-cd daemon
-cargo build --release
+./scripts/start.sh
+```
+
+Options:
+
+```bash
+./scripts/start.sh --interval 10
+./scripts/start.sh --rebuild
+./scripts/start.sh --release
+```
+
+The script uses a dev config/data dir (`.dev/` by default) and runs the native GUI with the daemon embedded in the same process. Set `HYPRRECAL_DEV_DIR` to move the dev state, or `HYPRRECAL_NO_EMBEDDED_DAEMON=1` to use an external daemon.
+
+## Run pieces manually
+
+Daemon:
+
+```bash
+cargo run --manifest-path daemon/Cargo.toml -- run
+```
+
+Native GUI:
+
+```bash
+cd apps/desktop-native
+cargo run
+# or
+nsh run .
+```
+
+## Config
+
+Default config path: `~/.config/hyprrecal/config.json` (or `HYPRRECAL_CONFIG`).
+
+The GUI Settings page edits the real config file. Secrets (like the database URI) are redacted in UI reads and preserved when saving unless replaced. The daemon reloads config on SIGUSR2 (`hyprrecal-daemon reload-config`) and rejects invalid configs while keeping the previous one active. Key groups: `daemon`, `capture`, `privacy`, `diff`, `ocr`, `embeddings`, `vector_store`, `database`, `llm`, `project_tracking`, `summaries`, `capture_descriptions`, `chat`, `mcp`, `gui_settings`; see `daemon/src/config.rs` and `AGENTS.md` for details.
+
+API keys come from environment variables named by each service's `api_key_env` (defaults: `HYPRRECAL_OCR_API_KEY`, `HYPRRECAL_EMBEDDING_API_KEY`, `HYPRRECAL_VECTOR_API_KEY`, `HYPRRECAL_LLM_API_KEY`); the database URI resolves `DATABASE_URL` first.
+
+## Local data
+
+Default data dir: `~/.local/share/hyprrecal/` (or `HYPRRECAL_DATA_DIR`)
+
+- `leveldb/` — event log (time-backed)
+- `ipc.sock` — daemon snapshot socket (user-only, read-only)
+- `daemon.pid` — daemon pid
+- `notes.json` — GUI notes
+- `crops/<run_id>/` — cropped diff PNGs (`cropped_diff` default / `full_frame`)
+- `frames/<run_id>.png` — full frames only when `retention_mode = full_frame`
+- `capture_descriptions.json` — editable capture descriptions
+
+Retention cleanup removes expired events and artifacts according to `privacy.retention_days` (default 30).
+
+## Install (local/user)
+
+```bash
+./scripts/install.sh --user
+```
+
+This packages the app if needed (`scripts/package.sh`) and installs the single binary as `~/.local/bin/hyprrecal-desktop`, plus a desktop entry, AppStream metainfo and icons. The app starts its embedded daemon automatically when no external daemon is running.
+
+Options: `--system` (`/usr/local`, sudo), `--prefix <dir>`, `--uninstall` (removes the binary/desktop entries but keeps config and data), `--dry-run`.
+
+## Package (local release artifacts)
+
+```bash
+./scripts/package.sh
+```
+
+Artifacts are written to `dist/`:
+
+- `dist/HyprRecal/` — self-contained Linux app directory (single binary + desktop entry, metainfo and icons)
+- `dist/HyprRecal.tar.gz` — distributable tarball of the same app directory
+
+## Privacy / safety model
+
+- Skip rules are enforced before capture and before network work (privacy-sensitive windows/categories are skipped by default).
+- Local-first storage by default; full screenshots are only stored when the user explicitly selects `retention_mode = full_frame`.
+- Network/LLM/vector features are config-gated and stay explicit/bounded (timeouts, retries, payload caps); capture never blocks on network work.
+- No secrets are written to source, config snapshots, or exports; the GUI redacts them.
+
+## Development checks
+
+```bash
+cargo fmt --manifest-path daemon/Cargo.toml --all -- --check
+cargo clippy --manifest-path daemon/Cargo.toml --all-targets --all-features -- -D warnings
+cargo test --manifest-path daemon/Cargo.toml --all-targets
+
+cd apps/desktop-native
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets
+nsh check .
 ```
-
-The binary is `daemon/target/release/hyprrecal-daemon`.
-
-Desktop app (from `apps/desktop/`):
-
-```bash
-bun install
-bun run build                 # tsc + vite build
-bun run tauri dev             # Tauri shell + frontend
-cd src-tauri && cargo fmt --all -- --check
-cd src-tauri && cargo clippy --all-targets --all-features -- -D warnings
-cd src-tauri && cargo test --lib
-```
-
-The UI is Kino-only (`components/kino/`) with UI SDK primitives; no second
-component library. Window behavior is Wayland/Hyprland friendly: no X11
-assumptions, and a `Mod+B` sidebar shortcut (call out the matching Hyprland
-keybind in your config). The shell does not impose a fixed minimum window size:
-on a fractional-scaled monitor, a tiled window narrower than the minimum would
-make WebKit's viewport wider than the window surface, which renders fine but
-shifts every click target. Leaving the minimum unset keeps the CSS viewport
-equal to the actual window at any tiled, floating or resized shape.
-
-### Appearance
-
-Settings → Appearance uses Kino `SegmentedControl`s for **Theme** (System /
-Light / Dark) and **Accent** (Hyprland, Blue, Green, Rose). Both are fields of
-`gui_settings` in `config.json`: changing them marks the form unsaved, and
-Save writes the new values and applies them. `System` follows
-`prefers-color-scheme`; the loaded values are applied through Kino preferences
-to `<html>` as the shadcn `dark`/`light` class, `color-scheme` and `data-accent`
-before first paint, so all color tokens (`--background`, `--primary`, the
-sidebar tokens, the chart ramp) switch together in light and dark modes. The
-sidebar footer also has a one-click light/dark toggle for a quick switch.
-
-### Dashboard calendar
-
-The home page has a to-do calendar: a compact week strip by default, expanding
-to a month grid with an agenda for the selected day. Dates, completion toggles
-and keyboard/wheel/drag week navigation all work; movements use Kino's motion
-roles (press, enter, exit, morph), and the highlight recolors with the accent
-variant.
-
-The component has no data-source code of its own. It takes a
-`TodoCalendarAdapter` (`listItems`, `setCompleted`, optional `selectDate`) from
-`src/types/todo-calendar.ts`; the dashboard currently passes an empty in-memory
-adapter from `src/lib/todo-calendar-adapter.ts`, so the agenda starts empty.
-Replacing
-that with a daemon/IPC-backed adapter is the only change needed to connect
-real to-dos — see the `TODO(backend)` notes in the adapter and `HomePage`.
-
-## Run
-
-To run the daemon **and** the GUI together with live data on the dashboard:
-
-```bash
-./scripts/start.sh                       # build if needed, then launch both
-./scripts/start.sh --interval 10         # capture every 10s
-./scripts/start.sh --rebuild --release
-```
-
-`start.sh` puts both processes on the same `HYPRRECAL_CONFIG` and
-`HYPRRECAL_DATA_DIR`, waits for the daemon's read-only socket, then starts
-`bun run tauri dev`. Ctrl-C stops the GUI tree and the daemon. Override the
-isolated runtime directory with `HYPRRECAL_DEV_DIR`.
-
-For the daemon alone (isolated `.dev/` config/data, debug logging, and warnings
-when Hyprland prerequisites are missing):
-
-```bash
-./scripts/dev.sh                # rebuild when sources changed
-./scripts/dev.sh --rebuild
-./scripts/dev.sh --interval 10  # capture every 10s
-```
-
-Useful commands:
-
-```bash
-hyprrecal-daemon init-config          # print a default config document
-hyprrecal-daemon check                # validate config, print resolved settings
-hyprrecal-daemon gui-schema           # print UI metadata as JSON
-hyprrecal-daemon query --event-type diff_result --limit 20
-hyprrecal-daemon reload-config        # ask a running daemon to reload config
-```
-
-Prerequisites for live capture: Hyprland (`HYPRLAND_INSTANCE_SIGNATURE` and its
-IPC socket) and `grim`. Without a focus signal the daemon starts but **fails
-closed**: it records `focus_unavailable` and `capture_skipped` and takes no
-screenshot. The daemon does not evaluate skip rules against empty window
-data. Set
-`privacy.require_focus` to `false` only if you explicitly want to capture on
-other compositors.
-
-## Configuration
-
-Config is a JSON document at `$XDG_CONFIG_HOME/hyprrecal/config.json`
-(override with `HYPRRECAL_CONFIG`). Data defaults to the XDG data directory
-(override with `HYPRRECAL_DATA_DIR`). Secrets are read from environment
-variables named by the `*_api_key_env` fields, never from the config file.
-
-PostgreSQL uses `database.uri` in `config.json`. The environment variable named
-by `database.uri_env` (`DATABASE_URL` by default) takes precedence. The daemon
-maps the URI to libpq `PG*` variables for the `psql` child process so
-credentials do not appear in its command line.
-
-Key defaults: capture interval 90s, `absdiff` pixel diff, cropped-diff
-retention, 30-day retention window, 16 max crop regions, 8 MiB max crop bytes.
-Built-in skip rules cover video players, games/launchers, emulators, password
-and secret managers, and fullscreen windows. User skip/allow rules can act on
-class, title, and workspace independently of each other and of capture/OCR/
-embedding/LLM phases. `privacy.require_focus` (default `true`) makes an
-unavailable focus signal skip capture rather than silently bypass those rules.
-
-Run `hyprrecal-daemon check` after editing config; it reports actionable
-validation errors and redacts secrets.
-
-## Scope and TODOs
-
-Deliberately not implemented yet (tracked here so the gap is explicit):
-
-- The other UI pages (timeline, projects, summaries, chat, notes, settings,
-  privacy/data) are navigation placeholders; only the dashboard is wired up.
-- PostgreSQL migrations, parameterized persistence, and vector-store adapter.
-- Retention cleanup job that actually deletes aged logs/crops (config field
-  exists; enforcement does not).
-- Custom HTTPS MCP client and the allow-listed chat tool runtime.
-- Mainstream installer (`scripts/install.sh` is an intentional placeholder).
-- Real LLM prompt/context assembly for project inference and summaries; current
-  jobs are coarse stubs that log responses.
-- The daemon's IPC endpoint is read-only and unauthenticated beyond Unix socket
-  permissions (`0600`). It serves a bounded recent-event tail, not arbitrary
-  SQL or historical queries.
 
 ## License
 
-TBD.
+No license file is currently included (add one before public distribution).

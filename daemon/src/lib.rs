@@ -1,10 +1,15 @@
 pub mod api;
+pub mod artifacts;
 pub mod capture;
 pub mod config;
+pub mod descriptions;
 pub mod diff;
 pub mod focus;
 pub mod ipc;
 pub mod jobs;
+pub mod lock;
+pub mod mcp;
 pub mod pipeline;
 pub mod query;
+pub mod run;
 pub mod store;

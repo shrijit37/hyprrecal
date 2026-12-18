@@ -1,0 +1,7 @@
+{
+  "cssVars": {
+    "theme": { "radius": "0.625rem" },
+    "light": {},
+    "dark": {}
+  }
+}

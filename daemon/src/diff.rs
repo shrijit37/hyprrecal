@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use std::collections::VecDeque;
 
-use crate::config::{Config, DiffConfig};
+use crate::config::DiffConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -296,14 +296,6 @@ pub fn rgba_to_gray(rgba: &[u8]) -> Result<Vec<u8>> {
         out.push(luma as u8);
     }
     Ok(out)
-}
-
-#[allow(dead_code)]
-pub fn algorithm_from_config(cfg: &Config) -> DiffAlgorithm {
-    match cfg.diff.algorithm.as_str() {
-        "xor" => DiffAlgorithm::Xor,
-        _ => DiffAlgorithm::AbsDiff,
-    }
 }
 
 #[cfg(test)]

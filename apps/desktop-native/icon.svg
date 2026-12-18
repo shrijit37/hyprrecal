@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="HyprRecal">
+  <rect width="256" height="256" rx="56" fill="#0f172a"/>
+  <rect x="40" y="52" width="176" height="116" rx="16" fill="none" stroke="#38bdf8" stroke-width="12"/>
+  <circle cx="128" cy="110" r="38" fill="none" stroke="#f8fafc" stroke-width="10"/>
+  <path d="M128 88v24l16 12" fill="none" stroke="#f8fafc" stroke-width="10" stroke-linecap="round"/>
+  <rect x="92" y="188" width="72" height="10" rx="5" fill="#38bdf8"/>
+</svg>

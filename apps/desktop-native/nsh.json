@@ -1,0 +1,11 @@
+{
+  "name": "HyprRecal",
+  "id": "dev.hyprrecal",
+  "version": "0.1.0",
+  "build": 1,
+  "rust": ".",
+  "root": "App",
+  "appearance": "system",
+  "theme": "theme.json",
+  "icon": "icon.svg"
+}
