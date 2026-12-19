@@ -159,8 +159,14 @@ impl Pipeline {
     /// Compose with explicit dependencies. The composition root (`run.rs`,
     /// the binaries, tests) builds `DaemonDeps` once from resolved paths,
     /// clock, secrets and adapters; nothing inside the pipeline reads the
-    /// environment or the system clock.
-    pub fn new(cfg: Config, deps: DaemonDeps, store: SharedStore) -> Result<Self> {
+    /// environment or the system clock. The config watch sender is shared so
+    /// adapters follow reloads too.
+    pub fn new(
+        cfg: Config,
+        deps: DaemonDeps,
+        store: SharedStore,
+        config_tx: watch::Sender<Config>,
+    ) -> Result<Self> {
         let focus = match deps.focus_override.clone() {
             Some(focus) => focus,
             None => {
@@ -173,14 +179,8 @@ impl Pipeline {
         let mut jobs = JobScheduler::new(cfg.clone(), deps.clone(), store.clone())?;
         jobs.start();
         let (work_tx, work_rx) = mpsc::channel(8);
-        let (config_tx, config_rx) = watch::channel(cfg.clone());
-        let worker = tokio::spawn(Self::worker_loop(
-            cfg.clone(),
-            deps.clone(),
-            store.clone(),
-            work_rx,
-            config_rx.clone(),
-        ));
+        let config_rx = config_tx.subscribe();
+        let worker = tokio::spawn(Self::worker_loop(deps.clone(), store.clone(), work_rx));
         let (db_tx, db_rx) = mpsc::channel(32);
         let db_task = tokio::spawn(Self::db_loop(deps.clone(), store.clone(), db_rx, config_rx));
         let (trigger_rx, trigger_task) = Self::spawn_trigger_listener(&cfg);
@@ -228,14 +228,16 @@ impl Pipeline {
         self.jobs.command_sender()
     }
 
-    pub fn update_config(&mut self, cfg: Config) -> Result<()> {
+    pub async fn update_config(&mut self, cfg: Config) -> Result<()> {
         // A test-injected focus adapter keeps its original skip rules; only
         // the built-in Hyprland adapter reloads them from the new config.
         if self.deps.focus_override.is_none() {
             self.focus.reload_config(&cfg)?;
         }
+        // No fallible step may run after the first mutation. The job
+        // scheduler waits for its lock instead of failing a reload halfway.
+        self.jobs.update_config(cfg.clone()).await;
         self.screenshot = Screenshotter::new(&cfg, self.deps.clock.clone());
-        self.jobs.update_config(cfg.clone())?;
         if let Some(task) = self.trigger_task.take() {
             task.abort();
         }
@@ -859,19 +861,9 @@ impl Pipeline {
         }
     }
 
-    async fn worker_loop(
-        cfg: Config,
-        deps: DaemonDeps,
-        store: SharedStore,
-        mut rx: mpsc::Receiver<WorkItem>,
-        mut config_rx: watch::Receiver<Config>,
-    ) {
+    async fn worker_loop(deps: DaemonDeps, store: SharedStore, mut rx: mpsc::Receiver<WorkItem>) {
         let mut ocr_cache = OcrCache::default();
         while let Some(item) = rx.recv().await {
-            if config_rx.has_changed().unwrap_or(false) {
-                // The adapters read endpoints per call; nothing to refresh.
-                config_rx.borrow_and_update();
-            }
             let report = Self::process_work(&deps, &store, &item, &mut ocr_cache).await;
             let (outcome, reason) = if report.failed() {
                 ("failed", Some("one or more downstream calls failed"))
@@ -891,7 +883,6 @@ impl Pipeline {
                 warn!(run_id = %item.run_id, error = %e, "could not record processing outcome");
             }
         }
-        drop(cfg);
     }
 
     async fn process_work(

@@ -161,8 +161,9 @@ impl SocketEnv {
 
 pub struct FocusInference {
     /// Instance from config. It may be stale after a compositor restart, so
-    /// sockets are resolved at query time instead of being pinned here.
-    instance: String,
+    /// sockets are resolved at query time instead of being pinned here. A
+    /// reload updates it through `&self`, hence the lock.
+    instance: std::sync::Mutex<String>,
     /// Explicit socket override (used by tests and advanced setups). When None,
     /// candidates come from the captured environment and live socket discovery.
     socket_override: Option<PathBuf>,
@@ -188,7 +189,7 @@ pub struct SkipPolicy {
 impl FocusInference {
     pub fn new(cfg: &Config, clock: Arc<dyn Clock>) -> Result<Self> {
         let inference = Self {
-            instance: String::new(),
+            instance: std::sync::Mutex::new(String::new()),
             socket_override: None,
             socket_env: SocketEnv::from_process(),
             policy: std::sync::Mutex::new(SkipPolicy::default()),
@@ -201,6 +202,10 @@ impl FocusInference {
     /// Rebuild every config-derived field from `cfg` in one pass.
     fn reload_from(&self, cfg: &Config) -> Result<()> {
         let compiled = cfg.compile_skip_patterns()?;
+        *self
+            .instance
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = cfg.daemon.instance.clone();
         let mut policy = self
             .policy
             .lock()
@@ -240,7 +245,14 @@ impl FocusInference {
     fn socket_candidates(&self) -> Result<Vec<PathBuf>> {
         match &self.socket_override {
             Some(path) => Ok(vec![path.clone()]),
-            None => socket::candidates(&self.socket_env, &self.instance),
+            None => {
+                let instance = self
+                    .instance
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .clone();
+                socket::candidates(&self.socket_env, &instance)
+            }
         }
     }
 
@@ -824,6 +836,29 @@ mod tests {
         let candidates = socket::candidates(&env, "config-signature").unwrap();
         assert_eq!(candidates.first(), Some(&live));
         assert!(candidates.contains(&stale));
+    }
+
+    #[test]
+    fn focus_follows_the_configured_instance_after_reload() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let preferred = make_socket(dir.path(), "zzz-preferred");
+        let other = make_socket(dir.path(), "aaa-other");
+        let mut cfg = Config::default();
+        cfg.daemon.instance = "zzz-preferred".to_string();
+        let mut inference = FocusInference::new(&cfg, Arc::new(FixedClock(0))).unwrap();
+        inference.set_socket_env(SocketEnv {
+            xdg_runtime_dir: Some(dir.path().display().to_string()),
+            ..Default::default()
+        });
+        // The configured instance outranks alphabetically earlier discovery.
+        assert_eq!(
+            inference.socket_candidates().unwrap().first(),
+            Some(&preferred)
+        );
+
+        cfg.daemon.instance = "aaa-other".to_string();
+        inference.from_config_mut(&cfg).unwrap();
+        assert_eq!(inference.socket_candidates().unwrap().first(), Some(&other));
     }
 
     #[test]

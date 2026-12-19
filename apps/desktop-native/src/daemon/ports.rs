@@ -12,12 +12,6 @@ use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 use crate::daemon::activity::{ActivityTracker, ActivityWindow};
 
-/// Data-directory layout for local vector stores. The core names the location;
-/// the artifact adapter owns the bytes.
-pub fn vector_store_path(data_dir: &std::path::Path, collection: &str) -> std::path::PathBuf {
-    crate::adapters::vector::path_in(data_dir, collection)
-}
-
 /// Shared handle to the event-log port.
 pub type SharedStore = Arc<dyn EventLog>;
 

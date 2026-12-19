@@ -200,7 +200,8 @@ async fn capture_is_skipped_when_focus_is_unavailable() {
     });
     deps.focus_override = Some(Arc::new(inference));
 
-    let mut pipeline = Pipeline::new(cfg, deps, store.clone()).unwrap();
+    let (config_tx, _config_rx) = tokio::sync::watch::channel(cfg.clone());
+    let mut pipeline = Pipeline::new(cfg, deps, store.clone(), config_tx).unwrap();
     pipeline.capture_once().await.unwrap();
     pipeline.shutdown().await.unwrap();
     store.close().await.unwrap();

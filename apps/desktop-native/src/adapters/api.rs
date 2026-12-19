@@ -12,13 +12,14 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::adapters::runtime::SystemClock;
 use crate::daemon::config::Config;
 use crate::daemon::ports::{
     Clock, EmbeddingClient, LlmClient, OcrClient, OcrResponse, RunSink, SecretSource, SharedStore,
-    VectorSink, vector_store_path,
+    VectorSink,
 };
 
 /// Hard cap for every HTTP response body. Keeps a hostile endpoint from
@@ -203,7 +204,9 @@ fn auth_headers(key: Option<&str>) -> Result<HeaderMap> {
 
 pub struct ApiAdapters {
     http: reqwest::Client,
-    cfg: Config,
+    /// Shared with the daemon pipeline. A config reload updates every
+    /// adapter that reads this receiver.
+    config_rx: watch::Receiver<Config>,
     store: SharedStore,
     secrets: Arc<dyn SecretSource>,
     clock: Arc<dyn Clock>,
@@ -218,14 +221,22 @@ impl ApiAdapters {
         data_dir: std::path::PathBuf,
     ) -> Result<Self> {
         let http = crate::adapters::runtime::http_client(30_000)?;
+        // Without an external sender the receiver keeps the startup value.
+        let (_tx, config_rx) = watch::channel(cfg);
         Ok(Self {
             http,
-            cfg,
+            config_rx,
             store,
             secrets,
             clock: Arc::new(SystemClock),
             data_dir,
         })
+    }
+
+    /// Follow daemon config reloads through the pipeline's watch channel.
+    pub fn with_config(mut self, config_rx: watch::Receiver<Config>) -> Self {
+        self.config_rx = config_rx;
+        self
     }
 
     /// Inject the clock too, so tests can make `api_call` timestamps
@@ -235,20 +246,21 @@ impl ApiAdapters {
         self
     }
 
+    /// Current config snapshot. A reload replaces it in place.
+    fn cfg(&self) -> Config {
+        self.config_rx.borrow().clone()
+    }
+
     pub fn ocr_enabled(&self) -> bool {
-        self.cfg.ocr.enabled
+        self.cfg().ocr.enabled
     }
 
     pub fn embeddings_enabled(&self) -> bool {
-        self.cfg.embeddings.enabled
+        self.cfg().embeddings.enabled
     }
 
     pub fn vector_store_enabled(&self) -> bool {
-        self.cfg.vector_store.enabled
-    }
-
-    pub fn update_config(&mut self, cfg: Config) {
-        self.cfg = cfg;
+        self.cfg().vector_store.enabled
     }
 
     async fn send_with_retries(
@@ -321,28 +333,28 @@ impl ApiAdapters {
     }
 
     pub async fn ocr(&self, png_crop: &[u8], language: &str) -> Result<OcrResponse> {
-        if !self.cfg.ocr.enabled {
+        let cfg = self.cfg();
+        if !cfg.ocr.enabled {
             bail!("OCR adapter disabled");
         }
-        let key = api_key(self.secrets.as_ref(), &self.cfg.ocr.api_key_env);
+        let key = api_key(self.secrets.as_ref(), &cfg.ocr.api_key_env);
         let headers = auth_headers(key.as_deref())?;
         let payload = serde_json::json!({
             "image_base64": base64_encode(png_crop),
-            "model": self.cfg.ocr.model,
+            "model": cfg.ocr.model,
             "language": language,
         });
         let body = serde_json::to_vec(&payload)?;
-        let mut record =
-            ApiCallRecord::new("ocr", &self.cfg.ocr.endpoint, "POST", self.clock.as_ref());
+        let mut record = ApiCallRecord::new("ocr", &cfg.ocr.endpoint, "POST", self.clock.as_ref());
         record.bytes_sent = body.len();
         let started = std::time::Instant::now();
         let result = self
             .send_with_retries(
-                &self.cfg.ocr.endpoint,
+                &cfg.ocr.endpoint,
                 headers,
                 &body,
-                self.cfg.ocr.timeout_ms,
-                self.cfg.ocr.max_retries,
+                cfg.ocr.timeout_ms,
+                cfg.ocr.max_retries,
                 &mut record,
             )
             .await;
@@ -389,18 +401,19 @@ impl ApiAdapters {
     }
 
     pub async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        if !self.cfg.embeddings.enabled {
+        let cfg = self.cfg();
+        if !cfg.embeddings.enabled {
             bail!("embeddings adapter disabled");
         }
         let payload = serde_json::json!({
-            "model": self.cfg.embeddings.model,
+            "model": cfg.embeddings.model,
             "input": texts,
-            "dimensions": self.cfg.embeddings.dimensions,
+            "dimensions": cfg.embeddings.dimensions,
         });
         let resp = self
             .send_json(
-                &self.cfg.embeddings.endpoint,
-                &self.cfg.embeddings.api_key_env,
+                &cfg.embeddings.endpoint,
+                &cfg.embeddings.api_key_env,
                 &payload,
             )
             .await?;
@@ -408,10 +421,11 @@ impl ApiAdapters {
     }
 
     pub async fn vector_upsert(&self, id: &str, vector: &[f32], metadata: &Value) -> Result<()> {
-        if !self.cfg.vector_store.enabled {
+        let cfg = self.cfg();
+        if !cfg.vector_store.enabled {
             bail!("vector store adapter disabled");
         }
-        if self.cfg.vector_store.adapter == "local" {
+        if cfg.vector_store.adapter == "local" {
             let record = crate::adapters::vector::VectorRecord {
                 id: id.to_string(),
                 vector: vector.to_vec(),
@@ -419,13 +433,13 @@ impl ApiAdapters {
                 created_at_ms: self.clock.now_ms(),
             };
             return crate::adapters::vector::upsert_local(
-                &vector_store_path(&self.data_dir(), &self.cfg.vector_store.collection),
+                &crate::adapters::vector::path_in(&self.data_dir(), &cfg.vector_store.collection),
                 &record,
             )
             .await;
         }
         let payload = serde_json::json!({
-            "collection": self.cfg.vector_store.collection,
+            "collection": cfg.vector_store.collection,
             "points": [{
                 "id": id,
                 "vector": vector,
@@ -434,8 +448,8 @@ impl ApiAdapters {
         });
         let resp = self
             .send_json(
-                &self.cfg.vector_store.endpoint,
-                &self.cfg.vector_store.api_key_env,
+                &cfg.vector_store.endpoint,
+                &cfg.vector_store.api_key_env,
                 &payload,
             )
             .await?;
@@ -446,14 +460,15 @@ impl ApiAdapters {
     }
 
     pub async fn llm(&self, messages: Vec<Value>, tools: Vec<Value>) -> Result<Value> {
+        let cfg = self.cfg();
         let payload = serde_json::json!({
-            "model": self.cfg.llm.model,
+            "model": cfg.llm.model,
             "messages": messages,
             "tools": tools,
-            "max_tokens": self.cfg.llm.max_tokens,
-            "temperature": self.cfg.llm.temperature,
+            "max_tokens": cfg.llm.max_tokens,
+            "temperature": cfg.llm.temperature,
         });
-        self.send_json(&self.cfg.llm.endpoint, &self.cfg.llm.api_key_env, &payload)
+        self.send_json(&cfg.llm.endpoint, &cfg.llm.api_key_env, &payload)
             .await
     }
 
@@ -883,6 +898,29 @@ mod tests {
             MAX_RESPONSE_BYTES
         ));
         assert!(body_exceeds_limit(usize::MAX, 10, MAX_RESPONSE_BYTES));
+    }
+
+    #[tokio::test]
+    async fn config_reload_updates_shared_adapters() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("leveldb")).unwrap());
+        let mut cfg = Config::default();
+        cfg.ocr.enabled = false;
+        let (tx, rx) = tokio::sync::watch::channel(cfg.clone());
+        let adapter = ApiAdapters::new(
+            cfg.clone(),
+            store,
+            Arc::new(crate::adapters::runtime::MapSecrets::default()),
+            dir.path().to_path_buf(),
+        )
+        .unwrap()
+        .with_config(rx);
+        assert!(!adapter.ocr_enabled());
+        cfg.ocr.enabled = true;
+        tx.send(cfg).unwrap();
+        // The adapter must follow the pipeline's reload, not its startup copy.
+        assert!(adapter.ocr_enabled());
     }
 
     #[test]

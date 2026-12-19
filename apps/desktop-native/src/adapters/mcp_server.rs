@@ -20,7 +20,6 @@ use std::{
 
 use crate::adapters::vector;
 use crate::daemon::ports::SecretSource;
-use crate::daemon::ports::vector_store_path;
 use crate::daemon::{config::Config, insight, ipc, query, records};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -255,7 +254,7 @@ fn query_vector(
         .map_err(|_| "embedding response vector was not a list of numbers".to_string())?;
     if cfg.vector_store.adapter == "local" {
         let matches = vector::query_local(
-            &vector_store_path(data_dir, &cfg.vector_store.collection),
+            &vector::path_in(data_dir, &cfg.vector_store.collection),
             &query_vector,
             top_k,
         )

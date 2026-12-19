@@ -5,7 +5,7 @@
 //! schedules are configured. Every run is logged to LevelDB with timings,
 //! model metadata, and status. Capture never waits on a job.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -60,9 +60,8 @@ impl JobScheduler {
         self.command_tx.clone()
     }
 
-    pub fn update_config(&mut self, cfg: Config) -> Result<()> {
-        *self.cfg.try_lock().context("config lock busy")? = cfg;
-        Ok(())
+    pub async fn update_config(&mut self, cfg: Config) {
+        *self.cfg.lock().await = cfg;
     }
 
     fn start_commands(&mut self, mut command_rx: mpsc::Receiver<JobCommand>) {

@@ -113,12 +113,16 @@ pub fn run_with(
             "version": env!("CARGO_PKG_VERSION"),
         })).await?;
 
-        let api = Arc::new(ApiAdapters::new(
-            cfg.clone(),
-            store.clone(),
-            secrets.clone(),
-            data_dir.clone(),
-        )?);
+        let (config_tx, config_rx) = tokio::sync::watch::channel(cfg.clone());
+        let api = Arc::new(
+            ApiAdapters::new(
+                cfg.clone(),
+                store.clone(),
+                secrets.clone(),
+                data_dir.clone(),
+            )?
+            .with_config(config_rx),
+        );
         let deps = DaemonDeps {
             data_dir: data_dir.clone(),
             clock: clock.clone(),
@@ -134,7 +138,7 @@ pub fn run_with(
             },
             focus_override: None,
         };
-        let mut engine = pipeline::Pipeline::new(cfg.clone(), deps, store.clone())?;
+        let mut engine = pipeline::Pipeline::new(cfg.clone(), deps, store.clone(), config_tx)?;
         let job_commands = engine.job_commands();
         let (ipc_listener, ipc_path) = ipc::bind(&ipc_path)?;
         let ipc_task = tokio::spawn(ipc::serve(
@@ -158,7 +162,7 @@ pub fn run_with(
                         new_cfg.validate()?;
                         Ok(new_cfg)
                     }) {
-                        Ok(new_cfg) => match engine.update_config(new_cfg) {
+                        Ok(new_cfg) => match engine.update_config(new_cfg).await {
                             Ok(()) => info!("config reloaded"),
                             Err(e) => warn!(error = %e, "config reload failed, keeping previous"),
                         },
