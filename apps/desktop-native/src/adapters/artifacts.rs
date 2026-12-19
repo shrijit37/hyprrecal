@@ -27,6 +27,39 @@ impl FsArtifacts {
     }
 }
 
+/// Create `dir` and make it owner-only. Capture artifacts are private data,
+/// so the process umask must not expose them.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Best-effort owner-only permission on an existing file.
+async fn restrict_file(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .await
+            .with_context(|| format!("restricting {}", path.display()))?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+/// Write a capture artifact and restrict it to the owner.
+async fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    tokio::fs::write(path, bytes)
+        .await
+        .with_context(|| format!("writing {}", path.display()))?;
+    restrict_file(path).await
+}
+
 /// Epoch-ms modification time fallback for legacy artifacts without sidecar.
 /// `None` when the filesystem cannot report it.
 fn modified_ms(meta: &std::fs::Metadata) -> Option<i64> {
@@ -54,10 +87,6 @@ pub fn valid_run_id(run_id: &str) -> bool {
 
 #[async_trait]
 impl ArtifactStore for FsArtifacts {
-    fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-
     fn crops_dir(&self, run_id: &str) -> PathBuf {
         self.data_dir.join("crops").join(run_id)
     }
@@ -81,14 +110,12 @@ impl ArtifactStore for FsArtifacts {
             anyhow::bail!("unsafe capture run id");
         }
         let dir = self.crops_dir(run_id);
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .with_context(|| format!("creating {}", dir.display()))?;
-        write_timestamp(&crop_timestamp_path(&dir), captured_at_ms).await?;
+        ensure_private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let stamp = crop_timestamp_path(&dir);
+        write_timestamp(&stamp, captured_at_ms).await?;
+        restrict_file(&stamp).await?;
         let path = dir.join(format!("{index:03}.png"));
-        tokio::fs::write(&path, png)
-            .await
-            .with_context(|| format!("writing {}", path.display()))?;
+        write_private(&path, png).await?;
         Ok(path)
     }
 
@@ -97,14 +124,12 @@ impl ArtifactStore for FsArtifacts {
             anyhow::bail!("unsafe capture run id");
         }
         let dir = self.frames_dir();
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .with_context(|| format!("creating {}", dir.display()))?;
+        ensure_private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let path = dir.join(format!("{run_id}.png"));
-        tokio::fs::write(&path, png)
-            .await
-            .with_context(|| format!("writing {}", path.display()))?;
-        write_timestamp(&frame_timestamp_path(&path), captured_at_ms).await?;
+        write_private(&path, png).await?;
+        let stamp = frame_timestamp_path(&path);
+        write_timestamp(&stamp, captured_at_ms).await?;
+        restrict_file(&stamp).await?;
         Ok(path.display().to_string())
     }
 

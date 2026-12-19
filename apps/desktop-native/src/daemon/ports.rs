@@ -45,7 +45,6 @@ pub trait SecretSource: Send + Sync {
 /// capture artifacts, shared descriptions, and outbound inference calls.
 #[derive(Clone)]
 pub struct DaemonDeps {
-    pub data_dir: PathBuf,
     pub clock: std::sync::Arc<dyn Clock>,
     pub secrets: std::sync::Arc<dyn SecretSource>,
     pub artifacts: std::sync::Arc<dyn ArtifactStore>,
@@ -66,8 +65,6 @@ pub struct WorkerAdapters {
     pub embeddings: std::sync::Arc<dyn EmbeddingClient>,
     pub vector: std::sync::Arc<dyn VectorSink>,
     pub llm: std::sync::Arc<dyn LlmClient>,
-    /// Bounded PostgreSQL writer; LevelDB stays the source of truth.
-    pub runs: std::sync::Arc<dyn RunSink>,
 }
 
 /// Append-only event log. This is the only persistence port for events.
@@ -160,7 +157,6 @@ pub trait FocusSource: Send + Sync {
 /// deletes; the core only passes cutoffs.
 #[async_trait]
 pub trait ArtifactStore: Send + Sync {
-    fn data_dir(&self) -> &std::path::Path;
     fn crops_dir(&self, run_id: &str) -> PathBuf;
     fn frames_dir(&self) -> PathBuf;
     fn frame_path(&self, run_id: &str) -> PathBuf;

@@ -63,7 +63,6 @@ fn test_deps(data_dir: &std::path::Path) -> DaemonDeps {
     }
 
     DaemonDeps {
-        data_dir: data_dir.to_path_buf(),
         clock: Arc::new(FixedClock(1_700_000_000_000)),
         secrets: Arc::new(MapSecrets::default()),
         artifacts: Arc::new(FsArtifacts::new(data_dir.to_path_buf())),
@@ -73,7 +72,6 @@ fn test_deps(data_dir: &std::path::Path) -> DaemonDeps {
             embeddings: Arc::new(DisabledWorkers),
             vector: Arc::new(DisabledWorkers),
             llm: Arc::new(DisabledWorkers),
-            runs: Arc::new(DisabledWorkers),
         },
         focus_override: None,
     }

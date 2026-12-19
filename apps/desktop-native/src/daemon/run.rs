@@ -50,12 +50,14 @@ pub fn run_with(
     cfg.validate()?;
 
     let data_dir = paths.data_dir.clone();
-    std::fs::create_dir_all(&data_dir)?;
+    // Screenshots, OCR text, and the event log are private: keep the data
+    // directory owner-only regardless of the process umask.
+    crate::adapters::artifacts::ensure_private_dir(&data_dir)?;
     let db_path = cfg.event_log_dir_in(&data_dir);
     // Held for the daemon's whole lifetime. Deletion takes this same lock
     // around its liveness probe and remove, closing the start/delete race.
     let _event_log_lock = EventLogLock::try_acquire(&db_path)?;
-    std::fs::create_dir_all(&db_path)?;
+    crate::adapters::artifacts::ensure_private_dir(&db_path)?;
     write_pid_file(&data_dir)?;
     // Every failure after this point must remove the pid file, otherwise a
     // failed embedded-daemon start leaves a live pid pointing at the GUI and
@@ -124,7 +126,6 @@ pub fn run_with(
             .with_config(config_rx),
         );
         let deps = DaemonDeps {
-            data_dir: data_dir.clone(),
             clock: clock.clone(),
             secrets: secrets.clone(),
             artifacts: Arc::new(FsArtifacts::new(data_dir.clone())),
@@ -134,7 +135,6 @@ pub fn run_with(
                 embeddings: api.clone(),
                 vector: api.clone(),
                 llm: api.clone(),
-                runs: Arc::new(sink),
             },
             focus_override: None,
         };
