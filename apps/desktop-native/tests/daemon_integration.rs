@@ -1,6 +1,83 @@
-use hyprrecal_desktop_native::daemon::{config::Config, pipeline::Pipeline, query, store::Store};
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use hyprrecal_desktop_native::adapters::artifacts::FsArtifacts;
+use hyprrecal_desktop_native::adapters::descriptions::FsDescriptions;
+use hyprrecal_desktop_native::adapters::runtime::{FixedClock, MapSecrets};
+use hyprrecal_desktop_native::adapters::store::Store;
+use hyprrecal_desktop_native::daemon::ports::DaemonDeps;
+use hyprrecal_desktop_native::daemon::{config::Config, pipeline::Pipeline, query};
 use std::{fs, sync::Arc, time::Duration};
 use tempfile::TempDir;
+
+/// Deterministic daemon dependencies: fixed clock, temp data dir, no secrets
+/// and disabled inference workers. Nothing touches the process environment.
+fn test_deps(data_dir: &std::path::Path) -> DaemonDeps {
+    use hyprrecal_desktop_native::daemon::ports::{
+        EmbeddingClient, LlmClient, OcrClient, OcrResponse, RunSink, VectorSink, WorkerAdapters,
+    };
+
+    #[derive(Default)]
+    struct DisabledWorkers;
+
+    #[async_trait::async_trait]
+    impl OcrClient for DisabledWorkers {
+        fn ocr_enabled(&self) -> bool {
+            false
+        }
+        async fn ocr(&self, _: &[u8], _: &str) -> anyhow::Result<OcrResponse> {
+            anyhow::bail!("disabled")
+        }
+    }
+    #[async_trait::async_trait]
+    impl EmbeddingClient for DisabledWorkers {
+        fn embeddings_enabled(&self) -> bool {
+            false
+        }
+        async fn embed(&self, _: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+            anyhow::bail!("disabled")
+        }
+    }
+    #[async_trait::async_trait]
+    impl VectorSink for DisabledWorkers {
+        fn vector_store_enabled(&self) -> bool {
+            false
+        }
+        async fn upsert(&self, _: &str, _: &[f32], _: &serde_json::Value) -> anyhow::Result<()> {
+            anyhow::bail!("disabled")
+        }
+    }
+    #[async_trait::async_trait]
+    impl LlmClient for DisabledWorkers {
+        async fn llm(
+            &self,
+            _: Vec<serde_json::Value>,
+            _: Vec<serde_json::Value>,
+        ) -> anyhow::Result<serde_json::Value> {
+            anyhow::bail!("disabled")
+        }
+    }
+    #[async_trait::async_trait]
+    impl RunSink for DisabledWorkers {
+        async fn insert_run(&self, _: &serde_json::Value) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    DaemonDeps {
+        data_dir: data_dir.to_path_buf(),
+        clock: Arc::new(FixedClock(1_700_000_000_000)),
+        secrets: Arc::new(MapSecrets::default()),
+        artifacts: Arc::new(FsArtifacts::new(data_dir.to_path_buf())),
+        descriptions: Arc::new(FsDescriptions::new(data_dir)),
+        workers: WorkerAdapters {
+            ocr: Arc::new(DisabledWorkers),
+            embeddings: Arc::new(DisabledWorkers),
+            vector: Arc::new(DisabledWorkers),
+            llm: Arc::new(DisabledWorkers),
+            runs: Arc::new(DisabledWorkers),
+        },
+        focus_override: None,
+    }
+}
 
 /// Retry briefly so close -> reopen/query sequences stay deterministic across
 /// filesystem lock handoff.
@@ -63,10 +140,11 @@ fn skip_rules_match_video_and_allow_override() {
         fullscreen: false,
         ..Default::default()
     };
-    let inference = hyprrecal_desktop_native::daemon::focus::FocusInference::new(&cfg).unwrap();
+    let inference =
+        hyprrecal_desktop_native::daemon::focus::FocusInference::new(&cfg, Arc::new(FixedClock(0)))
+            .unwrap();
     let decision = inference.evaluate_phase(
         &focus,
-        &cfg,
         hyprrecal_desktop_native::daemon::focus::SkipPhase::Capture,
     );
     assert!(decision.skipped);
@@ -86,11 +164,13 @@ fn skip_rules_match_video_and_allow_override() {
             reason: "user approved".into(),
             ..Default::default()
         });
-    let inference =
-        hyprrecal_desktop_native::daemon::focus::FocusInference::new(&allow_cfg).unwrap();
+    let inference = hyprrecal_desktop_native::daemon::focus::FocusInference::new(
+        &allow_cfg,
+        Arc::new(FixedClock(0)),
+    )
+    .unwrap();
     let decision = inference.evaluate_phase(
         &focus,
-        &allow_cfg,
         hyprrecal_desktop_native::daemon::focus::SkipPhase::Capture,
     );
     assert!(!decision.skipped);
@@ -105,35 +185,25 @@ async fn capture_is_skipped_when_focus_is_unavailable() {
 
     let cfg = Config::default();
     assert!(cfg.privacy.require_focus);
-    // Force an unusable socket explicitly: live-socket discovery would
+    // An unusable socket is injected through the focus adapter instead of
+    // mutating process environment variables: live-socket discovery would
     // otherwise follow this machine's running compositor and make the test
-    // depend on the developer's desktop state. Point the data dir at the temp
-    // dir too so the retention job can never touch real user artifacts.
-    let previous = std::env::var_os("HYPRRECAL_HYPR_SOCKET");
-    let previous_data = std::env::var_os("HYPRRECAL_DATA_DIR");
+    // depend on the developer's desktop state.
+    let mut deps = test_deps(&dir.path().join("data"));
     let unavailable = dir.path().join("missing.sock");
-    // SAFETY: no other test in this binary reads these env vars.
-    unsafe {
-        std::env::set_var("HYPRRECAL_HYPR_SOCKET", &unavailable);
-        std::env::set_var("HYPRRECAL_DATA_DIR", dir.path().join("data"));
-    }
+    let mut inference =
+        hyprrecal_desktop_native::daemon::focus::FocusInference::new(&cfg, deps.clock.clone())
+            .unwrap();
+    inference.set_socket_env(hyprrecal_desktop_native::daemon::focus::SocketEnv {
+        socket_override: Some(unavailable.display().to_string()),
+        ..Default::default()
+    });
+    deps.focus_override = Some(Arc::new(inference));
 
-    let mut pipeline = Pipeline::new(cfg, store.clone()).await.unwrap();
+    let mut pipeline = Pipeline::new(cfg, deps, store.clone()).unwrap();
     pipeline.capture_once().await.unwrap();
     pipeline.shutdown().await.unwrap();
     store.close().await.unwrap();
-
-    // SAFETY: restore before other tests can observe the overrides.
-    unsafe {
-        match previous {
-            Some(value) => std::env::set_var("HYPRRECAL_HYPR_SOCKET", value),
-            None => std::env::remove_var("HYPRRECAL_HYPR_SOCKET"),
-        }
-        match previous_data {
-            Some(value) => std::env::set_var("HYPRRECAL_DATA_DIR", value),
-            None => std::env::remove_var("HYPRRECAL_DATA_DIR"),
-        }
-    }
 
     let rows = retry_while_locked(|| query::query_logs(&db_path, None, None, None, 100));
     assert!(rows.iter().any(|r| r["event_type"] == "focus_unavailable"));
@@ -168,7 +238,7 @@ async fn leveldb_logs_are_time_backed_and_ordered() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("db");
     let last_seq = {
-        let store = hyprrecal_desktop_native::daemon::store::Store::open(&path).unwrap();
+        let store = hyprrecal_desktop_native::adapters::store::Store::open(&path).unwrap();
         store.init().await.unwrap();
         let now = chrono::Utc::now().timestamp_millis();
         let seq1 = store
@@ -191,7 +261,7 @@ async fn leveldb_logs_are_time_backed_and_ordered() {
     };
     // Reopen and confirm sequence continuity.
     let reopened =
-        retry_while_locked(|| hyprrecal_desktop_native::daemon::store::Store::open(&path));
+        retry_while_locked(|| hyprrecal_desktop_native::adapters::store::Store::open(&path));
     {
         reopened.init().await.unwrap();
         let seq = reopened
