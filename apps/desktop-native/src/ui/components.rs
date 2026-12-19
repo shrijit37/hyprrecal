@@ -1,17 +1,18 @@
 //! The app's `ui` layer: styled controls over `nsh/base`.
 //!
 //! Features import these, never `nsh/base` directly, so the look stays in
-//! one place. Semantic controls (`button`, `checkbox`, `tabs`, `table` and
+//! one place. Semantic controls (`button`, `switch`, `tabs`, `table` and
 //! `progress`) keep their focus and accessibility behavior; only their look
 //! (and `field`'s controlled signal binding) lives here.
 
 use std::rc::Rc;
 
 use nsh_base::{
-    Input, button, checkbox, input, progress, tab, table, table_body, table_cell, table_head,
-    table_header, table_row, tabs, theme,
+    Input, accordion, accordion_header, accordion_item, accordion_panel, accordion_trigger, button,
+    dialog, input, progress, switch, tab, table, table_body, table_cell, table_head, table_header,
+    table_row, tabs, theme,
 };
-use nsh_core::prelude::*;
+use nsh_core::{element::ImageSrc, prelude::*};
 use serde_json::Value;
 
 use crate::backend::SaveStatus;
@@ -77,6 +78,147 @@ impl Tone {
     }
 }
 
+/// One icon family for GUI targets. Every glyph is an inline 24-unit Lucide
+/// stroke drawing that inherits `currentColor` from the `Icon` wrapper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    ChevronDown,
+    ChevronLeft,
+    ChevronRight,
+    Activity,
+}
+
+fn icon_markup(name: Icon) -> &'static str {
+    match name {
+        Icon::ChevronDown => {
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"#
+        }
+        Icon::ChevronLeft => {
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>"#
+        }
+        Icon::ChevronRight => {
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"#
+        }
+        Icon::Activity => {
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>"#
+        }
+    }
+}
+
+/// An inline SVG icon sized for controls.
+pub fn icon(name: Icon) -> AnyElement {
+    svg(ImageSrc::svg_markup(icon_markup(name)))
+        .w(px(16.0))
+        .h(px(16.0))
+        .text_color(move || theme().foreground)
+        .into_element()
+}
+
+/// A small square icon button with an accessible name.
+pub fn icon_button(
+    label: &'static str,
+    name: Icon,
+    enabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .on_press(on_press)
+        .disabled(move || !enabled())
+        .disabled_style(|s| s.opacity(0.35))
+        .accessibility_label(label)
+        .w(px(32.0))
+        .h(px(32.0))
+        .items_center()
+        .justify_center()
+        .rounded(move || theme().radius)
+        .bg(move || theme().secondary)
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .hover(|s| s.bg(move || theme().muted))
+        .active(|s| s.opacity(0.85))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(icon(name))
+}
+
+/// One expandable section built on the native `Accordion` behavior: the
+/// header is a keyboard button with expanded state, and the panel reveals
+/// with a spring (disabled under reduced motion).
+pub fn disclosure(
+    value: &'static str,
+    title: impl Into<SharedString>,
+    open: Signal<Vec<SharedString>>,
+    body: impl IntoElement + 'static,
+) -> impl IntoElement {
+    let title: SharedString = title.into();
+    let item_value: SharedString = value.into();
+    let title_for_text = title.clone();
+    let title_for_label = title.clone();
+    let panel_label: SharedString = format!("{} details", title).into();
+    let value_for_open = item_value.clone();
+    let is_open = move || {
+        open.get()
+            .iter()
+            .any(|item| item.as_str() == value_for_open.as_str())
+    };
+    let chevron = view()
+        .items_center()
+        .justify_center()
+        .rotate(move || if is_open() { deg(180.0) } else { deg(0.0) })
+        .child(icon(Icon::ChevronDown));
+    let chevron = if reduce_motion() {
+        chevron
+    } else {
+        chevron.transition_transform().duration(180.0).ease_out()
+    };
+    accordion()
+        .value(open)
+        .on_change(move |next: &Vec<SharedString>| open.set(next.clone()))
+        .child(
+            accordion_item()
+                .value(item_value)
+                .child(
+                    accordion_header().level(2).child(
+                        accordion_trigger()
+                            .accessibility_label(title_for_label)
+                            .w_full()
+                            .h(px(34.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .rounded(move || theme().radius)
+                            .bg(move || theme().muted.opacity(0.4))
+                            .hover(|s| s.bg(move || theme().muted.opacity(0.7)))
+                            .active(|s| s.bg(move || theme().muted))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon(Icon::Activity))
+                                    .child(
+                                        text(title_for_text)
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().card_foreground),
+                                    ),
+                            )
+                            .child(chevron),
+                    ),
+                )
+                .child(
+                    accordion_panel()
+                        .reveal(true)
+                        .accessibility_label(panel_label)
+                        .child(body),
+                ),
+        )
+}
+
 pub fn panel(body: impl IntoElement) -> impl IntoElement {
     view()
         .flex_col()
@@ -99,6 +241,60 @@ pub fn subtle_panel(body: impl IntoElement) -> impl IntoElement {
         .border(px(1.0))
         .border_color(move || theme().border)
         .child(body)
+}
+
+/// A centered modal over a dimmed backdrop. `open` and the body's signals
+/// drive the content; Escape or the Close button dismisses it.
+pub fn modal_overlay(
+    open: impl Fn() -> bool + 'static,
+    on_close: impl Fn() + 'static,
+    title: &'static str,
+    body: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
+    let close = Rc::new(on_close);
+    dynamic(move || {
+        if !open() {
+            return view().into_element();
+        }
+        let cancel = close.clone();
+        let dismiss = close.clone();
+        dialog()
+            .role(AccessibilityRole::Dialog)
+            .label(title)
+            .on_cancel(move || (cancel)())
+            .child(
+                view()
+                    .size_full()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.0))
+                    .bg(move || theme().foreground.opacity(0.55))
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(16.0))
+                            .rounded(move || theme().radius)
+                            .bg(move || theme().card)
+                            .border(px(1.0))
+                            .border_color(move || theme().border)
+                            .shadow_lg()
+                            .max_w(px(920.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(section_title(title))
+                                    .child(secondary_button("Close", move || (dismiss)())),
+                            )
+                            .child(body()),
+                    ),
+            )
+            .into_element()
+    })
 }
 
 pub fn section_title(title: impl Into<String>) -> impl IntoElement {
@@ -224,14 +420,22 @@ pub fn info_row(label: impl Into<SharedString>, value: impl IntoElement) -> impl
         .flex_row()
         .items_start()
         .justify_between()
-        .gap(px(16.0))
+        .gap(px(12.0))
         .py(px(5.0))
         .child(
             text(label)
                 .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
+                .text_color(move || theme().muted_foreground)
+                .flex_shrink_0(),
         )
-        .child(view().flex_col().items_end().child(value))
+        .child(
+            view()
+                .flex_col()
+                .items_end()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(value),
+        )
 }
 
 pub fn stat_tile(
@@ -269,8 +473,19 @@ pub fn stat_tile(
 }
 
 pub fn primary_button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    primary_button_enabled(label, || true, on_press)
+}
+
+/// A primary button that disables while `enabled` is false.
+pub fn primary_button_enabled(
+    label: &'static str,
+    enabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
     button()
         .on_press(on_press)
+        .disabled(move || !enabled())
+        .disabled_style(|s| s.opacity(0.5))
         .h(px(32.0))
         .px(px(12.0))
         .items_center()
@@ -396,34 +611,40 @@ pub fn form_field(
     column.child(control)
 }
 
-/// A styled toggle backed by the native checkbox behavior.
+/// A styled switch backed by the native switch behavior.
 pub fn toggle(
+    label: impl Into<SharedString>,
     checked: impl Fn() -> bool + Clone + 'static,
     on_change: impl Fn(bool) + 'static,
 ) -> impl IntoElement {
-    let hidden = checked.clone();
-    checkbox()
+    let label: SharedString = label.into();
+    switch()
         .checked(checked)
         .on_change(move |next: &bool| on_change(*next))
-        .items_center()
-        .justify_center()
-        .indicator_style(|s| {
+        .accessibility_label(Some(label))
+        .track_style(|s| {
             s.w(px(34.0))
                 .h(px(20.0))
                 .p(px(2.0))
                 .rounded(px(999.0))
                 .border(px(1.0))
                 .items_center()
+                .border_color(move || theme().input)
+                .bg(move || theme().muted)
+                .transition_colors()
+                .checked(|s| {
+                    s.bg(move || theme().primary)
+                        .border_color(move || theme().primary)
+                })
         })
-        .indicator_class("border-input bg-muted checked:bg-primary checked:border-primary")
-        .indicator(
-            view()
-                .w(px(14.0))
+        .thumb_style(|s| {
+            s.w(px(14.0))
                 .h(px(14.0))
                 .rounded(px(999.0))
                 .bg(move || theme().background)
-                .style_when(move || !hidden(), |s| s.opacity(0.35)),
-        )
+                .transition_transform()
+                .checked(|s| s.translate_x(px(14.0)))
+        })
 }
 
 pub fn toggle_row(
@@ -434,7 +655,7 @@ pub fn toggle_row(
 ) -> impl IntoElement {
     let label = label.into();
     let mut left = view().flex_col().gap(px(2.0)).flex_1().child(
-        text(label)
+        text(label.clone())
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(move || theme().foreground),
@@ -453,7 +674,7 @@ pub fn toggle_row(
         .gap(px(12.0))
         .py(px(6.0))
         .child(left)
-        .child(toggle(checked, on_change))
+        .child(toggle(label, checked, on_change))
 }
 
 /// A small linear progress meter (0..100) with semantic color.
@@ -478,6 +699,7 @@ pub fn segmented(
     let on_change = Rc::new(on_change);
     let mut row = tabs()
         .flex_row()
+        .flex_wrap()
         .gap(px(2.0))
         .p(px(2.0))
         .rounded(move || theme().radius)
@@ -493,7 +715,6 @@ pub fn segmented(
     for (value, label) in options {
         let value = *value;
         let label = *label;
-        let current = current.clone();
         let selected = {
             let current = current.clone();
             move || current() == value
@@ -521,6 +742,8 @@ pub fn segmented(
                 ),
         );
     }
+    // The tab list wraps onto another row when the window is narrow, so
+    // every option stays visible and reachable without horizontal scrolling.
     row
 }
 
@@ -594,26 +817,64 @@ pub fn table_shell(
         }
         body = body.child(tr);
     }
+    let min_table_w = widths.iter().filter(|width| **width > 0.0).sum::<f32>() + 150.0;
     view()
         .w_full()
+        .min_w(px(0.0))
         .rounded(move || theme().radius)
         .border(px(1.0))
         .border_color(move || theme().border)
         .overflow_hidden()
         .bg(move || theme().card)
         .child(
-            table()
-                .w_full()
-                .flex_col()
-                .child(
-                    table_header()
+            scroll().horizontal().w_full().min_w(px(0.0)).child(
+                view().w_full().min_w(px(min_table_w)).child(
+                    table()
+                        .w_full()
                         .flex_col()
-                        .bg(move || theme().muted.opacity(0.55))
-                        .child(header),
-                )
-                .child(body),
+                        .child(
+                            table_header()
+                                .flex_col()
+                                .bg(move || theme().muted.opacity(0.55))
+                                .child(header),
+                        )
+                        .child(body),
+                ),
+            ),
         )
         .into_element()
+}
+
+/// A compact top-strip navigation button for narrow windows.
+pub fn compact_nav_button(
+    label: &'static str,
+    selected: impl Fn() -> bool + Clone + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .on_press(on_press)
+        .selected(selected.clone())
+        .selected_style(|s| s.bg(move || theme().sidebar_accent))
+        .flex_shrink_0()
+        .px(px(9.0))
+        .py(px(6.0))
+        .items_center()
+        .rounded(move || theme().radius)
+        .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
+        .active(|s| s.opacity(0.8))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().sidebar_accent_foreground
+                    } else {
+                        theme().sidebar_foreground
+                    }
+                }),
+        )
 }
 
 pub fn nav_button(
@@ -671,13 +932,18 @@ pub fn json_bool(value: &Value, path: &[&str]) -> bool {
 
 /// Update a nested key in the config draft, creating missing containers.
 pub fn json_set(draft: Signal<Value>, path: &'static [&'static str], next: Value) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
     let mut root = draft.get();
     if !root.is_object() {
         root = Value::Object(Default::default());
     }
     let mut cursor = &mut root;
-    for key in &path[..path.len() - 1] {
-        let object = cursor.as_object_mut().expect("config draft is an object");
+    for key in parents {
+        let Some(object) = cursor.as_object_mut() else {
+            return;
+        };
         cursor = object
             .entry((*key).to_string())
             .or_insert_with(|| Value::Object(Default::default()));
@@ -685,9 +951,7 @@ pub fn json_set(draft: Signal<Value>, path: &'static [&'static str], next: Value
             *cursor = Value::Object(Default::default());
         }
     }
-    if let Some(last) = path.last()
-        && let Some(object) = cursor.as_object_mut()
-    {
+    if let Some(object) = cursor.as_object_mut() {
         object.insert((*last).to_string(), next);
     }
     draft.set(root);
@@ -919,14 +1183,16 @@ pub fn kv_row(label: &'static str, value: impl Fn() -> String + 'static) -> impl
         .child(
             text(label)
                 .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
+                .text_color(move || theme().muted_foreground)
+                .flex_shrink_0(),
         )
         .child(
-            text(value)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().foreground)
-                .max_w(px(380.0))
-                .truncate(),
+            view().flex_col().items_end().flex_1().min_w(px(0.0)).child(
+                text(value)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().foreground)
+                    .truncate(),
+            ),
         )
 }

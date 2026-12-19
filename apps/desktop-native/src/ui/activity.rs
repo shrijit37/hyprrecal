@@ -1,4 +1,4 @@
-//! Rolling 24-hour activity bar shown at the top of the Timeline page.
+//! Rolling 24-hour activity bar shown at the bottom of the Timeline page.
 //!
 //! Presentation only: the daemon aggregates fixed 10-minute buckets into
 //! merged status blocks, and this module maps each block to its semantic
@@ -6,19 +6,22 @@
 //! tooltip. Colors come from the app theme's `activity-*` roles.
 //!
 //! Motion inventory:
-//! - Segment hover/focus: 120 ms color/opacity transition, skipped by the
-//!   core under reduced motion; the native focus ring is immediate.
+//! - Block hover/focus/selection: 120 ms opacity transition; transitions are
+//!   skipped under reduced motion. The native focus and selection rings are
+//!   immediate.
 //! - Status tooltip: native `Tooltip` appears after a short pointer rest and
 //!   at once on keyboard focus; no custom entrance animation.
 //! - Live snapshot refresh: no motion; counts and segments update in place
 //!   so five-second polling never draws attention.
-//! - Selection, drag, loading/progress, layout changes: none in this bar.
+//! - Drag, loading/progress, layout changes: none in this bar.
+
+use std::rc::Rc;
 
 use crate::daemon::activity::{ActivityBlock, ActivityStatus, ActivityWindow};
-use nsh_base::{theme, tooltip};
+use nsh_base::{button, theme, tooltip};
 use nsh_core::prelude::*;
 
-use super::components::{info_row, panel, section_title};
+use super::components::{info_row, section_title};
 
 const STATUSES: [ActivityStatus; 4] = [
     ActivityStatus::Inactive,
@@ -28,7 +31,7 @@ const STATUSES: [ActivityStatus; 4] = [
 ];
 
 /// One place owns the theme roles for the four activity states.
-fn status_color(status: ActivityStatus) -> AdaptiveColor {
+pub(crate) fn status_color(status: ActivityStatus) -> AdaptiveColor {
     let (token, fallback) = match status {
         ActivityStatus::Inactive => ("activity-inactive", theme().muted_foreground),
         ActivityStatus::Skipped => ("activity-skipped", theme().destructive),
@@ -38,7 +41,7 @@ fn status_color(status: ActivityStatus) -> AdaptiveColor {
     theme().color(token).unwrap_or(fallback)
 }
 
-fn status_label(status: ActivityStatus) -> &'static str {
+pub(crate) fn status_label(status: ActivityStatus) -> &'static str {
     match status {
         ActivityStatus::Inactive => "Inactive",
         ActivityStatus::Skipped => "Skipped",
@@ -68,7 +71,7 @@ fn local_clock(at: i64, with_date: bool) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn block_range(block: &ActivityBlock) -> String {
+pub(crate) fn block_range(block: &ActivityBlock) -> String {
     let (Some(start), Some(end)) = (
         chrono::DateTime::from_timestamp_millis(block.start_ms),
         chrono::DateTime::from_timestamp_millis(block.end_ms),
@@ -87,7 +90,7 @@ fn block_range(block: &ActivityBlock) -> String {
 
 /// The lead statement for a block, matching the tooltip contract for its
 /// color role.
-fn primary_summary(block: &ActivityBlock) -> String {
+pub(crate) fn primary_summary(block: &ActivityBlock) -> String {
     match block.status {
         ActivityStatus::Inactive => {
             if block.active {
@@ -100,6 +103,10 @@ fn primary_summary(block: &ActivityBlock) -> String {
         ActivityStatus::Pending => format!("{} remaining to process", items(block.pending)),
         ActivityStatus::Processed => captures(block.captures),
     }
+}
+
+pub(crate) fn block_contains(block: &ActivityBlock, time_ms: i64) -> bool {
+    time_ms >= block.start_ms && time_ms < block.end_ms
 }
 
 fn block_accessible_label(block: &ActivityBlock) -> String {
@@ -223,22 +230,39 @@ fn legend_item(status: ActivityStatus) -> AnyElement {
         .into_element()
 }
 
-fn segment(block: &ActivityBlock, index: usize, grow: f32) -> AnyElement {
+fn segment(
+    block: &ActivityBlock,
+    index: usize,
+    grow: f32,
+    selected_time: Rc<dyn Fn() -> Option<i64>>,
+    on_select: Rc<dyn Fn(&ActivityBlock)>,
+) -> AnyElement {
     let color = status_color(block.status);
     let label = block_accessible_label(block);
     let bubble = tooltip_bubble(block);
-    let segment = view()
+    let selected_block = block.clone();
+    let is_selected = move || selected_time().is_some_and(|t| block_contains(&selected_block, t));
+    let press_block = block.clone();
+    let segment = button()
+        .on_press(move || on_select(&press_block))
+        .selected(is_selected)
+        .selected_style(|style| {
+            style
+                .outline(px(2.0))
+                .outline_color(move || theme().foreground)
+                .outline_offset(px(-2.0))
+        })
         .h_full()
         .w(px(0.0))
         .min_w(px(2.0))
         .flex_grow(grow)
         .flex_shrink_0()
+        .p(px(0.0))
         .bg(color)
-        .focusable(true)
-        .role(AccessibilityRole::Group)
-        .label(label)
+        .accessibility_label(label)
         .test_id(&format!("activity-block-{index}"))
         .hover(|style| style.opacity(0.82))
+        .active(|style| style.opacity(0.7))
         .focus_visible(|style| {
             style
                 .outline(px(2.0))
@@ -252,7 +276,7 @@ fn segment(block: &ActivityBlock, index: usize, grow: f32) -> AnyElement {
                 .offset(px(6.0))
                 .child(bubble),
         );
-    // The core's color transitions skip themselves under reduced motion.
+    // The core's transitions skip themselves under reduced motion.
     let segment = if reduce_motion() {
         segment
     } else {
@@ -261,38 +285,59 @@ fn segment(block: &ActivityBlock, index: usize, grow: f32) -> AnyElement {
     segment.into_element()
 }
 
-/// The activity bar panel for the Timeline page. `None` is the brief state
-/// before the first local snapshot loads.
-pub fn activity_panel(window: Option<&ActivityWindow>) -> AnyElement {
-    let range = window
-        .map(|window| {
-            format!(
-                "{} – {}",
-                local_clock(window.window_start_ms, true),
-                local_clock(window.window_end_ms, true)
-            )
-        })
-        .unwrap_or_default();
+/// The selectable 24-hour time bar at the bottom of the Timeline page.
+pub fn time_bar(
+    window: impl Fn() -> Option<ActivityWindow> + 'static,
+    selected_time: impl Fn() -> Option<i64> + 'static,
+    on_select: impl Fn(&ActivityBlock) + 'static,
+    compact: Memo<bool>,
+) -> AnyElement {
+    let selected_time: Rc<dyn Fn() -> Option<i64>> = Rc::new(selected_time);
+    let on_select: Rc<dyn Fn(&ActivityBlock)> = Rc::new(on_select);
+    dynamic(move || {
+        let window = window();
+        let range = window
+            .as_ref()
+            .map(|window| {
+                format!(
+                    "{} – {}",
+                    local_clock(window.window_start_ms, true),
+                    local_clock(window.window_end_ms, true)
+                )
+            })
+            .unwrap_or_default();
+        let summary = match &window {
+            Some(window) => format!(
+                "Last 24 hours activity: {} captures, {} skipped, {} pending",
+                window.totals.captures, window.totals.skipped, window.totals.pending
+            ),
+            None => "Last 24 hours activity loading".into(),
+        };
 
-    let summary = match window {
-        Some(window) => format!(
-            "Last 24 hours activity: {} captures, {} skipped, {} pending",
-            window.totals.captures, window.totals.skipped, window.totals.pending
-        ),
-        None => "Last 24 hours activity loading".into(),
-    };
+        let bar = view()
+            .h_full()
+            .w_full()
+            .flex_row()
+            .items_stretch()
+            .rounded(move || theme().radius)
+            .bg(move || status_color(ActivityStatus::Inactive).opacity(0.35))
+            .role(AccessibilityRole::Summary)
+            .label(summary)
+            .children(time_bar_segments(
+                window.as_ref(),
+                &selected_time,
+                &on_select,
+            ));
+        time_bar_card(range, bar, compact)
+    })
+}
 
-    let mut bar = view()
-        .h_full()
-        .w_full()
-        .flex_row()
-        .items_stretch()
-        .rounded(move || theme().radius)
-        .bg(move || status_color(ActivityStatus::Inactive).opacity(0.35))
-        .role(AccessibilityRole::Summary)
-        .label(summary);
-
-    let segments: Vec<AnyElement> = match window {
+fn time_bar_segments(
+    window: Option<&ActivityWindow>,
+    selected_time: &Rc<dyn Fn() -> Option<i64>>,
+    on_select: &Rc<dyn Fn(&ActivityBlock)>,
+) -> Vec<AnyElement> {
+    match window {
         Some(window) => {
             let total = (window.window_end_ms - window.window_start_ms).max(1) as f32;
             window
@@ -301,7 +346,13 @@ pub fn activity_panel(window: Option<&ActivityWindow>) -> AnyElement {
                 .enumerate()
                 .map(|(index, block)| {
                     let duration = (block.end_ms - block.start_ms).max(1) as f32;
-                    segment(block, index, duration / total)
+                    segment(
+                        block,
+                        index,
+                        duration / total,
+                        selected_time.clone(),
+                        on_select.clone(),
+                    )
                 })
                 .collect()
         }
@@ -313,15 +364,31 @@ pub fn activity_panel(window: Option<&ActivityWindow>) -> AnyElement {
                 .bg(move || status_color(ActivityStatus::Inactive).opacity(0.55))
                 .into_element(),
         ],
-    };
+    }
+}
 
-    bar = bar.children(segments);
-
-    panel(
-        view()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
+fn time_bar_card(
+    range: String,
+    bar: impl IntoElement + 'static,
+    compact: Memo<bool>,
+) -> AnyElement {
+    let is_compact = compact.get();
+    let mut card = view()
+        .test_id("time-bar-card")
+        .flex_col()
+        .style_with(move |s| {
+            if is_compact {
+                s.gap(px(6.0)).p(px(10.0))
+            } else {
+                s.gap(px(12.0)).p(px(16.0))
+            }
+        })
+        .rounded(move || theme().radius)
+        .bg(move || theme().card)
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .child(
+            view().flex_col().gap(px(8.0)).child(
                 view()
                     .flex_row()
                     .items_center()
@@ -338,31 +405,35 @@ pub fn activity_panel(window: Option<&ActivityWindow>) -> AnyElement {
                         .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground),
                     ),
-            )
-            .child(
-                text("Colored blocks follow capture status. Hover or focus a block for details.")
-                    .text_size(px(11.0))
-                    .text_color(move || theme().muted_foreground),
-            )
-            .child(
-                view()
-                    .w_full()
-                    .h(px(28.0))
-                    .p(px(1.0))
-                    .rounded(move || theme().radius)
-                    .border(px(1.0))
-                    .border_color(move || theme().border)
-                    .overflow_hidden()
-                    .child(bar),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .flex_wrap()
-                    .children(STATUSES.into_iter().map(legend_item)),
             ),
-    )
-    .into_element()
+        );
+    if !is_compact {
+        card = card.child(
+            text("Colored blocks follow capture status. Press a block to inspect it; hover or focus for details.")
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    }
+    card = card.child(
+        view()
+            .w_full()
+            .h(px(32.0))
+            .p(px(1.0))
+            .rounded(move || theme().radius)
+            .border(px(1.0))
+            .border_color(move || theme().border)
+            .overflow_hidden()
+            .child(bar),
+    );
+    if !is_compact {
+        card = card.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .flex_wrap()
+                .children(STATUSES.into_iter().map(legend_item)),
+        );
+    }
+    card.into_element()
 }

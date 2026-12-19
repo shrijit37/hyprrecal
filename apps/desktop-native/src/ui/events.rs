@@ -47,6 +47,23 @@ pub fn local_time(raw: &str) -> String {
         .unwrap_or_else(|_| raw.to_string())
 }
 
+/// A compact local time: the clock for today, the day and clock otherwise.
+pub fn local_time_short(raw: &str) -> String {
+    if raw.is_empty() {
+        return "—".into();
+    }
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|dt| {
+            let dt = dt.with_timezone(&chrono::Local);
+            if dt.date_naive() == chrono::Local::now().date_naive() {
+                dt.format("%H:%M").to_string()
+            } else {
+                dt.format("%b %d %H:%M").to_string()
+            }
+        })
+        .unwrap_or_else(|_| raw.to_string())
+}
+
 pub fn kind_label(kind: &str) -> String {
     let label = kind.replace('_', " ");
     let mut chars = label.chars();
@@ -135,170 +152,36 @@ pub fn summarize_event(kind: &str, payload: &Value) -> String {
         .unwrap_or("");
     let short_run: String = run_id.chars().take(8).collect();
     match kind {
-        "daemon_start" => {
-            let pid = num(payload, "pid").unwrap_or(0.0);
-            let version = str_at(payload, "version");
-            if version.is_empty() {
-                format!("Daemon started · pid {}", number_text(pid))
-            } else {
-                format!("Daemon v{version} started · pid {}", number_text(pid))
-            }
-        }
+        "daemon_start" => daemon_start_summary(payload),
         "daemon_stop" => format!(
             "Daemon stopped · pid {}",
             number_text(num(payload, "pid").unwrap_or(0.0))
         ),
-        "capture_run" => {
-            let status = payload
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let Some(diff) = payload.get("diff").filter(|d| !d.is_null()) else {
-                return if run_id.is_empty() {
-                    format!("Capture run {status}")
-                } else {
-                    format!("Capture {short_run} · {status}")
-                };
-            };
-            let pixels = num(diff, "changed_pixels").unwrap_or(0.0) as u64;
-            let ratio = num(diff, "changed_ratio").unwrap_or(0.0) * 100.0;
-            let regions = diff
-                .get("regions")
-                .and_then(Value::as_array)
-                .map(|r| r.len())
-                .unwrap_or(0);
-            let id = if short_run.is_empty() {
-                String::new()
-            } else {
-                format!("{short_run} · ")
-            };
-            format!(
-                "Capture {id}{status} · {} px ({ratio:.2}%) · {regions} region{}",
-                pixels,
-                if regions == 1 { "" } else { "s" }
-            )
-        }
-        "focus_observation" => {
-            let focus = payload.get("focus").unwrap_or(&Value::Null);
-            let class = str_at(focus, "class");
-            let title = str_at(focus, "title");
-            let workspace = focus
-                .get("workspace_id")
-                .or_else(|| focus.get("workspace"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let skipped = payload
-                .get("skips")
-                .and_then(Value::as_array)
-                .is_some_and(|skips| {
-                    skips
-                        .iter()
-                        .any(|s| s.get("skipped").and_then(Value::as_bool) == Some(true))
-                });
-            let label = if !title.is_empty() {
-                truncate(title, 70)
-            } else if !class.is_empty() {
-                class.to_string()
-            } else {
-                "Focus observation".into()
-            };
-            let class_part = if !class.is_empty() && !title.is_empty() {
-                format!(" · {class}")
-            } else {
-                String::new()
-            };
-            let skip_part = if skipped { " · skipped window" } else { "" };
-            format!("{label}{class_part} · workspace {workspace}{skip_part}")
-        }
+        "capture_run" => capture_run_summary(payload, run_id, &short_run),
+        "focus_observation" => focus_observation_summary(payload),
         "focus_unavailable" => format!("Focus unavailable · {}", str_at(payload, "reason")),
         "capture_skipped" => format!("Capture skipped · {}", skipped_reason(payload)),
-        "capture_description" => {
-            let desc = str_at(payload, "description");
-            let source = str_at(payload, "source");
-            let source = if source.is_empty() { "caption" } else { source };
-            format!("{source} caption · {}", truncate(desc, 90))
-        }
+        "capture_description" => capture_description_summary(payload),
         "frame" => format!(
             "Frame {}×{} · {}",
             number_text(num(payload, "width").unwrap_or(0.0)),
             number_text(num(payload, "height").unwrap_or(0.0)),
             str_at(payload, "backend")
         ),
-        "capture_processed" => {
-            let outcome = payload
-                .get("outcome")
-                .and_then(Value::as_str)
-                .unwrap_or("processed");
-            let run = if short_run.is_empty() {
-                "Capture".to_string()
-            } else {
-                format!("Capture {short_run}")
-            };
-            match outcome {
-                "processed" | "complete" => format!("{run} processed"),
-                "failed" | "dropped" => {
-                    let reason = str_at(payload, "reason");
-                    if reason.is_empty() {
-                        format!("{run} {outcome}")
-                    } else {
-                        format!("{run} {outcome} · {}", truncate(reason, 60))
-                    }
-                }
-                other => format!("{run} processing {other}"),
-            }
-        }
-        "diff_result" => {
-            let stats = payload.get("stats").unwrap_or(&Value::Null);
-            let changed = num(stats, "changed_pixels").unwrap_or(0.0) as u64;
-            let regions = stats
-                .get("regions")
-                .and_then(Value::as_array)
-                .map(|r| r.len())
-                .unwrap_or(0);
-            let crops = payload
-                .get("crops")
-                .and_then(Value::as_array)
-                .map(|c| c.len())
-                .unwrap_or(0);
-            format!("Diff · {changed} px · {regions} region(s) · {crops} crop(s)")
-        }
+        "capture_processed" => capture_processed_summary(payload, &short_run),
+        "diff_result" => diff_result_summary(payload),
         "idle" => format!(
             "Idle frame · {} px changed (threshold {:.3}%)",
             num(payload, "changed_pixels").unwrap_or(0.0) as u64,
             num(payload, "threshold").unwrap_or(0.0) * 100.0
         ),
-        "ocr_result" => {
-            let text = str_at(payload, "text");
-            let confidence = num(payload, "confidence").unwrap_or(0.0) * 100.0;
-            let language = str_at(payload, "language");
-            if text.trim().is_empty() {
-                format!("OCR · no text · {confidence:.0}% · {language}")
-            } else {
-                format!(
-                    "OCR ({language}, {confidence:.0}%): {}",
-                    truncate(text.trim(), 80)
-                )
-            }
-        }
+        "ocr_result" => ocr_result_summary(payload),
         "embedding" => format!(
             "Embedded {} dims · {}",
             num(payload, "dimensions").unwrap_or(0.0) as u64,
             str_at(payload, "id")
         ),
-        "project_inference" => {
-            let fields = project_fields(payload);
-            format!(
-                "{} · {:.0}% {} · {}",
-                fields.name,
-                fields.confidence * 100.0,
-                if fields.accepted {
-                    "accepted"
-                } else {
-                    "below threshold"
-                },
-                truncate(&fields.reason, 70)
-            )
-        }
+        "project_inference" => project_inference_summary(payload),
         "summary" => {
             let period = payload
                 .get("period")
@@ -306,114 +189,10 @@ pub fn summarize_event(kind: &str, payload: &Value) -> String {
                 .unwrap_or("summary");
             format!("{period} summary: {}", truncate(&summary_text(payload), 90))
         }
-        "capture_manifest" => {
-            let focus = payload.get("focus").unwrap_or(&Value::Null);
-            let class = str_at(focus, "class");
-            let title = str_at(focus, "title");
-            let trigger = str_at(payload, "trigger");
-            let trigger = if trigger.is_empty() {
-                "capture"
-            } else {
-                trigger
-            };
-            let crops = payload
-                .get("crops")
-                .and_then(Value::as_array)
-                .map(|crops| crops.len())
-                .unwrap_or(0);
-            let stored = payload
-                .get("original")
-                .and_then(|original| original.get("stored"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let label = if !title.is_empty() {
-                truncate(title, 50)
-            } else if !class.is_empty() {
-                class.to_string()
-            } else {
-                "window".into()
-            };
-            let id = if short_run.is_empty() {
-                "Capture".to_string()
-            } else {
-                format!("Capture {short_run}")
-            };
-            format!(
-                "{id} · {trigger} · {label} · {crops} crop{} · {}",
-                if crops == 1 { "" } else { "s" },
-                if stored {
-                    "original kept"
-                } else {
-                    "original not stored"
-                }
-            )
-        }
-        "capture_deleted" => {
-            let scope = str_at(payload, "scope");
-            let scope = if scope.is_empty() { "artifact" } else { scope };
-            let reason = str_at(payload, "reason");
-            let id = if short_run.is_empty() {
-                "capture".to_string()
-            } else {
-                format!("capture {short_run}")
-            };
-            if reason.is_empty() {
-                format!("Deleted {scope} for {id}")
-            } else {
-                format!("Deleted {scope} for {id} · {}", truncate(reason, 60))
-            }
-        }
-        "capture_curation" => {
-            let decision = str_at(payload, "decision");
-            let outcome = str_at(payload, "outcome");
-            let applied = payload
-                .get("applied")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            format!(
-                "Curation {} for {} · {} · {}",
-                if decision.is_empty() {
-                    "skip"
-                } else {
-                    decision
-                },
-                if short_run.is_empty() {
-                    "capture"
-                } else {
-                    &short_run
-                },
-                outcome,
-                if applied { "applied" } else { "not applied" }
-            )
-        }
-        "memory_insight" => {
-            let patterns = payload
-                .get("patterns")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if patterns.is_empty() {
-                "Memory insight · no patterns above threshold".into()
-            } else {
-                let names: Vec<String> = patterns
-                    .iter()
-                    .take(3)
-                    .filter_map(|pattern| {
-                        pattern
-                            .get("title")
-                            .or_else(|| pattern.get("pattern"))
-                            .and_then(Value::as_str)
-                            .map(|name| truncate(name, 40))
-                    })
-                    .collect();
-                format!(
-                    "Memory insight · {} pattern{} · {}",
-                    patterns.len(),
-                    if patterns.len() == 1 { "" } else { "s" },
-                    names.join(", ")
-                )
-            }
-        }
+        "capture_manifest" => capture_manifest_summary(payload, &short_run),
+        "capture_deleted" => capture_deleted_summary(payload, &short_run),
+        "capture_curation" => capture_curation_summary(payload, &short_run),
+        "memory_insight" => memory_insight_summary(payload),
         "inference_error" | "daemon_error" | "postgres_error" => {
             format!(
                 "{}: {}",
@@ -430,31 +209,295 @@ pub fn summarize_event(kind: &str, payload: &Value) -> String {
             str_at(payload, "status"),
             num(payload, "duration_ms").unwrap_or(0.0) as u64
         ),
-        _ => {
-            let mut parts = Vec::new();
-            if let Some(obj) = payload.as_object() {
-                for (key, value) in obj.iter().take(3) {
-                    let part = match value {
-                        Value::String(s) => {
-                            format!("{}: {}", key.replace('_', " "), truncate(s, 40))
-                        }
-                        Value::Number(n) => format!("{}: {}", key.replace('_', " "), n),
-                        Value::Bool(b) => format!(
-                            "{}: {}",
-                            key.replace('_', " "),
-                            if *b { "yes" } else { "no" }
-                        ),
-                        _ => continue,
-                    };
-                    parts.push(part);
-                }
-            }
-            if parts.is_empty() {
-                "No details".into()
+        _ => generic_event_summary(payload),
+    }
+}
+
+fn daemon_start_summary(payload: &Value) -> String {
+    let pid = num(payload, "pid").unwrap_or(0.0);
+    let version = str_at(payload, "version");
+    if version.is_empty() {
+        format!("Daemon started · pid {}", number_text(pid))
+    } else {
+        format!("Daemon v{version} started · pid {}", number_text(pid))
+    }
+}
+
+fn capture_run_summary(payload: &Value, run_id: &str, short_run: &str) -> String {
+    let status = payload
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let Some(diff) = payload.get("diff").filter(|d| !d.is_null()) else {
+        return if run_id.is_empty() {
+            format!("Capture run {status}")
+        } else {
+            format!("Capture {short_run} · {status}")
+        };
+    };
+    let pixels = num(diff, "changed_pixels").unwrap_or(0.0) as u64;
+    let ratio = num(diff, "changed_ratio").unwrap_or(0.0) * 100.0;
+    let regions = diff
+        .get("regions")
+        .and_then(Value::as_array)
+        .map(|r| r.len())
+        .unwrap_or(0);
+    let id = if short_run.is_empty() {
+        String::new()
+    } else {
+        format!("{short_run} · ")
+    };
+    format!(
+        "Capture {id}{status} · {} px ({ratio:.2}%) · {regions} region{}",
+        pixels,
+        if regions == 1 { "" } else { "s" }
+    )
+}
+
+fn focus_observation_summary(payload: &Value) -> String {
+    let focus = payload.get("focus").unwrap_or(&Value::Null);
+    let class = str_at(focus, "class");
+    let title = str_at(focus, "title");
+    let workspace = focus
+        .get("workspace_id")
+        .or_else(|| focus.get("workspace"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let skipped = payload
+        .get("skips")
+        .and_then(Value::as_array)
+        .is_some_and(|skips| {
+            skips
+                .iter()
+                .any(|s| s.get("skipped").and_then(Value::as_bool) == Some(true))
+        });
+    let label = if !title.is_empty() {
+        truncate(title, 70)
+    } else if !class.is_empty() {
+        class.to_string()
+    } else {
+        "Focus observation".into()
+    };
+    let class_part = if !class.is_empty() && !title.is_empty() {
+        format!(" · {class}")
+    } else {
+        String::new()
+    };
+    let skip_part = if skipped { " · skipped window" } else { "" };
+    format!("{label}{class_part} · workspace {workspace}{skip_part}")
+}
+
+fn capture_description_summary(payload: &Value) -> String {
+    let desc = str_at(payload, "description");
+    let source = str_at(payload, "source");
+    let source = if source.is_empty() { "caption" } else { source };
+    format!("{source} caption · {}", truncate(desc, 90))
+}
+
+fn capture_processed_summary(payload: &Value, short_run: &str) -> String {
+    let outcome = payload
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or("processed");
+    let run = if short_run.is_empty() {
+        "Capture".to_string()
+    } else {
+        format!("Capture {short_run}")
+    };
+    match outcome {
+        "processed" | "complete" => format!("{run} processed"),
+        "failed" | "dropped" => {
+            let reason = str_at(payload, "reason");
+            if reason.is_empty() {
+                format!("{run} {outcome}")
             } else {
-                parts.join(" · ")
+                format!("{run} {outcome} · {}", truncate(reason, 60))
             }
         }
+        other => format!("{run} processing {other}"),
+    }
+}
+
+fn diff_result_summary(payload: &Value) -> String {
+    let stats = payload.get("stats").unwrap_or(&Value::Null);
+    let changed = num(stats, "changed_pixels").unwrap_or(0.0) as u64;
+    let regions = stats
+        .get("regions")
+        .and_then(Value::as_array)
+        .map(|r| r.len())
+        .unwrap_or(0);
+    let crops = payload
+        .get("crops")
+        .and_then(Value::as_array)
+        .map(|c| c.len())
+        .unwrap_or(0);
+    format!("Diff · {changed} px · {regions} region(s) · {crops} crop(s)")
+}
+
+fn ocr_result_summary(payload: &Value) -> String {
+    let text = str_at(payload, "text");
+    let confidence = num(payload, "confidence").unwrap_or(0.0) * 100.0;
+    let language = str_at(payload, "language");
+    if text.trim().is_empty() {
+        format!("OCR · no text · {confidence:.0}% · {language}")
+    } else {
+        format!(
+            "OCR ({language}, {confidence:.0}%): {}",
+            truncate(text.trim(), 80)
+        )
+    }
+}
+
+fn project_inference_summary(payload: &Value) -> String {
+    let fields = project_fields(payload);
+    format!(
+        "{} · {:.0}% {} · {}",
+        fields.name,
+        fields.confidence * 100.0,
+        if fields.accepted {
+            "accepted"
+        } else {
+            "below threshold"
+        },
+        truncate(&fields.reason, 70)
+    )
+}
+
+fn capture_manifest_summary(payload: &Value, short_run: &str) -> String {
+    let focus = payload.get("focus").unwrap_or(&Value::Null);
+    let class = str_at(focus, "class");
+    let title = str_at(focus, "title");
+    let trigger = str_at(payload, "trigger");
+    let trigger = if trigger.is_empty() {
+        "capture"
+    } else {
+        trigger
+    };
+    let crops = payload
+        .get("crops")
+        .and_then(Value::as_array)
+        .map(|crops| crops.len())
+        .unwrap_or(0);
+    let stored = payload
+        .get("original")
+        .and_then(|original| original.get("stored"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let label = if !title.is_empty() {
+        truncate(title, 50)
+    } else if !class.is_empty() {
+        class.to_string()
+    } else {
+        "window".into()
+    };
+    let id = if short_run.is_empty() {
+        "Capture".to_string()
+    } else {
+        format!("Capture {short_run}")
+    };
+    format!(
+        "{id} · {trigger} · {label} · {crops} crop{} · {}",
+        if crops == 1 { "" } else { "s" },
+        if stored {
+            "original kept"
+        } else {
+            "original not stored"
+        }
+    )
+}
+
+fn capture_deleted_summary(payload: &Value, short_run: &str) -> String {
+    let scope = str_at(payload, "scope");
+    let scope = if scope.is_empty() { "artifact" } else { scope };
+    let reason = str_at(payload, "reason");
+    let id = if short_run.is_empty() {
+        "capture".to_string()
+    } else {
+        format!("capture {short_run}")
+    };
+    if reason.is_empty() {
+        format!("Deleted {scope} for {id}")
+    } else {
+        format!("Deleted {scope} for {id} · {}", truncate(reason, 60))
+    }
+}
+
+fn capture_curation_summary(payload: &Value, short_run: &str) -> String {
+    let decision = str_at(payload, "decision");
+    let outcome = str_at(payload, "outcome");
+    let applied = payload
+        .get("applied")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    format!(
+        "Curation {} for {} · {} · {}",
+        if decision.is_empty() {
+            "skip"
+        } else {
+            decision
+        },
+        if short_run.is_empty() {
+            "capture"
+        } else {
+            short_run
+        },
+        outcome,
+        if applied { "applied" } else { "not applied" }
+    )
+}
+
+fn memory_insight_summary(payload: &Value) -> String {
+    let patterns = payload
+        .get("patterns")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if patterns.is_empty() {
+        "Memory insight · no patterns above threshold".into()
+    } else {
+        let names: Vec<String> = patterns
+            .iter()
+            .take(3)
+            .filter_map(|pattern| {
+                pattern
+                    .get("title")
+                    .or_else(|| pattern.get("pattern"))
+                    .and_then(Value::as_str)
+                    .map(|name| truncate(name, 40))
+            })
+            .collect();
+        format!(
+            "Memory insight · {} pattern{} · {}",
+            patterns.len(),
+            if patterns.len() == 1 { "" } else { "s" },
+            names.join(", ")
+        )
+    }
+}
+
+fn generic_event_summary(payload: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(obj) = payload.as_object() {
+        for (key, value) in obj.iter().take(3) {
+            let part = match value {
+                Value::String(s) => {
+                    format!("{}: {}", key.replace('_', " "), truncate(s, 40))
+                }
+                Value::Number(n) => format!("{}: {}", key.replace('_', " "), n),
+                Value::Bool(b) => format!(
+                    "{}: {}",
+                    key.replace('_', " "),
+                    if *b { "yes" } else { "no" }
+                ),
+                _ => continue,
+            };
+            parts.push(part);
+        }
+    }
+    if parts.is_empty() {
+        "No details".into()
+    } else {
+        parts.join(" · ")
     }
 }
 
