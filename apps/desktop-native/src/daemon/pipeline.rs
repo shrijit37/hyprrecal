@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 use tokio::sync::{mpsc, watch};
@@ -15,15 +16,16 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::daemon::{
-    api::{ApiAdapters, OcrResponse, PostgresSink},
-    artifacts,
-    capture::Screenshotter,
+    capture::{CaptureResult, Screenshotter, hex_encode},
     config::Config,
     diff::{self, DiffStats, GrayImage, Rect},
-    focus::{FocusInference, FocusInfo, SkipDecision, SkipPhase, process_name, window_context},
+    focus::{
+        FocusInference, FocusInfo, SkipDecision, SkipPhase, SocketEnv, WindowContext, process_name,
+        window_context,
+    },
     jobs::JobScheduler,
+    ports::{DaemonDeps, FocusSource, OcrResponse, SharedStore},
     records,
-    store::SharedStore,
 };
 
 #[derive(Debug, Clone)]
@@ -105,10 +107,37 @@ pub struct CropRecord {
     pub bytes: usize,
 }
 
+struct CapturedFrame {
+    capture: CaptureResult,
+    stored_frame: Option<String>,
+}
+
+struct ManifestInput<'a> {
+    run_id: &'a str,
+    capture: &'a CaptureResult,
+    focus: &'a FocusInfo,
+    window: &'a WindowContext,
+    stored_frame: &'a Option<String>,
+    crops: &'a [CropRecord],
+    stats: &'a DiffStats,
+}
+
+struct OutcomeInput<'a> {
+    run_id: &'a str,
+    started_at: &'a str,
+    capture: &'a CaptureResult,
+    focus: &'a FocusInfo,
+    skips: &'a [SkipDecision],
+    stored_frame: &'a Option<String>,
+    stats: &'a DiffStats,
+    crops: &'a [CropRecord],
+}
+
 pub struct Pipeline {
     cfg: Config,
+    deps: DaemonDeps,
     store: SharedStore,
-    focus: FocusInference,
+    focus: Arc<dyn FocusSource>,
     screenshot: Screenshotter,
     previous: Option<GrayImage>,
     last_frame_sha: Option<String>,
@@ -127,24 +156,37 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    pub async fn new(cfg: Config, store: SharedStore) -> Result<Self> {
-        let focus = FocusInference::new(&cfg)?;
-        let screenshot = Screenshotter::new(&cfg);
-        let mut jobs = JobScheduler::new(cfg.clone(), store.clone())?;
-        jobs.start().await;
+    /// Compose with explicit dependencies. The composition root (`run.rs`,
+    /// the binaries, tests) builds `DaemonDeps` once from resolved paths,
+    /// clock, secrets and adapters; nothing inside the pipeline reads the
+    /// environment or the system clock.
+    pub fn new(cfg: Config, deps: DaemonDeps, store: SharedStore) -> Result<Self> {
+        let focus = match deps.focus_override.clone() {
+            Some(focus) => focus,
+            None => {
+                let mut focus = FocusInference::new(&cfg, deps.clock.clone())?;
+                focus.set_socket_env(SocketEnv::from_process());
+                Arc::new(focus)
+            }
+        };
+        let screenshot = Screenshotter::new(&cfg, deps.clock.clone());
+        let mut jobs = JobScheduler::new(cfg.clone(), deps.clone(), store.clone())?;
+        jobs.start();
         let (work_tx, work_rx) = mpsc::channel(8);
         let (config_tx, config_rx) = watch::channel(cfg.clone());
         let worker = tokio::spawn(Self::worker_loop(
             cfg.clone(),
+            deps.clone(),
             store.clone(),
             work_rx,
             config_rx.clone(),
         ));
         let (db_tx, db_rx) = mpsc::channel(32);
-        let db_task = tokio::spawn(Self::db_loop(store.clone(), db_rx, config_rx));
+        let db_task = tokio::spawn(Self::db_loop(deps.clone(), store.clone(), db_rx, config_rx));
         let (trigger_rx, trigger_task) = Self::spawn_trigger_listener(&cfg);
         Ok(Self {
             cfg,
+            deps,
             store,
             focus,
             screenshot,
@@ -176,7 +218,8 @@ impl Pipeline {
         }
         let (tx, rx) = mpsc::channel(8);
         let instance = cfg.daemon.instance.clone();
-        let task = tokio::spawn(crate::daemon::hypr_events::listen(instance, tx));
+        let env = SocketEnv::from_process();
+        let task = tokio::spawn(crate::daemon::hypr_events::listen(env, instance, tx));
         (Some(rx), Some(task))
     }
 
@@ -185,9 +228,13 @@ impl Pipeline {
         self.jobs.command_sender()
     }
 
-    pub async fn update_config(&mut self, cfg: Config) -> Result<()> {
-        self.focus.from_config_mut(&cfg)?;
-        self.screenshot = Screenshotter::new(&cfg);
+    pub fn update_config(&mut self, cfg: Config) -> Result<()> {
+        // A test-injected focus adapter keeps its original skip rules; only
+        // the built-in Hyprland adapter reloads them from the new config.
+        if self.deps.focus_override.is_none() {
+            self.focus.reload_config(&cfg)?;
+        }
+        self.screenshot = Screenshotter::new(&cfg, self.deps.clock.clone());
         self.jobs.update_config(cfg.clone())?;
         if let Some(task) = self.trigger_task.take() {
             task.abort();
@@ -263,9 +310,11 @@ impl Pipeline {
 
     pub async fn capture_once(&mut self) -> Result<()> {
         let run_id = Uuid::new_v4().to_string();
-        let started = chrono::Utc::now();
+        let started_iso = self.deps.clock.now_iso();
+        let started_ms = self.deps.clock.now_ms();
         self.last_idle = false;
-        let (focus, focus_unavailable) = focus_state(self.focus.current());
+        let (focus, focus_unavailable) =
+            focus_state(self.deps.clock.as_ref(), self.focus.current().await);
         let window = window_context(&focus);
         // Without a focus signal, class/title/workspace skip rules cannot be
         // evaluated. Fail closed before evaluating any rule or recording a
@@ -273,31 +322,7 @@ impl Pipeline {
         if let Some(reason) = focus_unavailable.as_deref()
             && self.cfg.privacy.require_focus
         {
-            self.store
-                .append_now(
-                    "focus_unavailable",
-                    &json!({"run_id": run_id, "reason": reason}),
-                )
-                .await?;
-            self.store
-                .append_now(
-                    "focus_observation",
-                    &json!({
-                        "run_id": run_id,
-                        "focus": focus,
-                        "window": window,
-                        "skips": [],
-                        "focus_unavailable": reason,
-                    }),
-                )
-                .await?;
-            self.store
-                .append_now(
-                    "capture_skipped",
-                    &json!({"run_id": run_id, "reason": reason}),
-                )
-                .await?;
-            self.record_run(&run_id, started.to_rfc3339(), "skipped", None)
+            self.record_focus_unavailable(&run_id, &started_iso, &focus, &window, reason)
                 .await?;
             warn!(reason, "focus unavailable; skipping capture (fail closed)");
             return Ok(());
@@ -307,20 +332,20 @@ impl Pipeline {
         // Capture-phase skip blocks the screenshot: disabling it must not drop
         // OCR/embedding/LLM skip decisions, or a private window could be
         // inferred/uploaded without consent.
-        let skips = self.focus.evaluate(&focus, &self.cfg);
+        let skips = self.focus.evaluate(&focus);
         let capture_skipped = self.cfg.capture.enforce_skip_list
             && skips
                 .iter()
                 .any(|s| s.phase == SkipPhase::Capture && s.skipped);
 
         self.store
-            .append_now(
+            .append_now_json(
                 "focus_observation",
                 &json!({
                     "run_id": run_id,
-                    "focus": focus,
-                    "window": window,
-                    "skips": skips,
+                    "focus": &focus,
+                    "window": &window,
+                    "skips": &skips,
                     "focus_unavailable": focus_unavailable,
                     "process_name": process_name(focus.pid),
                 }),
@@ -330,31 +355,126 @@ impl Pipeline {
         if capture_skipped {
             info!(reason = ?skips.iter().find(|s| s.skipped).map(|s| &s.reason), "window skipped");
             self.store
-                .append_now(
+                .append_now_json(
                     "capture_skipped",
                     &json!({"run_id": run_id, "skips": skips}),
                 )
                 .await?;
-            self.record_run(&run_id, started.to_rfc3339(), "skipped", None)
+            self.record_run(&run_id, started_iso.clone(), "skipped", None)
                 .await?;
             return Ok(());
         }
 
+        let Some(frame) = self
+            .capture_frame(&run_id, &started_iso, started_ms, &focus)
+            .await?
+        else {
+            return Ok(());
+        };
+        let (stats, crops) = self
+            .compute_diff(&run_id, &frame.capture, started_ms)
+            .await?;
+        self.store
+            .append_now_json(
+                "diff_result",
+                &json!({"run_id": run_id, "stats": stats, "crops": crops}),
+            )
+            .await?;
+
+        let manifest = self.build_manifest(ManifestInput {
+            run_id: &run_id,
+            capture: &frame.capture,
+            focus: &focus,
+            window: &window,
+            stored_frame: &frame.stored_frame,
+            crops: &crops,
+            stats: &stats,
+        });
+        let manifest_payload = serde_json::to_value(&manifest)?;
+        self.store
+            .append_now_json(records::MANIFEST_EVENT, &manifest_payload)
+            .await?;
+
+        let started_at = started_iso.clone();
+        self.record_run(
+            &run_id,
+            started_at.clone(),
+            if stats.is_idle { "idle" } else { "changed" },
+            Some(&stats),
+        )
+        .await?;
+        self.record_capture_outcome(OutcomeInput {
+            run_id: &run_id,
+            started_at: &started_at,
+            capture: &frame.capture,
+            focus: &focus,
+            skips: &skips,
+            stored_frame: &frame.stored_frame,
+            stats: &stats,
+            crops: &crops,
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn record_focus_unavailable(
+        &self,
+        run_id: &str,
+        started_at: &str,
+        focus: &FocusInfo,
+        window: &WindowContext,
+        reason: &str,
+    ) -> Result<()> {
+        self.store
+            .append_now_json(
+                "focus_unavailable",
+                &json!({"run_id": run_id, "reason": reason}),
+            )
+            .await?;
+        self.store
+            .append_now_json(
+                "focus_observation",
+                &json!({
+                    "run_id": run_id,
+                    "focus": focus,
+                    "window": window,
+                    "skips": [],
+                    "focus_unavailable": reason,
+                }),
+            )
+            .await?;
+        self.store
+            .append_now_json(
+                "capture_skipped",
+                &json!({"run_id": run_id, "reason": reason}),
+            )
+            .await?;
+        self.record_run(run_id, started_at.to_string(), "skipped", None)
+            .await
+    }
+
+    async fn capture_frame(
+        &self,
+        run_id: &str,
+        started_at: &str,
+        started_ms: i64,
+        focus: &FocusInfo,
+    ) -> Result<Option<CapturedFrame>> {
         let region = if self.cfg.capture.capture_focused_window {
             match focus.capture_region() {
                 Some(region) => Some(region),
                 None => {
                     let reason = "focused-window geometry unavailable";
                     self.store
-                        .append_now(
+                        .append_now_json(
                             "capture_skipped",
                             &json!({"run_id": run_id, "reason": reason}),
                         )
                         .await?;
-                    self.record_run(&run_id, started.to_rfc3339(), "skipped", None)
+                    self.record_run(run_id, started_at.to_string(), "skipped", None)
                         .await?;
                     warn!(reason, "capture skipped (fail closed)");
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         } else {
@@ -370,7 +490,7 @@ impl Pipeline {
             "full_frame" | "curated"
         ) {
             match self
-                .save_full_frame(&run_id, &capture.png_bytes, started.timestamp_millis())
+                .save_full_frame(run_id, &capture.png_bytes, started_ms)
                 .await
             {
                 Ok(path) => Some(path),
@@ -383,7 +503,7 @@ impl Pipeline {
             None
         };
         self.store
-            .append_now(
+            .append_now_json(
                 "frame",
                 &json!({
                     "run_id": run_id,
@@ -396,67 +516,88 @@ impl Pipeline {
                 }),
             )
             .await?;
+        Ok(Some(CapturedFrame {
+            capture,
+            stored_frame,
+        }))
+    }
 
+    async fn compute_diff(
+        &mut self,
+        run_id: &str,
+        capture: &CaptureResult,
+        captured_at_ms: i64,
+    ) -> Result<(DiffStats, Vec<CropRecord>)> {
         let unchanged_bytes = self.previous.is_some()
             && self.last_frame_sha.as_deref() == Some(capture.sha256.as_str());
         let (stats, crops) = if unchanged_bytes {
             (
-                diff::no_change_stats(capture.width, capture.height, &self.cfg.diff)?,
+                diff::no_change_stats(
+                    capture.width,
+                    capture.height,
+                    &self.cfg.diff,
+                    self.deps.clock.now_iso(),
+                )?,
                 Vec::new(),
             )
         } else {
             let gray = diff::rgba_to_gray(&capture.rgba)?;
             let current = GrayImage::new(capture.width, capture.height, gray)?;
-            let baseline = self
-                .previous
-                .as_ref()
-                .is_none_or(|prev| prev.width != current.width || prev.height != current.height);
-            let (stats, crops) = if baseline {
-                let mut stats = diff::compute(
-                    &current,
-                    &current,
-                    &self.cfg.diff,
-                    self.cfg.privacy.max_cropped_regions,
-                )?;
-                // The first frame and a layout or monitor change establish a
-                // new baseline instead of failing on old geometry.
-                stats.is_idle = false;
-                (stats, Vec::new())
-            } else {
-                let prev = self.previous.as_ref().expect("baseline checked");
-                let stats = diff::compute(
-                    prev,
-                    &current,
-                    &self.cfg.diff,
-                    self.cfg.privacy.max_cropped_regions,
-                )?;
-                let crops = self
-                    .save_crops(
-                        &run_id,
-                        &capture.rgba,
-                        capture.width,
-                        capture.height,
-                        &stats.regions,
-                        started.timestamp_millis(),
-                    )
-                    .await?;
-                (stats, crops)
+            let (stats, crops) = match self.previous.as_ref() {
+                Some(prev) if prev.width == current.width && prev.height == current.height => {
+                    let stats = diff::compute(
+                        prev,
+                        &current,
+                        &self.cfg.diff,
+                        self.cfg.privacy.max_cropped_regions,
+                        self.deps.clock.now_iso(),
+                    )?;
+                    let crops = self
+                        .save_crops(
+                            run_id,
+                            &capture.rgba,
+                            capture.width,
+                            capture.height,
+                            &stats.regions,
+                            captured_at_ms,
+                        )
+                        .await?;
+                    (stats, crops)
+                }
+                _ => {
+                    // The first frame and a layout or monitor change establish a
+                    // new baseline instead of failing on old geometry.
+                    let mut stats = diff::compute(
+                        &current,
+                        &current,
+                        &self.cfg.diff,
+                        self.cfg.privacy.max_cropped_regions,
+                        self.deps.clock.now_iso(),
+                    )?;
+                    stats.is_idle = false;
+                    (stats, Vec::new())
+                }
             };
             self.previous = Some(current);
             (stats, crops)
         };
         self.last_frame_sha = Some(capture.sha256.clone());
+        Ok((stats, crops))
+    }
 
-        self.store
-            .append_now(
-                "diff_result",
-                &json!({"run_id": run_id, "stats": stats, "crops": crops}),
-            )
-            .await?;
-
-        let manifest = records::CaptureManifest {
+    fn build_manifest(&self, input: ManifestInput<'_>) -> records::CaptureManifest {
+        let ManifestInput {
+            run_id,
+            capture,
+            focus,
+            window,
+            stored_frame,
+            crops,
+            stats,
+        } = input;
+        records::CaptureManifest {
             schema_version: records::MANIFEST_SCHEMA_VERSION,
-            run_id: run_id.clone(),
+            run_id: run_id.to_string(),
             captured_at: capture.timestamp.clone(),
             trigger: self.trigger.clone(),
             focus: focus.clone(),
@@ -480,27 +621,27 @@ impl Pipeline {
                 })
                 .collect(),
             diff: stats.clone(),
-        };
-        self.store
-            .append_now(records::MANIFEST_EVENT, &manifest)
-            .await?;
+        }
+    }
 
-        let started_at = started.to_rfc3339();
-        self.record_run(
-            &run_id,
-            started_at.clone(),
-            if stats.is_idle { "idle" } else { "changed" },
-            Some(&stats),
-        )
-        .await?;
-
+    async fn record_capture_outcome(&mut self, input: OutcomeInput<'_>) -> Result<()> {
+        let OutcomeInput {
+            run_id,
+            started_at,
+            capture,
+            focus,
+            skips,
+            stored_frame,
+            stats,
+            crops,
+        } = input;
         if stats.is_idle {
             self.store
-                .append_now(
+                .append_now_json(
                     "idle",
                     &json!({
                         "run_id": run_id,
-                        "since": self.previous.as_ref().map(|_| crate::daemon::config::now_iso()),
+                        "since": self.previous.as_ref().map(|_| self.deps.clock.now_iso()),
                         "changed_pixels": stats.changed_pixels,
                         "changed_ratio": stats.changed_ratio,
                         "threshold": self.cfg.diff.idle_changed_ratio,
@@ -512,66 +653,68 @@ impl Pipeline {
             // An idle frame has no downstream work, so it is complete now.
             record_processed(
                 &self.store,
-                &run_id,
-                &started_at,
+                run_id,
+                started_at,
                 "processed",
                 &ProcessingReport::default(),
                 None,
             )
             .await?;
-        } else if !needs_ocr_work(&self.cfg, &skips, &crops) {
+            return Ok(());
+        }
+        if !needs_ocr_work(&self.cfg, skips, crops) {
             // OCR is disabled or skipped, or there are no crops to read.
             record_processed(
                 &self.store,
-                &run_id,
-                &started_at,
+                run_id,
+                started_at,
                 "processed",
                 &ProcessingReport::default(),
                 None,
             )
             .await?;
-        } else {
-            let work = WorkItem {
-                run_id: run_id.clone(),
-                started_at: started_at.clone(),
-                focus,
-                skips: skips.clone(),
-                crops: crops.clone(),
-                frame_sha256: capture.sha256.clone(),
-                frame_path: stored_frame.clone(),
-            };
-            match self.work_tx.try_send(work) {
-                Ok(()) => debug!(run_id = %run_id, "queued OCR/embedding work"),
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    warn!("work queue full; dropping downstream inference for this frame");
-                    self.store
-                        .append_now(
-                            "work_dropped",
-                            &json!({"run_id": run_id, "reason": "queue_full"}),
-                        )
-                        .await?;
-                    record_processed(
-                        &self.store,
-                        &run_id,
-                        &started_at,
-                        "dropped",
-                        &ProcessingReport::default(),
-                        Some("queue_full"),
+            return Ok(());
+        }
+        let work = WorkItem {
+            run_id: run_id.to_string(),
+            started_at: started_at.to_string(),
+            focus: focus.clone(),
+            skips: skips.to_vec(),
+            crops: crops.to_vec(),
+            frame_sha256: capture.sha256.clone(),
+            frame_path: stored_frame.clone(),
+        };
+        match self.work_tx.try_send(work) {
+            Ok(()) => debug!(run_id = %run_id, "queued OCR/embedding work"),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                warn!("work queue full; dropping downstream inference for this frame");
+                self.store
+                    .append_now_json(
+                        "work_dropped",
+                        &json!({"run_id": run_id, "reason": "queue_full"}),
                     )
                     .await?;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    warn!("work queue closed");
-                    record_processed(
-                        &self.store,
-                        &run_id,
-                        &started_at,
-                        "failed",
-                        &ProcessingReport::default(),
-                        Some("queue_closed"),
-                    )
-                    .await?;
-                }
+                record_processed(
+                    &self.store,
+                    run_id,
+                    started_at,
+                    "dropped",
+                    &ProcessingReport::default(),
+                    Some("queue_full"),
+                )
+                .await?;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                warn!("work queue closed");
+                record_processed(
+                    &self.store,
+                    run_id,
+                    started_at,
+                    "failed",
+                    &ProcessingReport::default(),
+                    Some("queue_closed"),
+                )
+                .await?;
             }
         }
         Ok(())
@@ -593,9 +736,6 @@ impl Pipeline {
         ) {
             return Ok(Vec::new());
         }
-        let dir = Config::data_dir().join("crops").join(run_id);
-        tokio::fs::create_dir_all(&dir).await?;
-        artifacts::write_timestamp(&artifacts::crop_timestamp_path(&dir), captured_at_ms).await?;
         let mut out = Vec::with_capacity(regions.len());
         for (i, region) in regions.iter().enumerate() {
             let raw = diff::crop_rgba(rgba, width, height, region)?;
@@ -606,9 +746,12 @@ impl Pipeline {
             let png = encode_png(&raw, region.width, region.height)?;
             let mut hasher = Sha256::new();
             hasher.update(&png);
-            let sha = hex(&hasher.finalize());
-            let path = dir.join(format!("{i:03}.png"));
-            tokio::fs::write(&path, &png).await?;
+            let sha = hex_encode(&hasher.finalize());
+            let path = self
+                .deps
+                .artifacts
+                .write_crop(run_id, i, &png, captured_at_ms)
+                .await?;
             out.push(CropRecord {
                 region: region.clone(),
                 path,
@@ -631,20 +774,20 @@ impl Pipeline {
         if png.len() > self.cfg.privacy.max_cropped_bytes {
             anyhow::bail!("full frame exceeds max_cropped_bytes");
         }
-        let dir = Config::data_dir().join("frames");
-        tokio::fs::create_dir_all(&dir).await?;
-        let path = dir.join(format!("{run_id}.png"));
-        tokio::fs::write(&path, png).await?;
-        artifacts::write_timestamp(&artifacts::frame_timestamp_path(&path), captured_at_ms).await?;
+        let path = self
+            .deps
+            .artifacts
+            .write_frame(run_id, png, captured_at_ms)
+            .await?;
         let mut hasher = Sha256::new();
         hasher.update(png);
         debug!(
             run_id,
-            sha256 = %hex(&hasher.finalize()),
+            sha256 = %hex_encode(&hasher.finalize()),
             bytes = png.len(),
             "stored full frame"
         );
-        Ok(path.display().to_string())
+        Ok(path)
     }
 
     async fn record_run(
@@ -654,7 +797,7 @@ impl Pipeline {
         status: &str,
         stats: Option<&DiffStats>,
     ) -> Result<()> {
-        let completed_at = crate::daemon::config::now_iso();
+        let completed_at = self.deps.clock.now_iso();
         let record = json!({
             "id": run_id,
             "started_at": started_at,
@@ -662,7 +805,7 @@ impl Pipeline {
             "status": status,
             "diff": stats,
         });
-        self.store.append_now("capture_run", &record).await?;
+        self.store.append_now_json("capture_run", &record).await?;
         // PostgreSQL writes run on a bounded background queue so a slow or
         // unavailable database never blocks screenshot capture.
         if let Err(error) = self.db_tx.try_send(record) {
@@ -675,7 +818,7 @@ impl Pipeline {
                 reason, "postgres write dropped; LevelDB record retained"
             );
             self.store
-                .append_now(
+                .append_now_json(
                     "postgres_error",
                     &json!({"run_id": run_id, "error": reason}),
                 )
@@ -687,6 +830,7 @@ impl Pipeline {
     /// Background PostgreSQL writer. One bounded queue item at a time keeps
     /// capture latency independent of database latency.
     async fn db_loop(
+        deps: DaemonDeps,
         store: SharedStore,
         mut rx: mpsc::Receiver<Value>,
         mut config_rx: watch::Receiver<Config>,
@@ -696,12 +840,17 @@ impl Pipeline {
             if config_rx.has_changed().unwrap_or(false) {
                 cfg = config_rx.borrow_and_update().clone();
             }
-            let sink = PostgresSink::new(&cfg);
+            let resolved_uri = if cfg.database.uri_env.is_empty() {
+                cfg.database.configured_uri()
+            } else {
+                deps.secrets.get(&cfg.database.uri_env)
+            };
+            let sink = crate::adapters::api::PostgresSink::new(&cfg, resolved_uri);
             if let Err(e) = sink.insert_run(&record).await {
                 warn!(error = %e, "postgres sink unavailable; LevelDB record retained");
                 let run_id = record.get("id").and_then(Value::as_str).unwrap_or("");
                 let _ = store
-                    .append_now(
+                    .append_now_json(
                         "postgres_error",
                         &json!({"run_id": run_id, "error": e.to_string()}),
                     )
@@ -712,24 +861,18 @@ impl Pipeline {
 
     async fn worker_loop(
         cfg: Config,
+        deps: DaemonDeps,
         store: SharedStore,
         mut rx: mpsc::Receiver<WorkItem>,
         mut config_rx: watch::Receiver<Config>,
     ) {
-        let mut adapters = match ApiAdapters::new(cfg, store.clone()) {
-            Ok(a) => a,
-            Err(e) => {
-                warn!(error = %e, "API adapters unavailable; worker stopped");
-                return;
-            }
-        };
         let mut ocr_cache = OcrCache::default();
         while let Some(item) = rx.recv().await {
             if config_rx.has_changed().unwrap_or(false) {
-                let new_cfg = config_rx.borrow_and_update().clone();
-                adapters.update_config(new_cfg);
+                // The adapters read endpoints per call; nothing to refresh.
+                config_rx.borrow_and_update();
             }
-            let report = Self::process_work(&mut adapters, &store, &item, &mut ocr_cache).await;
+            let report = Self::process_work(&deps, &store, &item, &mut ocr_cache).await;
             let (outcome, reason) = if report.failed() {
                 ("failed", Some("one or more downstream calls failed"))
             } else {
@@ -748,10 +891,11 @@ impl Pipeline {
                 warn!(run_id = %item.run_id, error = %e, "could not record processing outcome");
             }
         }
+        drop(cfg);
     }
 
     async fn process_work(
-        adapters: &mut ApiAdapters,
+        deps: &DaemonDeps,
         store: &SharedStore,
         item: &WorkItem,
         ocr_cache: &mut OcrCache,
@@ -761,125 +905,24 @@ impl Pipeline {
             .skips
             .iter()
             .any(|s| s.phase == SkipPhase::Embedding && s.skipped);
-
-        let mut texts = Vec::new();
-        if self_ocr_ready(adapters, &item.skips) {
-            for crop in &item.crops {
-                report.ocr_attempted += 1;
-                let (response, cached) = if let Some(resp) = ocr_cache.get(&crop.sha256) {
-                    report.ocr_cached += 1;
-                    (Ok(resp.clone()), true)
-                } else {
-                    let bytes = match tokio::fs::read(&crop.path).await {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            report.ocr_failed += 1;
-                            warn!(run_id = %item.run_id, error = %e, "reading crop failed");
-                            continue;
-                        }
-                    };
-                    let response = adapters.ocr(&bytes, "eng").await;
-                    if let Ok(resp) = &response {
-                        ocr_cache.insert(crop.sha256.clone(), resp.clone());
-                    }
-                    (response, false)
-                };
-                match response {
-                    Ok(resp) => {
-                        report.ocr_succeeded += 1;
-                        if let Err(e) = store
-                            .append_now(
-                                "ocr_result",
-                                &json!({
-                                    "run_id": item.run_id,
-                                    "frame_sha256": item.frame_sha256,
-                                    "frame_path": item.frame_path,
-                                    "text": resp.text,
-                                    "confidence": resp.confidence,
-                                    "language": resp.language,
-                                    "crop_sha256": crop.sha256,
-                                    "crop_path": crop.path.display().to_string(),
-                                    "region": crop.region,
-                                    "cached": cached,
-                                }),
-                            )
-                            .await
-                        {
-                            warn!(run_id = %item.run_id, error = %e, "could not record OCR result");
-                        }
-                        if !resp.text.trim().is_empty() {
-                            texts.push(resp.text);
-                        }
-                    }
-                    Err(e) => {
-                        report.ocr_failed += 1;
-                        warn!(error = %e, "OCR call failed");
-                    }
-                }
-            }
-        }
-
-        if adapters.embeddings_enabled() && !embed_disabled && !texts.is_empty() {
-            report.embed_requests = 1;
-            match adapters.embed(&texts).await {
-                Ok(vectors) => {
-                    for (i, vector) in vectors.into_iter().enumerate() {
-                        let id = format!("{}:{i}", item.run_id);
-                        if !adapters.vector_store_enabled() {
-                            // Embeddings are only persisted through the vector
-                            // store; report the stage as unconfigured rather
-                            // than failed so processing can finish.
-                            continue;
-                        }
-                        report.vectors_attempted += 1;
-                        let metadata = json!({
-                            "run_id": item.run_id,
-                            "timestamp": item.focus.timestamp,
-                            "app": item.focus.app_key(),
-                            "class": item.focus.class,
-                            "title": item.focus.title,
-                            "workspace": item.focus.workspace_id,
-                            "project_hint": item.focus.initial_title,
-                            "text": texts.get(i).cloned().unwrap_or_default(),
-                            "frame_sha256": item.frame_sha256,
-                            "frame_path": item.frame_path,
-                        });
-                        match adapters.vector_upsert(&id, &vector, &metadata).await {
-                            Ok(()) => {
-                                report.vectors_succeeded += 1;
-                                if let Err(e) = store
-                                    .append_now(
-                                        "embedding",
-                                        &json!({
-                                            "run_id": item.run_id,
-                                            "id": id,
-                                            "model": "configured",
-                                            "dimensions": vector.len(),
-                                        }),
-                                    )
-                                    .await
-                                {
-                                    warn!(run_id = %item.run_id, error = %e, "could not record embedding");
-                                }
-                            }
-                            Err(e) => {
-                                report.vectors_failed += 1;
-                                warn!(error = %e, "vector upsert failed");
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    report.embed_failed = 1;
-                    warn!(error = %e, "embedding call failed");
-                }
-            }
+        let ocr_ready = deps.workers.ocr.ocr_enabled()
+            && !item
+                .skips
+                .iter()
+                .any(|s| s.phase == SkipPhase::Ocr && s.skipped);
+        let texts = if ocr_ready {
+            collect_ocr_texts(deps, store, item, ocr_cache, &mut report).await
+        } else {
+            Vec::new()
+        };
+        if deps.workers.embeddings.embeddings_enabled() && !embed_disabled && !texts.is_empty() {
+            embed_and_record(deps, store, item, &texts, &mut report).await;
         }
         report
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
-        self.jobs.shutdown().await?;
+        self.jobs.shutdown()?;
         if let Some(task) = self.trigger_task.take() {
             task.abort();
         }
@@ -894,6 +937,133 @@ impl Pipeline {
     }
 }
 
+async fn collect_ocr_texts(
+    deps: &DaemonDeps,
+    store: &SharedStore,
+    item: &WorkItem,
+    ocr_cache: &mut OcrCache,
+    report: &mut ProcessingReport,
+) -> Vec<String> {
+    let mut texts = Vec::new();
+    for crop in &item.crops {
+        report.ocr_attempted += 1;
+        let (response, cached) = if let Some(resp) = ocr_cache.get(&crop.sha256) {
+            report.ocr_cached += 1;
+            (Ok(resp.clone()), true)
+        } else {
+            let bytes = match deps.artifacts.read_crop(&crop.path).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    report.ocr_failed += 1;
+                    warn!(run_id = %item.run_id, error = %e, "reading crop failed");
+                    continue;
+                }
+            };
+            let response = deps.workers.ocr.ocr(&bytes, "eng").await;
+            if let Ok(resp) = &response {
+                ocr_cache.insert(crop.sha256.clone(), resp.clone());
+            }
+            (response, false)
+        };
+        match response {
+            Ok(resp) => {
+                report.ocr_succeeded += 1;
+                if let Err(e) = store
+                    .append_now_json(
+                        "ocr_result",
+                        &json!({
+                            "run_id": item.run_id,
+                            "frame_sha256": item.frame_sha256,
+                            "frame_path": item.frame_path,
+                            "text": resp.text,
+                            "confidence": resp.confidence,
+                            "language": resp.language,
+                            "crop_sha256": crop.sha256,
+                            "crop_path": crop.path.display().to_string(),
+                            "region": crop.region,
+                            "cached": cached,
+                        }),
+                    )
+                    .await
+                {
+                    warn!(run_id = %item.run_id, error = %e, "could not record OCR result");
+                }
+                if !resp.text.trim().is_empty() {
+                    texts.push(resp.text);
+                }
+            }
+            Err(e) => {
+                report.ocr_failed += 1;
+                warn!(error = %e, "OCR call failed");
+            }
+        }
+    }
+    texts
+}
+
+async fn embed_and_record(
+    deps: &DaemonDeps,
+    store: &SharedStore,
+    item: &WorkItem,
+    texts: &[String],
+    report: &mut ProcessingReport,
+) {
+    report.embed_requests = 1;
+    match deps.workers.embeddings.embed(texts).await {
+        Ok(vectors) => {
+            for (i, vector) in vectors.into_iter().enumerate() {
+                let id = format!("{}:{i}", item.run_id);
+                if !deps.workers.vector.vector_store_enabled() {
+                    // Embeddings are only persisted through the vector
+                    // store; report the stage as unconfigured rather
+                    // than failed so processing can finish.
+                    continue;
+                }
+                report.vectors_attempted += 1;
+                let metadata = json!({
+                    "run_id": item.run_id,
+                    "timestamp": item.focus.timestamp,
+                    "app": item.focus.app_key(),
+                    "class": item.focus.class,
+                    "title": item.focus.title,
+                    "workspace": item.focus.workspace_id,
+                    "project_hint": item.focus.initial_title,
+                    "text": texts.get(i).cloned().unwrap_or_default(),
+                    "frame_sha256": item.frame_sha256,
+                    "frame_path": item.frame_path,
+                });
+                match deps.workers.vector.upsert(&id, &vector, &metadata).await {
+                    Ok(()) => {
+                        report.vectors_succeeded += 1;
+                        if let Err(e) = store
+                            .append_now_json(
+                                "embedding",
+                                &json!({
+                                    "run_id": item.run_id,
+                                    "id": id,
+                                    "model": "configured",
+                                    "dimensions": vector.len(),
+                                }),
+                            )
+                            .await
+                        {
+                            warn!(run_id = %item.run_id, error = %e, "could not record embedding");
+                        }
+                    }
+                    Err(e) => {
+                        report.vectors_failed += 1;
+                        warn!(error = %e, "vector upsert failed");
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            report.embed_failed = 1;
+            warn!(error = %e, "embedding call failed");
+        }
+    }
+}
+
 async fn record_processed(
     store: &SharedStore,
     run_id: &str,
@@ -903,7 +1073,7 @@ async fn record_processed(
     reason: Option<&str>,
 ) -> Result<()> {
     store
-        .append_now(
+        .append_now_json(
             "capture_processed",
             &json!({
                 "run_id": run_id,
@@ -928,16 +1098,6 @@ fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
         writer.write_image_data(rgba)?;
     }
     Ok(buf)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const H: &[u8] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push(H[(b >> 4) as usize] as char);
-        s.push(H[(b & 15) as usize] as char);
-    }
-    s
 }
 
 fn next_capture_delay(interval: Duration, idle_debounce_secs: u64, idle: bool) -> Duration {
@@ -966,12 +1126,15 @@ async fn recv_trigger(rx: &mut Option<mpsc::Receiver<()>>) -> Option<()> {
 
 /// Map a focus query result to a focus record plus an optional unavailability
 /// reason. Only a failed query is "unavailable": no focused window is normal.
-fn focus_state(result: Result<Option<FocusInfo>>) -> (FocusInfo, Option<String>) {
+fn focus_state(
+    clock: &dyn crate::daemon::ports::Clock,
+    result: Result<Option<FocusInfo>>,
+) -> (FocusInfo, Option<String>) {
     match result {
         Ok(Some(focus)) => (focus, None),
         Ok(None) => (
             FocusInfo {
-                timestamp: crate::daemon::config::now_iso(),
+                timestamp: clock.now_iso(),
                 ..Default::default()
             },
             None,
@@ -980,7 +1143,7 @@ fn focus_state(result: Result<Option<FocusInfo>>) -> (FocusInfo, Option<String>)
             warn!(error = %e, "focus unavailable");
             (
                 FocusInfo {
-                    timestamp: crate::daemon::config::now_iso(),
+                    timestamp: clock.now_iso(),
                     ..Default::default()
                 },
                 Some(format!("focus unavailable: {e}")),
@@ -989,18 +1152,15 @@ fn focus_state(result: Result<Option<FocusInfo>>) -> (FocusInfo, Option<String>)
     }
 }
 
-fn self_ocr_ready(adapters: &ApiAdapters, skips: &[SkipDecision]) -> bool {
-    adapters.ocr_enabled() && !skips.iter().any(|s| s.phase == SkipPhase::Ocr && s.skipped)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn no_focused_window_is_not_unavailable() {
-        let (focus, unavailable) = focus_state(Ok(None));
-        assert!(!focus.timestamp.is_empty());
+        let clock = crate::adapters::runtime::FixedClock(0);
+        let (focus, unavailable) = focus_state(&clock, Ok(None));
+        assert_eq!(focus.timestamp, "1970-01-01T00:00:00.000Z");
         assert!(unavailable.is_none());
     }
 
@@ -1025,7 +1185,8 @@ mod tests {
 
     #[test]
     fn focus_query_error_is_unavailable() {
-        let (_, unavailable) = focus_state(Err(anyhow::anyhow!("socket missing")));
+        let clock = crate::adapters::runtime::FixedClock(0);
+        let (_, unavailable) = focus_state(&clock, Err(anyhow::anyhow!("socket missing")));
         assert!(unavailable.unwrap().contains("socket missing"));
     }
 
@@ -1043,12 +1204,13 @@ mod tests {
             reason: "private".to_string(),
             ..Default::default()
         }];
-        let inference = FocusInference::new(&cfg).unwrap();
+        let inference =
+            FocusInference::new(&cfg, Arc::new(crate::adapters::runtime::FixedClock(0))).unwrap();
         let focus = FocusInfo {
             title: "secret notes".to_string(),
             ..Default::default()
         };
-        let skips = inference.evaluate(&focus, &cfg);
+        let skips = inference.evaluate(&focus);
         // `enforce_skip_list` gates capture at the call site only; the OCR and
         // embedding decisions must remain so private windows are never inferred.
         assert!(skips.iter().any(|s| s.phase == SkipPhase::Ocr && s.skipped));

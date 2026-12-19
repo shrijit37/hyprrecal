@@ -1,19 +1,25 @@
 //! HTTP adapters for OCR, embeddings, vector store, LLM, and PostgreSQL.
 //!
 //! All adapters:
-//! - read API keys from environment (never from config/logging)
+//! - read API keys through the `SecretSource` port (never from config/logging)
 //! - enforce timeouts and bounded retries
 //! - log every request/response (redacted) to LevelDB via the caller
 //! - never block the capture loop (called from a separate worker task)
 
 use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{env, time::Duration};
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
-use crate::daemon::{config::Config, store::SharedStore};
+use crate::adapters::runtime::SystemClock;
+use crate::daemon::config::Config;
+use crate::daemon::ports::{
+    Clock, EmbeddingClient, LlmClient, OcrClient, OcrResponse, RunSink, SecretSource, SharedStore,
+    VectorSink, vector_store_path,
+};
 
 /// Hard cap for every HTTP response body. Keeps a hostile endpoint from
 /// exhausting daemon memory.
@@ -48,13 +54,13 @@ pub struct ApiCallRecord {
 }
 
 impl ApiCallRecord {
-    fn new(adapter: &str, endpoint: &str, method: &str) -> Self {
+    fn new(adapter: &str, endpoint: &str, method: &str, clock: &dyn Clock) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
             adapter: adapter.to_string(),
             endpoint_host: endpoint_host(endpoint),
             method: method.to_string(),
-            started_at: crate::daemon::config::now_iso(),
+            started_at: clock.now_iso(),
             completed_at: String::new(),
             duration_ms: 0,
             status: "pending".to_string(),
@@ -70,8 +76,9 @@ impl ApiCallRecord {
         mut self,
         started: std::time::Instant,
         result: &Result<(u16, usize, String)>,
+        clock: &dyn Clock,
     ) -> Self {
-        self.completed_at = crate::daemon::config::now_iso();
+        self.completed_at = clock.now_iso();
         self.duration_ms = started.elapsed().as_millis() as u64;
         match result {
             Ok((status, bytes, _)) => {
@@ -175,11 +182,12 @@ async fn read_bounded_body(resp: &mut reqwest::Response, limit: usize) -> Result
     Ok(out)
 }
 
-fn api_key(env_name: &str) -> Result<Option<String>> {
+/// API-key lookup through the secret-source port.
+fn api_key(secrets: &dyn SecretSource, env_name: &str) -> Option<String> {
     if env_name.is_empty() {
-        return Ok(None);
+        return None;
     }
-    Ok(env::var(env_name).ok().filter(|s| !s.is_empty()))
+    secrets.get(env_name).filter(|s| !s.is_empty())
 }
 
 fn auth_headers(key: Option<&str>) -> Result<HeaderMap> {
@@ -197,15 +205,34 @@ pub struct ApiAdapters {
     http: reqwest::Client,
     cfg: Config,
     store: SharedStore,
+    secrets: Arc<dyn SecretSource>,
+    clock: Arc<dyn Clock>,
+    data_dir: std::path::PathBuf,
 }
 
 impl ApiAdapters {
-    pub fn new(cfg: Config, store: SharedStore) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(2)
-            .build()?;
-        Ok(Self { http, cfg, store })
+    pub fn new(
+        cfg: Config,
+        store: SharedStore,
+        secrets: Arc<dyn SecretSource>,
+        data_dir: std::path::PathBuf,
+    ) -> Result<Self> {
+        let http = crate::adapters::runtime::http_client(30_000)?;
+        Ok(Self {
+            http,
+            cfg,
+            store,
+            secrets,
+            clock: Arc::new(SystemClock),
+            data_dir,
+        })
+    }
+
+    /// Inject the clock too, so tests can make `api_call` timestamps
+    /// deterministic.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn ocr_enabled(&self) -> bool {
@@ -297,7 +324,7 @@ impl ApiAdapters {
         if !self.cfg.ocr.enabled {
             bail!("OCR adapter disabled");
         }
-        let key = api_key(&self.cfg.ocr.api_key_env)?;
+        let key = api_key(self.secrets.as_ref(), &self.cfg.ocr.api_key_env);
         let headers = auth_headers(key.as_deref())?;
         let payload = serde_json::json!({
             "image_base64": base64_encode(png_crop),
@@ -305,7 +332,8 @@ impl ApiAdapters {
             "language": language,
         });
         let body = serde_json::to_vec(&payload)?;
-        let mut record = ApiCallRecord::new("ocr", &self.cfg.ocr.endpoint, "POST");
+        let mut record =
+            ApiCallRecord::new("ocr", &self.cfg.ocr.endpoint, "POST", self.clock.as_ref());
         record.bytes_sent = body.len();
         let started = std::time::Instant::now();
         let result = self
@@ -318,17 +346,27 @@ impl ApiAdapters {
                 &mut record,
             )
             .await;
-        let record = record.finish(started, &result);
-        let ts = chrono::Utc::now().timestamp_millis();
-        self.store.append("api_call", ts, &record).await?;
+        let record = record.finish(started, &result, self.clock.as_ref());
+        let ts = self.clock.now_ms();
+        let payload = serde_json::to_value(&record)?;
+        self.store.append_json("api_call", ts, &payload).await?;
         // Reuse the single response body from send_with_retries. Issuing a
         // second request here doubled OCR cost and latency for every crop.
         let (_, _, body) = result?;
-        ocr_response_from_body(&body)
+        let OcrResponseBody {
+            text,
+            confidence,
+            language,
+        } = ocr_response_from_body(&body)?;
+        Ok(OcrResponse {
+            text,
+            confidence,
+            language,
+        })
     }
 
     async fn send_json(&self, endpoint: &str, key_env: &str, body: &Value) -> Result<Value> {
-        let key = api_key(key_env)?;
+        let key = api_key(self.secrets.as_ref(), key_env);
         let headers = auth_headers(key.as_deref())?;
         let bytes = serde_json::to_vec(body)?;
         // One deadline for the whole exchange: send, bounded body read and
@@ -374,14 +412,14 @@ impl ApiAdapters {
             bail!("vector store adapter disabled");
         }
         if self.cfg.vector_store.adapter == "local" {
-            let record = crate::daemon::vector::VectorRecord {
+            let record = crate::adapters::vector::VectorRecord {
                 id: id.to_string(),
                 vector: vector.to_vec(),
                 metadata: metadata.clone(),
-                created_at_ms: chrono::Utc::now().timestamp_millis(),
+                created_at_ms: self.clock.now_ms(),
             };
-            return crate::daemon::vector::upsert_local(
-                &crate::daemon::vector::store_path(&self.cfg),
+            return crate::adapters::vector::upsert_local(
+                &vector_store_path(&self.data_dir(), &self.cfg.vector_store.collection),
                 &record,
             )
             .await;
@@ -418,29 +456,73 @@ impl ApiAdapters {
         self.send_json(&self.cfg.llm.endpoint, &self.cfg.llm.api_key_env, &payload)
             .await
     }
+
+    fn data_dir(&self) -> std::path::PathBuf {
+        self.data_dir.clone()
+    }
+}
+
+#[async_trait]
+impl OcrClient for ApiAdapters {
+    fn ocr_enabled(&self) -> bool {
+        ApiAdapters::ocr_enabled(self)
+    }
+
+    async fn ocr(&self, png_crop: &[u8], language: &str) -> Result<OcrResponse> {
+        ApiAdapters::ocr(self, png_crop, language).await
+    }
+}
+
+#[async_trait]
+impl EmbeddingClient for ApiAdapters {
+    fn embeddings_enabled(&self) -> bool {
+        ApiAdapters::embeddings_enabled(self)
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        ApiAdapters::embed(self, texts).await
+    }
+}
+
+#[async_trait]
+impl VectorSink for ApiAdapters {
+    fn vector_store_enabled(&self) -> bool {
+        ApiAdapters::vector_store_enabled(self)
+    }
+
+    async fn upsert(&self, id: &str, vector: &[f32], metadata: &Value) -> Result<()> {
+        ApiAdapters::vector_upsert(self, id, vector, metadata).await
+    }
+}
+
+#[async_trait]
+impl LlmClient for ApiAdapters {
+    async fn llm(&self, messages: Vec<Value>, tools: Vec<Value>) -> Result<Value> {
+        ApiAdapters::llm(self, messages, tools).await
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OcrResponse {
+pub struct OcrResponseBody {
     pub text: String,
     pub confidence: f32,
     pub language: String,
 }
 
 /// Parse the body of the single OCR HTTP response.
-fn ocr_response_from_body(body: &str) -> Result<OcrResponse> {
+fn ocr_response_from_body(body: &str) -> Result<OcrResponseBody> {
     let raw: Value = serde_json::from_str(body).context("OCR returned invalid JSON")?;
-    parse_ocr_response(&raw)
+    Ok(parse_ocr_response(&raw))
 }
 
-fn parse_ocr_response(v: &Value) -> Result<OcrResponse> {
+fn parse_ocr_response(v: &Value) -> OcrResponseBody {
     if let Some(arr) = v.get("texts").and_then(|x| x.as_array()) {
         let text = arr
             .iter()
             .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
             .collect::<Vec<_>>()
             .join("\n");
-        return Ok(OcrResponse {
+        return OcrResponseBody {
             text,
             confidence: v.get("confidence").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
             language: v
@@ -448,7 +530,7 @@ fn parse_ocr_response(v: &Value) -> Result<OcrResponse> {
                 .and_then(|x| x.as_str())
                 .unwrap_or("unknown")
                 .to_string(),
-        });
+        };
     }
     let text = v
         .get("text")
@@ -456,7 +538,7 @@ fn parse_ocr_response(v: &Value) -> Result<OcrResponse> {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    Ok(OcrResponse {
+    OcrResponseBody {
         text,
         confidence: v.get("confidence").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
         language: v
@@ -464,7 +546,7 @@ fn parse_ocr_response(v: &Value) -> Result<OcrResponse> {
             .and_then(|x| x.as_str())
             .unwrap_or("unknown")
             .to_string(),
-    })
+    }
 }
 
 fn parse_embeddings_response(v: &Value) -> Result<Vec<Vec<f32>>> {
@@ -605,14 +687,21 @@ pub struct PostgresSink {
 }
 
 impl PostgresSink {
-    pub fn new(cfg: &Config) -> Self {
-        let uri = cfg.database.resolved_uri();
-        let enabled = uri.is_some();
+    /// Build from a config plus the composition root's resolved database URI
+    /// (the `uri_env` lookup happens once, through the secret source).
+    pub fn new(cfg: &Config, resolved_uri: Option<String>) -> Self {
+        let enabled = resolved_uri.is_some();
         Self {
-            uri,
+            uri: resolved_uri,
             schema: cfg.database.schema.clone(),
             enabled,
         }
+    }
+
+    /// Convenience for callers that only have the config document: the
+    /// configured `database.uri` field with no env override.
+    pub fn from_config(cfg: &Config) -> Self {
+        Self::new(cfg, cfg.database.configured_uri())
     }
 
     pub fn enabled(&self) -> bool {
@@ -704,6 +793,13 @@ impl PostgresSink {
     }
 }
 
+#[async_trait]
+impl RunSink for PostgresSink {
+    async fn insert_run(&self, record: &Value) -> Result<()> {
+        PostgresSink::insert_run(self, record).await
+    }
+}
+
 /// Fill the schema placeholder of a migration. The schema is validated
 /// before this runs, so the result is a plain identifier.
 fn render_migration(sql: &str, schema: &str) -> String {
@@ -741,10 +837,10 @@ mod tests {
     #[test]
     fn parses_ocr_shapes() {
         let v = serde_json::json!({"text": "hello", "confidence": 0.9, "language": "eng"});
-        let r = parse_ocr_response(&v).unwrap();
+        let r = parse_ocr_response(&v);
         assert_eq!(r.text, "hello");
         let v2 = serde_json::json!({"texts": [{"text": "a"}, {"text": "b"}]});
-        assert_eq!(parse_ocr_response(&v2).unwrap().text, "a\nb");
+        assert_eq!(parse_ocr_response(&v2).text, "a\nb");
     }
 
     #[test]
@@ -871,11 +967,15 @@ mod tests {
     #[test]
     fn postgres_sink_uses_configured_uri() {
         let mut cfg = Config::default();
-        cfg.database.uri_env = "HYPRRECAL_TEST_DB_URI_UNSET_XYZ".to_string();
         cfg.database.uri = "postgresql://user@host/db".to_string();
-        let sink = PostgresSink::new(&cfg);
+        let sink = PostgresSink::from_config(&cfg);
         assert!(sink.enabled());
         assert_eq!(sink.uri.as_deref(), Some("postgresql://user@host/db"));
+
+        // The composition root passes the env-resolved URI; config alone is
+        // not read from the environment anymore.
+        let disabled = PostgresSink::new(&cfg, None);
+        assert!(!disabled.enabled());
     }
 
     #[test]

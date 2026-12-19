@@ -5,11 +5,13 @@ pub mod health;
 pub mod notes;
 mod private_fs;
 pub mod snapshot;
+pub mod timeline;
 
+use crate::daemon::activity::ActivityBlock;
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -78,7 +80,7 @@ pub struct AppState {
     pub health: Resource<Option<health::DaemonHealth>, String>,
     pub notes: Resource<Vec<notes::Note>, String>,
     pub descriptions: Resource<HashMap<String, captures::CaptureDescription>, String>,
-    pub run_crops: Resource<Vec<captures::CropImage>, String>,
+    pub run_media: Resource<captures::RunMedia, String>,
     pub config_draft: Signal<Value>,
     pub config_loaded: Signal<bool>,
     pub config_error: Signal<Option<String>>,
@@ -87,6 +89,8 @@ pub struct AppState {
     pub note_title: Signal<String>,
     pub note_content: Signal<String>,
     pub selected_run_id: Signal<Option<String>>,
+    pub selected_time_ms: Signal<Option<i64>>,
+    pub effective: Memo<timeline::TimelineAnchor>,
     pub run_description: Signal<String>,
     pub chat_messages: Signal<Vec<chat::ChatMessage>>,
     pub chat_input: Signal<String>,
@@ -107,33 +111,32 @@ impl AppState {
         });
     }
 
-    #[allow(clippy::too_many_lines)]
-    pub fn new() -> Self {
-        let page = signal(Page::Dashboard);
-        let refresh_tick = signal(0_u64);
-        let config_draft = signal(Value::Null);
-        let config_loaded = signal(false);
-        let config_error = signal(None::<String>);
-        let save_status = signal(None::<SaveStatus>);
-        let selected_run_id = signal(None::<String>);
-
-        // Resources reload whenever their source changes. File/socket IO runs
-        // through `blocking`, so the engine thread never waits on it.
+    /// Resources reload whenever their source changes. File/socket IO runs
+    /// through `blocking`, so the engine thread never waits on it.
+    #[allow(clippy::type_complexity)]
+    fn init_resources(
+        refresh_tick: Signal<u64>,
+    ) -> (
+        Resource<Option<snapshot::UiSnapshot>, String>,
+        Resource<Option<health::DaemonHealth>, String>,
+        Resource<Vec<notes::Note>, String>,
+        Resource<HashMap<String, captures::CaptureDescription>, String>,
+    ) {
         let snapshot = resource(
             move || Some(refresh_tick.get()),
             move |_tick, _info| async move {
-                blocking(|| snapshot::load_snapshot().map_err(|e| e.to_string()))
+                blocking(snapshot::load_snapshot)
                     .await
-                    .map_err(|e| format!("snapshot task: {e}"))?
+                    .map_err(|e| format!("snapshot task: {e}"))
                     .map(Some)
             },
         );
         let health = resource(
             move || Some(refresh_tick.get()),
             move |_tick, _info| async move {
-                blocking(|| health::load_health().map_err(|e| e.to_string()))
+                blocking(health::load_health)
                     .await
-                    .map_err(|e| format!("health task: {e}"))?
+                    .map_err(|e| format!("health task: {e}"))
                     .map(Some)
             },
         );
@@ -153,14 +156,65 @@ impl AppState {
                     .map_err(|e| format!("descriptions task: {e}"))?
             },
         );
-        let run_crops = resource(
-            move || selected_run_id.get(),
+        (snapshot, health, notes, descriptions)
+    }
+
+    pub fn new() -> Self {
+        let page = signal(Page::Dashboard);
+        let refresh_tick = signal(0_u64);
+        let config_draft = signal(Value::Null);
+        let config_loaded = signal(false);
+        let config_error = signal(None::<String>);
+        let save_status = signal(None::<SaveStatus>);
+        let selected_run_id = signal(None::<String>);
+        let selected_time_ms = signal(None::<i64>);
+        let run_description = signal(String::new());
+        let (snapshot, health, notes, descriptions) = Self::init_resources(refresh_tick);
+        let effective = computed(move || {
+            let snapshot = snapshot.get().flatten();
+            let (events, window): (&[Value], Option<&crate::daemon::activity::ActivityWindow>) =
+                match &snapshot {
+                    Some(s) => (s.events.as_slice(), Some(&s.activity)),
+                    None => (&[], None),
+                };
+            timeline::anchor(
+                events,
+                selected_run_id.get().as_deref(),
+                selected_time_ms.get(),
+                window,
+            )
+        });
+        let run_media = resource(
+            move || effective.get().run_id,
             move |run_id, _info| async move {
-                blocking(move || captures::load_crops(&run_id).map_err(|e| e.to_string()))
+                blocking(move || captures::load_run_media(&run_id).map_err(|e| e.to_string()))
                     .await
-                    .map_err(|e| format!("crops task: {e}"))?
+                    .map_err(|e| format!("media task: {e}"))?
             },
         );
+        // Load the saved description only when the focused run changes. A
+        // periodic snapshot refresh must not overwrite an in-progress edit.
+        let description_loaded_for = signal(None::<String>);
+        effect(move || {
+            let Some(run_id) = effective.get().run_id else {
+                if description_loaded_for.get_untracked().is_some() {
+                    description_loaded_for.set(None);
+                }
+                return;
+            };
+            if description_loaded_for.get_untracked().as_deref() == Some(run_id.as_str()) {
+                return;
+            }
+            let Some(descriptions) = descriptions.get() else {
+                return;
+            };
+            let description = descriptions
+                .get(&run_id)
+                .map(|d| d.description.clone())
+                .unwrap_or_default();
+            run_description.set(description);
+            description_loaded_for.set(Some(run_id));
+        });
 
         let state = Self {
             page,
@@ -169,7 +223,7 @@ impl AppState {
             health,
             notes,
             descriptions,
-            run_crops,
+            run_media,
             config_draft,
             config_loaded,
             config_error,
@@ -178,7 +232,9 @@ impl AppState {
             note_title: signal(String::new()),
             note_content: signal(String::new()),
             selected_run_id,
-            run_description: signal(String::new()),
+            selected_time_ms,
+            effective,
+            run_description,
             chat_messages: signal(Vec::new()),
             chat_input: signal(String::new()),
             chat_busy: signal(false),
@@ -275,15 +331,15 @@ impl AppState {
         self.daemon_autostarted.set(true);
         let this = self.clone();
         self.spawn_app(async move {
-            let health = blocking(|| health::load_health().map_err(|e| e.to_string())).await;
-            if let Ok(Ok(h)) = health
+            let health = blocking(health::load_health).await;
+            if let Ok(h) = health
                 && h.daemon_running
             {
                 return;
             }
             // A live socket answers even when the pid file is missing.
-            let live = blocking(|| snapshot::load_snapshot().map_err(|e| e.to_string())).await;
-            if let Ok(Ok(s)) = live
+            let live = blocking(snapshot::load_snapshot).await;
+            if let Ok(s) = live
                 && s.source == "daemon-socket"
                 && s.pid.is_some()
             {
@@ -315,10 +371,12 @@ impl AppState {
             // The daemon runs on a blocking thread; its result comes back to
             // this task, so signals are only touched on the engine thread.
             let result = blocking(|| {
-                let config_path = crate::daemon::config::Config::default_path();
-                let cfg = crate::daemon::config::Config::load_or_default(&config_path)
+                let paths = crate::adapters::runtime::paths_from_env();
+                let cfg = crate::daemon::config::Config::load_or_default(&paths.config_path)
                     .map_err(|e| format!("Config load failed: {e}"))?;
-                crate::daemon::run::run(cfg, config_path)
+                let clock: std::sync::Arc<dyn crate::daemon::ports::Clock> =
+                    std::sync::Arc::new(crate::adapters::runtime::SystemClock);
+                crate::daemon::run::run_with(cfg, paths.config_path.clone(), paths, clock)
                     .map_err(|e| format!("Daemon exited: {e:#}"))
             })
             .await;
@@ -415,20 +473,34 @@ impl AppState {
         });
     }
 
-    /// Pick a capture run for the screenshot viewer, loading its saved
-    /// description into the editor.
+    /// Pick a capture run for the screenshot stage and update the selected
+    /// time to the run's timestamp.
     pub fn select_run(&self, run_id: String) {
-        let description = self
-            .descriptions
-            .get()
-            .and_then(|map| map.get(&run_id).map(|d| d.description.clone()))
-            .unwrap_or_default();
-        self.run_description.set(description);
+        let time_ms = self.snapshot.get().flatten().and_then(|s| {
+            timeline::capture_runs(&s.events)
+                .into_iter()
+                .find(|run| run.run_id == run_id)
+                .map(|run| run.time_ms)
+        });
+        if let Some(time_ms) = time_ms {
+            self.selected_time_ms.set(Some(time_ms));
+        }
         self.selected_run_id.set(Some(run_id));
     }
 
+    /// Select one activity block. The block anchors the stage to its newest
+    /// capture run, or leaves the stage without a run when the block has none.
+    pub fn select_block(&self, block: &ActivityBlock) {
+        let latest = self.snapshot.get().flatten().and_then(|s| {
+            let runs = timeline::capture_runs(&s.events);
+            timeline::latest_run_in_block(&runs, block).cloned()
+        });
+        self.selected_time_ms.set(Some(block.start_ms));
+        self.selected_run_id.set(latest.map(|run| run.run_id));
+    }
+
     pub fn save_run_description(&self) {
-        let Some(run_id) = self.selected_run_id.get() else {
+        let Some(run_id) = self.effective.get().run_id else {
             self.save_status
                 .set(Some(SaveStatus::err("No capture run selected.")));
             return;
@@ -476,15 +548,13 @@ impl AppState {
         if draft.trim().is_empty() {
             return;
         }
-        let this = self.clone();
         let snapshot = self.snapshot.get().flatten();
         let context = chat::context_from_snapshot(snapshot.as_ref());
-        let snapshot_events = std::sync::Arc::new(
-            snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.events.clone())
-                .unwrap_or_default(),
-        );
+        let events = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.events.clone())
+            .unwrap_or_default();
+        let snapshot_events = std::sync::Arc::new(events);
         let mut history = self.chat_messages.get();
         let prior_len = history.len();
         history.push(chat::ChatMessage::user(draft.clone()));
@@ -492,128 +562,13 @@ impl AppState {
         self.chat_input.set(String::new());
         self.chat_error.set(None);
         self.chat_busy.set(true);
-        self.spawn_app(async move {
-            let cfg = blocking(|| {
-                crate::daemon::config::Config::load_or_default(
-                    &crate::daemon::config::Config::default_path(),
-                )
-                .map_err(|e| e.to_string())
-            })
-            .await
-            .ok()
-            .and_then(std::result::Result::ok);
-            let allowed_tools = cfg
-                .as_ref()
-                .map(|c| c.chat.allowed_tools.clone())
-                .unwrap_or_default();
-            let mut tools = cfg.as_ref().map(chat::local_tool_specs).unwrap_or_default();
-            let mut mcp_client: Option<crate::daemon::mcp::McpClient> = None;
-            if let Some(cfg) = &cfg
-                && cfg.mcp.enabled
-            {
-                match crate::daemon::mcp::McpClient::new(&cfg.mcp) {
-                    Ok(client) => match client.list_tools(&allowed_tools).await {
-                        Ok(list) => {
-                            tools.extend(list.iter().map(chat::ToolSpec::from_mcp));
-                            mcp_client = Some(client);
-                        }
-                        Err(e) => this.chat_error.set(Some(format!("MCP: {e:#}"))),
-                    },
-                    Err(e) => this.chat_error.set(Some(format!("MCP: {e:#}"))),
-                }
-            }
-
-            let mut pending_tool_calls = false;
-            let mut failed = false;
-            for _round in 0..chat::MAX_TOOL_ROUNDS {
-                let history_now = this.chat_messages.get();
-                let context_now = context.clone();
-                let tools_now = tools.clone();
-                let result = blocking(move || {
-                    chat::send(&history_now, &context_now, &tools_now).map_err(|e| format!("{e:#}"))
-                })
-                .await;
-                let reply = match result {
-                    Ok(Ok(reply)) => reply,
-                    Ok(Err(e)) => {
-                        this.chat_error.set(Some(e));
-                        failed = true;
-                        break;
-                    }
-                    Err(e) => {
-                        this.chat_error.set(Some(format!("chat task: {e}")));
-                        failed = true;
-                        break;
-                    }
-                };
-                if reply.tool_calls.is_empty() {
-                    pending_tool_calls = false;
-                    this.chat_messages.update(|messages| {
-                        messages.push(chat::ChatMessage::assistant(reply.content))
-                    });
-                    break;
-                }
-                pending_tool_calls = true;
-                let calls = reply.tool_calls.clone();
-                this.chat_messages.update(|messages| {
-                    messages.push(chat::ChatMessage::assistant_tool_calls(
-                        reply.content,
-                        calls.clone(),
-                    ))
-                });
-                for call in calls {
-                    let output =
-                        if crate::daemon::mcp::McpTool::parse_qualified(&call.name).is_some() {
-                            match &mcp_client {
-                                Some(client) => client
-                                    .call_tool(&call.name, &call.arguments, &allowed_tools)
-                                    .await
-                                    .unwrap_or_else(|e| format!("MCP error: {e:#}")),
-                                None => "MCP error: no MCP client".into(),
-                            }
-                        } else {
-                            let name = call.name.clone();
-                            let arguments = call.arguments.clone();
-                            let allowed = allowed_tools.clone();
-                            let events = snapshot_events.clone();
-                            match blocking(move || {
-                                chat::execute_local_tool(&name, &arguments, &allowed, &events)
-                            })
-                            .await
-                            {
-                                Ok(Ok(output)) => output,
-                                Ok(Err(e)) => format!("tool error: {e:#}"),
-                                Err(e) => format!("tool task: {e}"),
-                            }
-                        };
-                    this.chat_messages.update(|messages| {
-                        messages.push(chat::ChatMessage::tool_result(&call, output))
-                    });
-                }
-            }
-            if pending_tool_calls {
-                this.chat_messages.update(|messages| {
-                    messages.push(chat::ChatMessage::assistant(chat::TOOL_LIMIT_REPLY))
-                });
-            }
-            if failed {
-                // An aborted turn must not leave a dangling user message (or
-                // partial tool rounds) that would replay on reload. Drop the
-                // whole turn and give the draft back when the input is still
-                // empty so the user can retry.
-                this.chat_messages.update(|messages| {
-                    if messages.len() > prior_len {
-                        messages.truncate(prior_len);
-                    }
-                });
-                if this.chat_input.get().is_empty() {
-                    this.chat_input.set(draft);
-                }
-            }
-            let messages = this.chat_messages.get();
-            let _ = blocking(move || chat::save_history(&messages)).await;
-            this.chat_busy.set(false);
-        });
+        self.spawn_app(run_chat_turn(
+            self.clone(),
+            draft,
+            prior_len,
+            context,
+            snapshot_events,
+        ));
     }
 
     pub fn clear_chat(&self) {
@@ -632,7 +587,7 @@ impl AppState {
         let this = self.clone();
         self.spawn_app(async move {
             let result = blocking(move || -> Result<String, String> {
-                let dir = crate::daemon::config::Config::data_dir();
+                let dir = crate::adapters::runtime::paths_from_env().data_dir;
                 let path = dir.join(format!(
                     "export-{}.json",
                     chrono::Utc::now().format("%Y%m%d-%H%M%S")
@@ -674,14 +629,14 @@ impl AppState {
             let this = self.clone();
             self.spawn_app(async move {
                 let result = blocking(|| -> Result<(), String> {
-                    let config_path = crate::daemon::config::Config::default_path();
-                    let config = if config_path.exists() {
-                        crate::daemon::config::Config::load(&config_path)
+                    let paths = crate::adapters::runtime::paths_from_env();
+                    let config = if paths.config_path.exists() {
+                        crate::daemon::config::Config::load(&paths.config_path)
                             .map_err(|e| format!("Cannot verify the daemon is stopped: {e}"))?
                     } else {
                         crate::daemon::config::Config::default()
                     };
-                    let path = config.event_log_dir();
+                    let path = config.event_log_dir_in(&paths.data_dir);
                     // Hold the same exclusive lock the daemon takes before
                     // opening LevelDB across the liveness probe and deletion.
                     // A daemon cannot start in between, and a live daemon or
@@ -723,4 +678,154 @@ impl AppState {
             )));
         }
     }
+}
+
+struct ChatSetup {
+    allowed_tools: Vec<String>,
+    tools: Vec<chat::ToolSpec>,
+    mcp_client: Option<crate::adapters::mcp::McpClient>,
+}
+
+async fn setup_chat(this: &AppState) -> ChatSetup {
+    let cfg = blocking(|| {
+        let paths = crate::adapters::runtime::paths_from_env();
+        crate::daemon::config::Config::load_or_default(&paths.config_path)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .ok()
+    .and_then(std::result::Result::ok);
+    let allowed_tools = cfg
+        .as_ref()
+        .map(|c| c.chat.allowed_tools.clone())
+        .unwrap_or_default();
+    let mut tools = cfg.as_ref().map(chat::local_tool_specs).unwrap_or_default();
+    let mut mcp_client = None;
+    if let Some(cfg) = &cfg
+        && cfg.mcp.enabled
+    {
+        let secrets: std::sync::Arc<dyn crate::daemon::ports::SecretSource> =
+            std::sync::Arc::new(crate::adapters::runtime::EnvSecrets);
+        match crate::adapters::mcp::McpClient::new(&cfg.mcp, secrets) {
+            Ok(client) => match client.list_tools(&allowed_tools).await {
+                Ok(list) => {
+                    tools.extend(list.iter().map(chat::ToolSpec::from_mcp));
+                    mcp_client = Some(client);
+                }
+                Err(e) => this.chat_error.set(Some(format!("MCP: {e:#}"))),
+            },
+            Err(e) => this.chat_error.set(Some(format!("MCP: {e:#}"))),
+        }
+    }
+    ChatSetup {
+        allowed_tools,
+        tools,
+        mcp_client,
+    }
+}
+
+async fn tool_output(
+    call: &chat::ToolCall,
+    mcp_client: &Option<crate::adapters::mcp::McpClient>,
+    allowed_tools: &[String],
+    snapshot_events: &Arc<Vec<Value>>,
+) -> String {
+    if crate::adapters::mcp::McpTool::parse_qualified(&call.name).is_some() {
+        match mcp_client {
+            Some(client) => client
+                .call_tool(&call.name, &call.arguments, allowed_tools)
+                .await
+                .unwrap_or_else(|e| format!("MCP error: {e:#}")),
+            None => "MCP error: no MCP client".into(),
+        }
+    } else {
+        let name = call.name.clone();
+        let arguments = call.arguments.clone();
+        let allowed = allowed_tools.to_vec();
+        let events = Arc::clone(snapshot_events);
+        match blocking(move || chat::execute_local_tool(&name, &arguments, &allowed, &events)).await
+        {
+            Ok(Ok(output)) => output,
+            Ok(Err(e)) => format!("tool error: {e:#}"),
+            Err(e) => format!("tool task: {e}"),
+        }
+    }
+}
+
+async fn run_chat_turn(
+    this: AppState,
+    draft: String,
+    prior_len: usize,
+    context: String,
+    snapshot_events: Arc<Vec<Value>>,
+) {
+    let ChatSetup {
+        allowed_tools,
+        tools,
+        mcp_client,
+    } = setup_chat(&this).await;
+    let mut pending_tool_calls = false;
+    let mut failed = false;
+    for _round in 0..chat::MAX_TOOL_ROUNDS {
+        let history_now = this.chat_messages.get();
+        let context_now = context.clone();
+        let tools_now = tools.clone();
+        let result = blocking(move || {
+            chat::send(&history_now, &context_now, &tools_now).map_err(|e| format!("{e:#}"))
+        })
+        .await;
+        let reply = match result {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(e)) => {
+                this.chat_error.set(Some(e));
+                failed = true;
+                break;
+            }
+            Err(e) => {
+                this.chat_error.set(Some(format!("chat task: {e}")));
+                failed = true;
+                break;
+            }
+        };
+        if reply.tool_calls.is_empty() {
+            pending_tool_calls = false;
+            this.chat_messages
+                .update(|messages| messages.push(chat::ChatMessage::assistant(reply.content)));
+            break;
+        }
+        pending_tool_calls = true;
+        let calls = reply.tool_calls.clone();
+        this.chat_messages.update(|messages| {
+            messages.push(chat::ChatMessage::assistant_tool_calls(
+                reply.content,
+                calls.clone(),
+            ))
+        });
+        for call in calls {
+            let output = tool_output(&call, &mcp_client, &allowed_tools, &snapshot_events).await;
+            this.chat_messages
+                .update(|messages| messages.push(chat::ChatMessage::tool_result(&call, output)));
+        }
+    }
+    if pending_tool_calls {
+        this.chat_messages
+            .update(|messages| messages.push(chat::ChatMessage::assistant(chat::TOOL_LIMIT_REPLY)));
+    }
+    if failed {
+        // An aborted turn must not leave a dangling user message (or
+        // partial tool rounds) that would replay on reload. Drop the
+        // whole turn and give the draft back when the input is still
+        // empty so the user can retry.
+        this.chat_messages.update(|messages| {
+            if messages.len() > prior_len {
+                messages.truncate(prior_len);
+            }
+        });
+        if this.chat_input.get().is_empty() {
+            this.chat_input.set(draft);
+        }
+    }
+    let messages = this.chat_messages.get();
+    let _ = blocking(move || chat::save_history(&messages)).await;
+    this.chat_busy.set(false);
 }

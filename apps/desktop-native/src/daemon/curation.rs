@@ -6,14 +6,15 @@
 //! are removed, and every applied or skipped decision is logged as a
 //! `capture_curation` event. Unknown or failed decisions never delete data.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde_json::{Value, json};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
-use crate::daemon::{artifacts, config::Config, records, store::SharedStore};
+use crate::daemon::{
+    config::Config,
+    ports::{ArtifactStore, Clock, SharedStore},
+    records,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CurationAction {
@@ -101,60 +102,9 @@ pub fn parse_decisions(root: &Value) -> Vec<RunDecision> {
     out
 }
 
-fn valid_run_id(run_id: &str) -> bool {
-    !run_id.is_empty()
-        && run_id.len() <= 128
-        && run_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-/// Remove the stored original PNG for `run_id` only if `path` is a regular
-/// file directly inside `frames_dir` with the expected name. Returns whether
-/// a file was removed; a missing file returns `false`.
-pub async fn remove_original(frames_dir: &Path, run_id: &str, path: &Path) -> Result<bool> {
-    if !valid_run_id(run_id) {
-        bail!("unsafe run id for original deletion");
-    }
-    let expected_name = format!("{run_id}.png");
-    if path.file_name().and_then(|n| n.to_str()) != Some(expected_name.as_str()) {
-        bail!("original path does not match run id");
-    }
-    let Ok(root) = fs::canonicalize(frames_dir) else {
-        return Ok(false);
-    };
-    let Some(parent) = path.parent() else {
-        bail!("original path has no parent");
-    };
-    let Ok(parent) = fs::canonicalize(parent) else {
-        return Ok(false);
-    };
-    if parent != root {
-        bail!("original path is outside the frames directory");
-    }
-    let canonical = parent.join(&expected_name);
-    let meta = match tokio::fs::symlink_metadata(&canonical).await {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    if !meta.file_type().is_file() {
-        bail!("original path is not a regular file");
-    }
-    tokio::fs::remove_file(&canonical).await?;
-    let sidecar = artifacts::frame_timestamp_path(&canonical);
-    match tokio::fs::remove_file(&sidecar).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    Ok(true)
-}
-
 /// One curation decision request for a known run. Grouping the fields keeps
 /// the call boundary explicit and avoids positional argument mistakes.
 pub struct CurationRequest<'a> {
-    pub frames_dir: &'a Path,
     pub run_id: &'a str,
     pub action: CurationAction,
     pub reason: &'a str,
@@ -167,11 +117,12 @@ pub struct CurationRequest<'a> {
 /// returns the outcome string.
 pub async fn apply_decision(
     cfg: &Config,
+    clock: &dyn Clock,
+    artifacts: &dyn ArtifactStore,
     store: &SharedStore,
     request: CurationRequest<'_>,
 ) -> Result<String> {
     let CurationRequest {
-        frames_dir,
         run_id,
         action,
         reason,
@@ -188,7 +139,7 @@ pub async fn apply_decision(
         } else if !cfg.summaries.curation_enabled {
             outcome = "skipped_curation_disabled".to_string();
         } else if let Some(path) = path {
-            match remove_original(frames_dir, run_id, Path::new(path)).await {
+            match artifacts.remove_original(run_id, Path::new(path)).await {
                 Ok(removed) => {
                     applied = true;
                     outcome = if removed {
@@ -196,7 +147,8 @@ pub async fn apply_decision(
                     } else {
                         "deleted_missing_file".to_string()
                     };
-                    let tombstone = records::tombstone_payload(
+                    let tombstone = records::tombstone_payload_with(
+                        clock,
                         run_id,
                         "original",
                         if reason.is_empty() {
@@ -207,7 +159,7 @@ pub async fn apply_decision(
                         "llm",
                     );
                     store
-                        .append_now(records::TOMBSTONE_EVENT, &tombstone)
+                        .append_now_json(records::TOMBSTONE_EVENT, &tombstone)
                         .await?;
                 }
                 Err(e) => {
@@ -223,7 +175,7 @@ pub async fn apply_decision(
     }
     let recorded_outcome = outcome.clone();
     store
-        .append_now(
+        .append_now_json(
             "capture_curation",
             &json!({
                 "run_id": run_id,
@@ -238,16 +190,11 @@ pub async fn apply_decision(
     Ok(recorded_outcome)
 }
 
-/// Convenience for tests and callers that only need the path helper type.
-pub fn frame_path(data_dir: &Path, run_id: &str) -> PathBuf {
-    data_dir.join("frames").join(format!("{run_id}.png"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::store::Store;
     use crate::daemon::config::Config;
-    use crate::daemon::store::Store;
     use std::sync::Arc;
 
     #[test]
@@ -273,52 +220,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn original_deletion_is_limited_to_the_frames_directory() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let frames = dir.path().join("frames");
-        tokio::fs::create_dir_all(&frames).await.unwrap();
-        let file = frames.join("run-1.png");
-        tokio::fs::write(&file, b"png").await.unwrap();
-        assert!(remove_original(&frames, "run-1", &file).await.unwrap());
-        assert!(!file.exists());
-        assert!(!remove_original(&frames, "run-1", &file).await.unwrap());
-
-        // Path traversal, wrong file names and symlinks are rejected/ignored.
-        let outside = dir.path().join("other.png");
-        tokio::fs::write(&outside, b"png").await.unwrap();
-        assert!(remove_original(&frames, "run-2", &outside).await.is_err());
-        let wrong_name = frames.join("other.png");
-        tokio::fs::write(&wrong_name, b"png").await.unwrap();
-        assert!(
-            remove_original(&frames, "run-2", &wrong_name)
-                .await
-                .is_err()
-        );
-        #[cfg(unix)]
-        {
-            let link = frames.join("run-3.png");
-            std::os::unix::fs::symlink(&outside, &link).unwrap();
-            assert!(remove_original(&frames, "run-3", &link).await.is_err());
-            assert!(outside.exists());
-        }
-    }
-
-    #[tokio::test]
     async fn curation_only_deletes_in_curated_mode_and_logs_decisions() {
         let dir = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(Store::open(&dir.path().join("leveldb")).unwrap());
+        let store: SharedStore = Arc::new(Store::open(&dir.path().join("leveldb")).unwrap());
         let mut cfg = Config::default();
         cfg.privacy.retention_mode = "curated".to_string();
-        let frames = dir.path().join("frames");
+        let artifacts = crate::adapters::artifacts::FsArtifacts::new(dir.path().to_path_buf());
+        let frames = artifacts.frames_dir();
         tokio::fs::create_dir_all(&frames).await.unwrap();
         let path = frames.join("run-a.png");
         tokio::fs::write(&path, b"png").await.unwrap();
+        let clock = crate::adapters::runtime::FixedClock(1_000);
 
         apply_decision(
             &cfg,
+            &clock,
+            &artifacts,
             &store,
             CurationRequest {
-                frames_dir: &frames,
                 run_id: "run-a",
                 action: CurationAction::Delete,
                 reason: "duplicate",
@@ -340,9 +259,10 @@ mod tests {
         tokio::fs::write(&kept, b"png").await.unwrap();
         apply_decision(
             &cfg,
+            &clock,
+            &artifacts,
             &store,
             CurationRequest {
-                frames_dir: &frames,
                 run_id: "run-b",
                 action: CurationAction::Delete,
                 reason: "duplicate",

@@ -515,9 +515,30 @@ pub fn analyze_memory_patterns(
     if runs.len() < min_runs.max(1) {
         return (patterns, runs.len());
     }
+    let sessions = build_sessions(&runs);
+    if let Some(pattern) = rabbit_hole_pattern(&runs, &sessions, min_confidence) {
+        patterns.push(pattern);
+    }
+    if let Some(pattern) = switching_pattern(&runs, min_runs, end_ms, min_confidence) {
+        patterns.push(pattern);
+    }
+    if let Some(pattern) = fragmented_pattern(&runs, &sessions, min_runs, min_confidence) {
+        patterns.push(pattern);
+    }
+    if let Some(pattern) = late_night_pattern(&runs, offset_minutes, min_runs, min_confidence) {
+        patterns.push(pattern);
+    }
+    if let Some(pattern) = recurring_context_pattern(&runs, &sessions, min_confidence) {
+        patterns.push(pattern);
+    }
+    patterns.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+    patterns.truncate(5);
+    (patterns, runs.len())
+}
 
-    // Sessions: consecutive runs on the same app with gaps under 15 minutes.
-    let mut sessions: Vec<(usize, usize, i64, String)> = Vec::new(); // start idx, end idx, duration ms, app
+/// Consecutive runs on the same app with gaps under 15 minutes.
+fn build_sessions(runs: &[SummaryRun]) -> Vec<(usize, usize, i64, String)> {
+    let mut sessions: Vec<(usize, usize, i64, String)> = Vec::new();
     let mut start = 0usize;
     for i in 1..=runs.len() {
         let boundary = i == runs.len()
@@ -535,38 +556,52 @@ pub fn analyze_memory_patterns(
             start = i;
         }
     }
+    sessions
+}
 
-    // 1. Rabbit hole: a long continuous session on one app/context.
-    if let Some((s, e, duration_ms, app)) = sessions
+/// A long continuous session on one app/context.
+fn rabbit_hole_pattern(
+    runs: &[SummaryRun],
+    sessions: &[(usize, usize, i64, String)],
+    min_confidence: f32,
+) -> Option<MemoryPattern> {
+    let (s, e, duration_ms, app) = sessions
         .iter()
-        .filter(|(s, e, _, _)| e - s >= 4 && runs[*s].timestamp_ms >= start_ms)
-        .max_by_key(|(_, _, duration, _)| *duration)
-    {
-        let minutes = (*duration_ms as f64 / 60_000.0).max(1.0);
-        if minutes >= 45.0 {
-            let confidence = (0.55 + minutes / 240.0).min(0.95) as f32;
-            if confidence >= min_confidence {
-                let evidence: Vec<String> = runs[*s..*e]
-                    .iter()
-                    .take(MAX_EVIDENCE_RUN_IDS)
-                    .map(|run| run.run_id.clone())
-                    .collect();
-                patterns.push(MemoryPattern {
-                    pattern: "rabbit_hole".into(),
-                    title: "Long uninterrupted session".into(),
-                    confidence,
-                    observed_count: e - s,
-                    evidence_run_ids: evidence,
-                    suggestion: format!(
-                        "You worked about {:.0} minutes in {}. Consider a short break or writing down the next step so the block stays deliberate.",
-                        minutes, app
-                    ),
-                });
-            }
-        }
+        .filter(|(s, e, _, _)| e - s >= 4)
+        .max_by_key(|(_, _, duration, _)| *duration)?;
+    let minutes = (*duration_ms as f64 / 60_000.0).max(1.0);
+    if minutes < 45.0 {
+        return None;
     }
+    let confidence = (0.55 + minutes / 240.0).min(0.95) as f32;
+    if confidence < min_confidence {
+        return None;
+    }
+    let evidence: Vec<String> = runs[*s..*e]
+        .iter()
+        .take(MAX_EVIDENCE_RUN_IDS)
+        .map(|run| run.run_id.clone())
+        .collect();
+    Some(MemoryPattern {
+        pattern: "rabbit_hole".into(),
+        title: "Long uninterrupted session".into(),
+        confidence,
+        observed_count: e - s,
+        evidence_run_ids: evidence,
+        suggestion: format!(
+            "You worked about {:.0} minutes in {}. Consider a short break or writing down the next step so the block stays deliberate.",
+            minutes, app
+        ),
+    })
+}
 
-    // 2. Context switching / attention residue across the window.
+/// Context switching / attention residue across the window.
+fn switching_pattern(
+    runs: &[SummaryRun],
+    min_runs: usize,
+    end_ms: i64,
+    min_confidence: f32,
+) -> Option<MemoryPattern> {
     let switches = runs
         .windows(2)
         .filter(|pair| pair[0].app != pair[1].app)
@@ -579,57 +614,76 @@ pub fn analyze_memory_patterns(
         / 3_600_000.0)
         .max(0.25);
     let switches_per_hour = switches as f64 / active_hours;
-    if switches >= min_runs.max(8) && switches_per_hour >= 8.0 {
-        let confidence = (switches_per_hour / 30.0).clamp(0.5, 0.9) as f32;
-        if confidence >= min_confidence {
-            let evidence: Vec<String> = runs
-                .windows(2)
-                .filter(|pair| pair[0].app != pair[1].app)
-                .take(MAX_EVIDENCE_RUN_IDS)
-                .map(|pair| pair[1].run_id.clone())
-                .collect();
-            patterns.push(MemoryPattern {
-                pattern: "context_switching".into(),
-                title: "Frequent context switching".into(),
-                confidence,
-                observed_count: switches,
-                evidence_run_ids: evidence,
-                suggestion: format!(
-                    "You switched apps about {:.0} times per hour. Batch similar tasks into one block and close extra windows to reduce attention residue.",
-                    switches_per_hour
-                ),
-            });
-        }
+    if switches < min_runs.max(8) || switches_per_hour < 8.0 {
+        return None;
     }
-
-    // 3. Fragmented focus: many very short sessions.
-    if sessions.len() >= min_runs.max(4) {
-        let avg_min = sessions
-            .iter()
-            .map(|(_, _, ms, _)| *ms as f64 / 60_000.0)
-            .sum::<f64>()
-            / sessions.len() as f64;
-        if avg_min < 4.0 {
-            let confidence = ((4.0 - avg_min) / 4.0 * 0.75 + 0.3).clamp(0.4, 0.85) as f32;
-            if confidence >= min_confidence {
-                let evidence: Vec<String> = sessions
-                    .iter()
-                    .take(MAX_EVIDENCE_RUN_IDS)
-                    .map(|(s, _, _, _)| runs[*s].run_id.clone())
-                    .collect();
-                patterns.push(MemoryPattern {
-                    pattern: "fragmented_focus".into(),
-                    title: "Short fragmented sessions".into(),
-                    confidence,
-                    observed_count: sessions.len(),
-                    evidence_run_ids: evidence,
-                    suggestion: "Sessions averaged under four minutes. Pick one small task and protect a 25-minute block for it.".into(),
-                });
-            }
-        }
+    let confidence = (switches_per_hour / 30.0).clamp(0.5, 0.9) as f32;
+    if confidence < min_confidence {
+        return None;
     }
+    let evidence: Vec<String> = runs
+        .windows(2)
+        .filter(|pair| pair[0].app != pair[1].app)
+        .take(MAX_EVIDENCE_RUN_IDS)
+        .map(|pair| pair[1].run_id.clone())
+        .collect();
+    Some(MemoryPattern {
+        pattern: "context_switching".into(),
+        title: "Frequent context switching".into(),
+        confidence,
+        observed_count: switches,
+        evidence_run_ids: evidence,
+        suggestion: format!(
+            "You switched apps about {:.0} times per hour. Batch similar tasks into one block and close extra windows to reduce attention residue.",
+            switches_per_hour
+        ),
+    })
+}
 
-    // 4. Late-night activity relative to the configured offset.
+/// Many very short sessions.
+fn fragmented_pattern(
+    runs: &[SummaryRun],
+    sessions: &[(usize, usize, i64, String)],
+    min_runs: usize,
+    min_confidence: f32,
+) -> Option<MemoryPattern> {
+    if sessions.len() < min_runs.max(4) {
+        return None;
+    }
+    let avg_min = sessions
+        .iter()
+        .map(|(_, _, ms, _)| *ms as f64 / 60_000.0)
+        .sum::<f64>()
+        / sessions.len() as f64;
+    if avg_min >= 4.0 {
+        return None;
+    }
+    let confidence = ((4.0 - avg_min) / 4.0 * 0.75 + 0.3).clamp(0.4, 0.85) as f32;
+    if confidence < min_confidence {
+        return None;
+    }
+    let evidence: Vec<String> = sessions
+        .iter()
+        .take(MAX_EVIDENCE_RUN_IDS)
+        .map(|(s, _, _, _)| runs[*s].run_id.clone())
+        .collect();
+    Some(MemoryPattern {
+        pattern: "fragmented_focus".into(),
+        title: "Short fragmented sessions".into(),
+        confidence,
+        observed_count: sessions.len(),
+        evidence_run_ids: evidence,
+        suggestion: "Sessions averaged under four minutes. Pick one small task and protect a 25-minute block for it.".into(),
+    })
+}
+
+/// Late-night activity relative to the configured offset.
+fn late_night_pattern(
+    runs: &[SummaryRun],
+    offset_minutes: i32,
+    min_runs: usize,
+    min_confidence: f32,
+) -> Option<MemoryPattern> {
     let late_runs: Vec<&SummaryRun> = runs
         .iter()
         .filter(|run| {
@@ -639,26 +693,34 @@ pub fn analyze_memory_patterns(
         })
         .collect();
     let late_threshold = min_runs.max(3) / 2;
-    if late_runs.len() >= late_threshold.max(3) {
-        let share = late_runs.len() as f64 / runs.len() as f64;
-        let confidence = (0.55 + share * 0.4).min(0.9) as f32;
-        if confidence >= min_confidence {
-            patterns.push(MemoryPattern {
-                pattern: "late_night_activity".into(),
-                title: "Work late in the day".into(),
-                confidence,
-                observed_count: late_runs.len(),
-                evidence_run_ids: late_runs
-                    .iter()
-                    .take(MAX_EVIDENCE_RUN_IDS)
-                    .map(|run| run.run_id.clone())
-                    .collect(),
-                suggestion: "Several captures happened after 22:00 local time. Schedule demanding work earlier tomorrow and leave a clear stopping point tonight.".into(),
-            });
-        }
+    if late_runs.len() < late_threshold.max(3) {
+        return None;
     }
+    let share = late_runs.len() as f64 / runs.len() as f64;
+    let confidence = (0.55 + share * 0.4).min(0.9) as f32;
+    if confidence < min_confidence {
+        return None;
+    }
+    Some(MemoryPattern {
+        pattern: "late_night_activity".into(),
+        title: "Work late in the day".into(),
+        confidence,
+        observed_count: late_runs.len(),
+        evidence_run_ids: late_runs
+            .iter()
+            .take(MAX_EVIDENCE_RUN_IDS)
+            .map(|run| run.run_id.clone())
+            .collect(),
+        suggestion: "Several captures happened after 22:00 local time. Schedule demanding work earlier tomorrow and leave a clear stopping point tonight.".into(),
+    })
+}
 
-    // 5. Recurring context: returning to the same title across sessions.
+/// Returning to the same title across sessions.
+fn recurring_context_pattern(
+    runs: &[SummaryRun],
+    sessions: &[(usize, usize, i64, String)],
+    min_confidence: f32,
+) -> Option<MemoryPattern> {
     let mut title_sessions: HashMap<&str, HashSet<usize>> = HashMap::new();
     for (session_idx, (start_idx, end_idx, _, _)) in sessions.iter().enumerate() {
         let mut titles_in_session: HashSet<&str> = HashSet::new();
@@ -672,39 +734,35 @@ pub fn analyze_memory_patterns(
             title_sessions.entry(title).or_default().insert(session_idx);
         }
     }
-    if let Some((title, session_ids)) = title_sessions
+    let (title, session_ids) = title_sessions
         .iter()
         .filter(|(_, ids)| ids.len() >= 3)
-        .max_by_key(|(_, ids)| ids.len())
-    {
-        let evidence: Vec<String> = runs
-            .iter()
-            .filter(|run| run.title.trim() == title.trim())
-            .take(MAX_EVIDENCE_RUN_IDS)
-            .map(|run| run.run_id.clone())
-            .collect();
-        if evidence.len() >= 3 {
-            let confidence = (0.5 + session_ids.len() as f32 * 0.05).min(0.8);
-            if confidence >= min_confidence {
-                patterns.push(MemoryPattern {
-                    pattern: "recurring_context".into(),
-                    title: "Recurring window or task".into(),
-                    confidence,
-                    observed_count: session_ids.len(),
-                    evidence_run_ids: evidence,
-                    suggestion: format!(
-                        "You returned to \"{}\" in {} separate sessions. If it is still open, decide whether to finish it now or park it in a note.",
-                        short_hash(title, 60),
-                        session_ids.len()
-                    ),
-                });
-            }
-        }
+        .max_by_key(|(_, ids)| ids.len())?;
+    let evidence: Vec<String> = runs
+        .iter()
+        .filter(|run| run.title.trim() == title.trim())
+        .take(MAX_EVIDENCE_RUN_IDS)
+        .map(|run| run.run_id.clone())
+        .collect();
+    if evidence.len() < 3 {
+        return None;
     }
-
-    patterns.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-    patterns.truncate(5);
-    (patterns, runs.len())
+    let confidence = (0.5 + session_ids.len() as f32 * 0.05).min(0.8);
+    if confidence < min_confidence {
+        return None;
+    }
+    Some(MemoryPattern {
+        pattern: "recurring_context".into(),
+        title: "Recurring window or task".into(),
+        confidence,
+        observed_count: session_ids.len(),
+        evidence_run_ids: evidence,
+        suggestion: format!(
+            "You returned to \"{}\" in {} separate sessions. If it is still open, decide whether to finish it now or park it in a note.",
+            short_hash(title, 60),
+            session_ids.len()
+        ),
+    })
 }
 
 /// Count summary events in the window for traceability in a memory job.
@@ -1158,11 +1216,13 @@ mod tests {
 
     #[test]
     fn tombstones_hide_runs_from_summary_and_search() {
+        use crate::adapters::runtime::FixedClock;
+        let fixed = FixedClock(1_767_302_400_000); // 2026-01-02T12:00:00Z
         let mut events = sample_events();
         events.push(event(
             "capture_deleted",
             "2026-01-02T11:00:00Z",
-            records::tombstone_payload("r2", "all", "test", "user"),
+            records::tombstone_payload_with(&fixed, "r2", "all", "test", "user"),
         ));
         let start = parse_iso_ms("2026-01-02T10:00:00Z").unwrap();
         let end = parse_iso_ms("2026-01-02T11:00:00Z").unwrap();
@@ -1174,11 +1234,18 @@ mod tests {
 
     #[test]
     fn original_tombstone_hides_only_original_path() {
+        use crate::adapters::runtime::FixedClock;
         let mut events = sample_events();
         events.push(event(
             "capture_deleted",
             "2026-01-02T11:00:00Z",
-            records::tombstone_payload("r1", "original", "curated", "llm"),
+            records::tombstone_payload_with(
+                &FixedClock(1_767_302_400_000),
+                "r1",
+                "original",
+                "curated",
+                "llm",
+            ),
         ));
         let detail = capture_detail(&events, "r1").unwrap();
         assert_eq!(detail["original_deleted"], true);

@@ -61,14 +61,14 @@ impl CronSchedule {
         if !self.minute.matches(minute) || !self.hour.matches(hour) || !self.month.matches(month) {
             return false;
         }
-        let dom_ok = self.day_of_month.matches(day);
-        let dow_ok = self.day_of_week.matches(dow);
+        let date_ok = self.day_of_month.matches(day);
+        let weekday_ok = self.day_of_week.matches(dow);
         // Standard cron: when both day fields are restricted, either matches.
         match (self.day_of_month.wildcard, self.day_of_week.wildcard) {
             (true, true) => true,
-            (false, true) => dom_ok,
-            (true, false) => dow_ok,
-            (false, false) => dom_ok || dow_ok,
+            (false, true) => date_ok,
+            (true, false) => weekday_ok,
+            (false, false) => date_ok || weekday_ok,
         }
     }
 }

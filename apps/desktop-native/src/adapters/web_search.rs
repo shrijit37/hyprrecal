@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{io::Read, time::Duration};
 
-use crate::daemon::{config::Config, config::WebSearchConfig};
+use crate::daemon::config::{Config, WebSearchConfig};
+use crate::daemon::ports::SecretSource;
 
 /// Hard cap on one provider response body.
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -110,7 +111,11 @@ fn parse_results(value: &Value, limit: usize) -> Vec<SearchResult> {
     out
 }
 
-fn api_key(cfg: &WebSearchConfig, required: bool) -> Result<Option<String>> {
+fn api_key(
+    secrets: &dyn SecretSource,
+    cfg: &WebSearchConfig,
+    required: bool,
+) -> Result<Option<String>> {
     let name = cfg.api_key_env.trim();
     if name.is_empty() {
         if required {
@@ -118,15 +123,15 @@ fn api_key(cfg: &WebSearchConfig, required: bool) -> Result<Option<String>> {
         }
         return Ok(None);
     }
-    match std::env::var(name) {
-        Ok(key) if !key.is_empty() => Ok(Some(key)),
-        Ok(_) => {
+    match secrets.get(name) {
+        Some(key) if !key.is_empty() => Ok(Some(key)),
+        Some(_) => {
             if required {
                 bail!("web search API key environment variable {name} is empty");
             }
             Ok(None)
         }
-        Err(_) => {
+        None => {
             if required {
                 bail!("web search API key environment variable {name} is not set");
             }
@@ -135,8 +140,14 @@ fn api_key(cfg: &WebSearchConfig, required: bool) -> Result<Option<String>> {
     }
 }
 
-/// Run one bounded web search with the configured provider.
-pub fn search(cfg: &Config, query: &str, limit: Option<usize>) -> Result<Vec<SearchResult>> {
+/// Run one bounded web search with the configured provider. API keys come
+/// through the `SecretSource` port, never directly from the environment.
+pub fn search(
+    secrets: &dyn SecretSource,
+    cfg: &Config,
+    query: &str,
+    limit: Option<usize>,
+) -> Result<Vec<SearchResult>> {
     if !cfg.web_search.enabled {
         bail!("web search is disabled (set web_search.enabled)");
     }
@@ -154,7 +165,8 @@ pub fn search(cfg: &Config, query: &str, limit: Option<usize>) -> Result<Vec<Sea
         .context("building web search client")?;
     let response = match cfg.web_search.provider.as_str() {
         "brave" => {
-            let key = api_key(&cfg.web_search, true)?.context("missing web search API key")?;
+            let key =
+                api_key(secrets, &cfg.web_search, true)?.context("missing web search API key")?;
             client
                 .get(endpoint)
                 .query(&[("q", query.as_str()), ("count", &limit.to_string())])
@@ -164,7 +176,8 @@ pub fn search(cfg: &Config, query: &str, limit: Option<usize>) -> Result<Vec<Sea
                 .context("sending web search request")?
         }
         "tavily" => {
-            let key = api_key(&cfg.web_search, true)?.context("missing web search API key")?;
+            let key =
+                api_key(secrets, &cfg.web_search, true)?.context("missing web search API key")?;
             client
                 .post(endpoint)
                 .bearer_auth(key)
@@ -181,7 +194,7 @@ pub fn search(cfg: &Config, query: &str, limit: Option<usize>) -> Result<Vec<Sea
                 "query": query,
                 "limit": limit,
             }));
-            if let Some(key) = api_key(&cfg.web_search, false)? {
+            if let Some(key) = api_key(secrets, &cfg.web_search, false)? {
                 request = request.bearer_auth(key);
             }
             request.send().context("sending web search request")?
@@ -259,7 +272,8 @@ mod tests {
     fn endpoints_resolve_by_provider_and_validation_fails_closed() {
         let mut cfg = Config::default();
         assert!(!cfg.web_search.enabled);
-        assert!(search(&cfg, "hyprland", None).is_err());
+        let secrets = crate::adapters::runtime::MapSecrets::default();
+        assert!(search(&secrets, &cfg, "hyprland", None).is_err());
 
         cfg.web_search.enabled = true;
         assert_eq!(
@@ -293,9 +307,10 @@ mod tests {
             api_key_env: "HYPRRECAL_TEST_MISSING_KEY_XYZ".into(),
             ..Default::default()
         };
-        let error = api_key(&cfg, true).unwrap_err().to_string();
+        let secrets = crate::adapters::runtime::MapSecrets::default();
+        let error = api_key(&secrets, &cfg, true).unwrap_err().to_string();
         assert!(error.contains("not set"));
         assert!(!error.contains("HYPRRECAL_TEST_MISSING_KEY_XYZ="));
-        assert!(api_key(&cfg, false).unwrap().is_none());
+        assert!(api_key(&secrets, &cfg, false).unwrap().is_none());
     }
 }

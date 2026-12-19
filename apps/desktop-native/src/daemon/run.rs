@@ -7,13 +7,15 @@ use std::{
 use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::daemon::{
-    config::Config,
-    ipc,
-    lock::EventLogLock,
-    pipeline, query,
-    store::{SharedStore, Store},
+use crate::adapters::runtime::{EnvSecrets, SystemClock, paths_from_env};
+use crate::adapters::{
+    api::ApiAdapters,
+    artifacts::FsArtifacts,
+    descriptions::FsDescriptions,
+    store::{Store, TAIL_CAP},
 };
+use crate::daemon::ports::{DaemonDeps, WorkerAdapters};
+use crate::daemon::{config::Config, ipc, lock::EventLogLock, pipeline, ports::SharedStore, query};
 
 pub fn init_tracing(cfg: &Config) -> Result<()> {
     let filter =
@@ -31,12 +33,25 @@ pub fn init_tracing(cfg: &Config) -> Result<()> {
 }
 
 pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
+    let paths = paths_from_env();
+    run_with(cfg, config_path, paths, Arc::new(SystemClock))
+}
+
+/// Composition root for the daemon. Environment variables are read exactly
+/// once into `paths`; everything downstream receives resolved values and
+/// injected adapters.
+pub fn run_with(
+    cfg: Config,
+    config_path: PathBuf,
+    paths: crate::daemon::ports::Paths,
+    clock: Arc<dyn crate::daemon::ports::Clock>,
+) -> Result<()> {
     init_tracing(&cfg)?;
     cfg.validate()?;
 
-    let data_dir = Config::data_dir();
+    let data_dir = paths.data_dir.clone();
     std::fs::create_dir_all(&data_dir)?;
-    let db_path = cfg.event_log_dir();
+    let db_path = cfg.event_log_dir_in(&data_dir);
     // Held for the daemon's whole lifetime. Deletion takes this same lock
     // around its liveness probe and remove, closing the start/delete race.
     let _event_log_lock = EventLogLock::try_acquire(&db_path)?;
@@ -47,17 +62,16 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     // blocks later autostart/retry and privacy deletion.
     let mut pid_guard = PidFileGuard::new(data_dir.clone());
 
-    let seed_since = chrono::Utc::now().timestamp_millis() - 86_400_000;
+    let seed_since = clock.now_ms() - 86_400_000;
     let seed = if db_path.join("CURRENT").exists() {
-        query::query_logs_tail(&db_path, Some(seed_since), crate::daemon::store::TAIL_CAP)
-            .unwrap_or_default()
+        query::query_logs_tail(&db_path, Some(seed_since), TAIL_CAP).unwrap_or_default()
     } else {
         Vec::new()
     };
     // The activity bar needs the whole 24-hour window, not the bounded event
     // tail. Fold the relevant records once before the store opens its handle.
     let mut activity = crate::daemon::activity::ActivityTracker::new();
-    let window_start = chrono::Utc::now().timestamp_millis() - crate::daemon::activity::WINDOW_MS;
+    let window_start = clock.now_ms() - crate::daemon::activity::WINDOW_MS;
     if db_path.join("CURRENT").exists() {
         if let Err(e) = query::fold_activity(&db_path, Some(window_start), None, &mut activity) {
             warn!(error = %e, "could not seed activity window");
@@ -65,39 +79,69 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
             activity.extend_active_to_window_start(window_start);
         }
     }
-    let ipc_path = ipc::socket_path(&cfg);
+    let ipc_path = ipc::socket_path(&cfg, &data_dir);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
     let result = rt.block_on(async move {
-        // Apply pending PostgreSQL migrations before writes start. Failure is
-        // not fatal: the LevelDB log stays the source of truth.
-        let sink = crate::daemon::api::PostgresSink::new(&cfg);
+        // Resolve the database URI once through the secret-source port so
+        // nothing downstream reads the environment. Apply pending PostgreSQL
+        // migrations before writes start. Failure is not fatal: the LevelDB
+        // log stays the source of truth.
+        let secrets: Arc<dyn crate::daemon::ports::SecretSource> = Arc::new(EnvSecrets);
+        let resolved_uri = if cfg.database.uri_env.is_empty() {
+            cfg.database.configured_uri()
+        } else {
+            secrets.get(&cfg.database.uri_env)
+        };
+        let sink = crate::adapters::api::PostgresSink::new(&cfg, resolved_uri.clone());
         if sink.enabled() {
             match sink.migrate().await {
                 Ok(()) => info!("postgres schema ready"),
                 Err(e) => warn!(error = %e, "postgres migration failed; keeping LevelDB records"),
             }
         }
-        let store: SharedStore = Arc::new(Store::open(&db_path)?);
+        let store: SharedStore = Arc::new(Store::open_with_clock(&db_path, clock.clone())?);
         store.init().await?;
         store.seed_tail(seed).await?;
         store.seed_activity(activity).await;
-        store.append_now("daemon_start", &serde_json::json!({
+        store.append_now_json("daemon_start", &serde_json::json!({
             "pid": std::process::id(),
             "config_path": config_path.display().to_string(),
             "version": env!("CARGO_PKG_VERSION"),
         })).await?;
 
-        let mut engine = pipeline::Pipeline::new(cfg.clone(), store.clone()).await?;
+        let api = Arc::new(ApiAdapters::new(
+            cfg.clone(),
+            store.clone(),
+            secrets.clone(),
+            data_dir.clone(),
+        )?);
+        let deps = DaemonDeps {
+            data_dir: data_dir.clone(),
+            clock: clock.clone(),
+            secrets: secrets.clone(),
+            artifacts: Arc::new(FsArtifacts::new(data_dir.clone())),
+            descriptions: Arc::new(FsDescriptions::new(&data_dir)),
+            workers: WorkerAdapters {
+                ocr: api.clone(),
+                embeddings: api.clone(),
+                vector: api.clone(),
+                llm: api.clone(),
+                runs: Arc::new(sink),
+            },
+            focus_override: None,
+        };
+        let mut engine = pipeline::Pipeline::new(cfg.clone(), deps, store.clone())?;
         let job_commands = engine.job_commands();
         let (ipc_listener, ipc_path) = ipc::bind(&ipc_path)?;
         let ipc_task = tokio::spawn(ipc::serve(
             ipc_listener,
             store.clone(),
             Arc::new(cfg.clone()),
+            clock.clone(),
             Some(job_commands),
         ));
         let mut reload_rx = install_reload_handler()?;
@@ -114,7 +158,7 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
                         new_cfg.validate()?;
                         Ok(new_cfg)
                     }) {
-                        Ok(new_cfg) => match engine.update_config(new_cfg).await {
+                        Ok(new_cfg) => match engine.update_config(new_cfg) {
                             Ok(()) => info!("config reloaded"),
                             Err(e) => warn!(error = %e, "config reload failed, keeping previous"),
                         },
@@ -124,7 +168,7 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
                 result = engine.tick() => {
                     if let Err(e) = result {
                         error!(error = %e, "capture tick failed");
-                        store.append_now("daemon_error", &serde_json::json!({"error": e.to_string()})).await?;
+                        store.append_now_json("daemon_error", &serde_json::json!({"error": e.to_string()})).await?;
                     }
                 }
             }
@@ -133,7 +177,7 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
         engine.shutdown().await?;
         ipc_task.abort();
         let _ = tokio::fs::remove_file(&ipc_path).await;
-        store.append_now("daemon_stop", &serde_json::json!({"pid": std::process::id()})).await?;
+        store.append_now_json("daemon_stop", &serde_json::json!({"pid": std::process::id()})).await?;
         store.flush().await?;
         store.close().await?;
         let _ = std::fs::remove_file(data_dir.join("daemon.pid"));
@@ -332,12 +376,8 @@ fn notify_reload() -> bool {
         .unwrap_or_else(|poison| poison.into_inner());
     let mut delivered = false;
     subscribers.retain(|tx| match tx.try_send(()) {
-        Ok(()) => {
-            delivered = true;
-            true
-        }
         // Keep a full queue: the receiver is alive and will drain it.
-        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
             delivered = true;
             true
         }
@@ -436,20 +476,17 @@ mod tests {
         let mut cfg = Config::default();
         cfg.daemon.sock_path = Some(blocker.join("ipc.sock"));
 
-        let previous = std::env::var_os("HYPRRECAL_DATA_DIR");
-        // SAFETY: this unit-test binary has no other HYPRRECAL_DATA_DIR user.
-        unsafe { std::env::set_var("HYPRRECAL_DATA_DIR", &dir) };
-        let result = run(cfg, dir.join("config.json"));
-        match previous {
-            Some(value) => {
-                // SAFETY: restoring the value captured above.
-                unsafe { std::env::set_var("HYPRRECAL_DATA_DIR", value) };
-            }
-            None => {
-                // SAFETY: no other test reads this variable.
-                unsafe { std::env::remove_var("HYPRRECAL_DATA_DIR") };
-            }
-        }
+        // Paths are injected: no process-environment mutation.
+        let paths = crate::daemon::ports::Paths {
+            data_dir: dir.clone(),
+            config_path: dir.join("config.json"),
+        };
+        let result = run_with(
+            cfg,
+            dir.join("config.json"),
+            paths,
+            Arc::new(crate::adapters::runtime::FixedClock(0)),
+        );
         assert!(result.is_err(), "startup unexpectedly succeeded");
         assert!(
             !dir.join("daemon.pid").exists(),

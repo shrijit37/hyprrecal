@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 //! Runs the Rust-native HyprRecal desktop app on the machine's native backend.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
@@ -15,10 +16,13 @@ fn main() -> impl std::process::Termination {
     // config so scripts never need a separate daemon binary.
     if std::env::args().any(|arg| arg == "--print-default-config") {
         let config = hyprrecal_desktop_native::daemon::config::Config::default();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&config).expect("config serializes")
-        );
+        match serde_json::to_string_pretty(&config) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(error) => {
+                eprintln!("could not render default config: {error}");
+                std::process::exit(1);
+            }
+        }
         std::process::exit(0);
     }
     env_logger::init();

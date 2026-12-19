@@ -32,6 +32,7 @@ path = "src/bin/hyprrecal-daemon.rs"
 
 [dependencies]
 anyhow = "1"
+async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
@@ -65,3 +66,10 @@ nsh-platform-windows = { version = "0.10", default-features = false, features = 
 nsh-engine = "0.10"
 nsh-testing = "0.10"
 tempfile = "3"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

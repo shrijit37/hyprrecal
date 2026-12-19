@@ -6,14 +6,16 @@
 //! preserves insertion order for identical timestamps.
 
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::VecDeque, path::Path, sync::Arc};
+use std::{collections::VecDeque, path::Path};
 use tokio::sync::Mutex;
 
 use rusty_leveldb_arc::{DB, LdbIterator, Options};
 
 use crate::daemon::activity::{ActivityTracker, ActivityWindow, is_activity_event};
+use crate::daemon::ports::{Clock, EventLog};
 
 pub const LOG_PREFIX: &str = "log/";
 pub const META_PREFIX: &str = "meta/";
@@ -25,11 +27,10 @@ pub const TAIL_CAP: usize = 2_000;
 /// Bound on keys removed per prune batch so retention cleanup keeps memory flat.
 const PRUNE_BATCH_KEYS: usize = 10_000;
 
-pub type SharedStore = Arc<Store>;
-
 pub struct Store {
     db: Mutex<DB>,
     sequence: Mutex<u64>,
+    clock: std::sync::Arc<dyn Clock>,
     /// Newest-last copy of the most recent log envelopes. The daemon serves
     /// live GUI queries from this bounded tail without reopening the log.
     tail: Mutex<VecDeque<Value>>,
@@ -48,6 +49,13 @@ pub struct LogEnvelope<T> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_clock(
+            path,
+            std::sync::Arc::new(crate::adapters::runtime::SystemClock),
+        )
+    }
+
+    pub fn open_with_clock(path: &Path, clock: std::sync::Arc<dyn Clock>) -> Result<Self> {
         let opts = Options {
             create_if_missing: true,
             write_buffer_size: 1 << 20, // 1 MiB: low RAM, frequent flush.
@@ -60,6 +68,7 @@ impl Store {
         Ok(Self {
             db: Mutex::new(db),
             sequence: Mutex::new(0),
+            clock,
             tail: Mutex::new(VecDeque::with_capacity(TAIL_CAP)),
             activity: Mutex::new(ActivityTracker::new()),
         })
@@ -76,6 +85,7 @@ impl Store {
         while tail.len() > TAIL_CAP {
             tail.pop_front();
         }
+        drop(tail);
         Ok(())
     }
 
@@ -107,6 +117,7 @@ impl Store {
                 .with_context(|| "parsing persisted log sequence")?;
             *self.sequence.lock().await = value;
         }
+        drop(db);
         Ok(())
     }
 
@@ -128,11 +139,13 @@ impl Store {
             seq,
             timestamp: chrono::DateTime::from_timestamp_millis(timestamp_ms)
                 .map(|at| at.to_rfc3339())
-                .unwrap_or_else(crate::daemon::config::now_iso),
+                .unwrap_or_else(|| self.clock.now_iso()),
             event_type: event_type.to_string(),
             payload,
         };
         let key = format!("{LOG_PREFIX}{timestamp_ms:020}/{seq:020}/{event_type}");
+        // The in-memory tail and activity tracker keep `Value` events, so
+        // serialize to `Value` once and reuse the derived JSON bytes on disk.
         let envelope_value = serde_json::to_value(&envelope)?;
         let value = serde_json::to_vec(&envelope_value)?;
         {
@@ -157,12 +170,26 @@ impl Store {
         while tail.len() > TAIL_CAP {
             tail.pop_front();
         }
+        drop(tail);
         Ok(seq)
     }
 
     pub async fn append_now<T: Serialize>(&self, event_type: &str, payload: &T) -> Result<u64> {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = self.clock.now_ms();
         self.append(event_type, now, payload).await
+    }
+
+    pub async fn append_json(
+        &self,
+        event_type: &str,
+        timestamp_ms: i64,
+        payload: &Value,
+    ) -> Result<u64> {
+        self.append(event_type, timestamp_ms, payload).await
+    }
+
+    pub async fn append_now_json(&self, event_type: &str, payload: &Value) -> Result<u64> {
+        self.append(event_type, self.clock.now_ms(), payload).await
     }
 
     async fn persist_sequence(&self) -> Result<()> {
@@ -172,6 +199,7 @@ impl Store {
             format!("{META_PREFIX}sequence").as_bytes(),
             seq.to_string().as_bytes(),
         )?;
+        drop(db);
         Ok(())
     }
 
@@ -215,6 +243,9 @@ impl Store {
         }
         if deleted > 0 {
             db.flush()?;
+        }
+        drop(db);
+        if deleted > 0 {
             let mut tail = self.tail.lock().await;
             tail.retain(|event| {
                 event
@@ -237,5 +268,53 @@ impl Store {
         self.flush().await?;
         self.db.lock().await.close()?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl EventLog for Store {
+    async fn init(&self) -> Result<()> {
+        Store::init(self).await
+    }
+
+    async fn seed_tail(&self, events: Vec<Value>) -> Result<()> {
+        Store::seed_tail(self, events).await
+    }
+
+    async fn seed_activity(&self, tracker: ActivityTracker) {
+        Store::seed_activity(self, tracker).await
+    }
+
+    async fn append_json(
+        &self,
+        event_type: &str,
+        timestamp_ms: i64,
+        payload: &Value,
+    ) -> Result<u64> {
+        Store::append_json(self, event_type, timestamp_ms, payload).await
+    }
+
+    async fn append_now_json(&self, event_type: &str, payload: &Value) -> Result<u64> {
+        Store::append_now_json(self, event_type, payload).await
+    }
+
+    async fn recent_events(&self, limit: usize) -> Vec<Value> {
+        Store::recent_events(self, limit).await
+    }
+
+    async fn activity(&self, now_ms: i64, running_now: bool) -> ActivityWindow {
+        Store::activity(self, now_ms, running_now).await
+    }
+
+    async fn prune_before(&self, cutoff_ms: i64) -> Result<usize> {
+        Store::prune_before(self, cutoff_ms).await
+    }
+
+    async fn flush(&self) -> Result<()> {
+        Store::flush(self).await
+    }
+
+    async fn close(&self) -> Result<()> {
+        Store::close(self).await
     }
 }

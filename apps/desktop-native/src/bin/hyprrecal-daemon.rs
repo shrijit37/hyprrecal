@@ -1,6 +1,8 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use hyprrecal_desktop_native::daemon::{api::PostgresSink, config, ipc, query, run as daemon_run};
+use hyprrecal_desktop_native::adapters::api::PostgresSink;
+use hyprrecal_desktop_native::daemon::{config, ipc, query, run as daemon_run};
 use std::{
     io::{Read, Write},
     path::PathBuf,
@@ -65,18 +67,31 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config_path = cli.config.unwrap_or_else(Config::default_path);
+    let paths = hyprrecal_desktop_native::adapters::runtime::paths_from_env();
+    let config_path = cli.config.unwrap_or_else(|| paths.config_path.clone());
     let cfg = Config::load_or_default(&config_path)?;
+    let secrets: std::sync::Arc<dyn hyprrecal_desktop_native::daemon::ports::SecretSource> =
+        std::sync::Arc::new(hyprrecal_desktop_native::adapters::runtime::EnvSecrets);
+    let resolved_uri = if cfg.database.uri_env.is_empty() {
+        cfg.database.configured_uri()
+    } else {
+        secrets.get(&cfg.database.uri_env)
+    };
 
     match cli.command.unwrap_or(Commands::Run) {
-        Commands::Run => daemon_run::run(cfg, config_path),
+        Commands::Run => daemon_run::run_with(
+            cfg,
+            config_path,
+            paths,
+            std::sync::Arc::new(hyprrecal_desktop_native::adapters::runtime::SystemClock),
+        ),
         Commands::Check => check(&cfg, &config_path),
         Commands::ReloadConfig => reload_config(&config_path),
         Commands::MigrateDb => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(PostgresSink::new(&cfg).migrate())?;
+            rt.block_on(PostgresSink::new(&cfg, resolved_uri).migrate())?;
             println!("database schema ready");
             Ok(())
         }
@@ -98,14 +113,20 @@ fn main() -> Result<()> {
             trigger_summary(&cfg, minutes, &reason)?;
             Ok(())
         }
-        Commands::McpServer => hyprrecal_desktop_native::daemon::mcp_server::run_stdio(&cfg),
+        Commands::McpServer => hyprrecal_desktop_native::adapters::mcp_server::run_stdio(
+            &hyprrecal_desktop_native::adapters::mcp_server::ServerDeps {
+                cfg: cfg.clone(),
+                data_dir: paths.data_dir.clone(),
+                secrets: secrets.clone(),
+            },
+        ),
         Commands::Query {
             from_ms,
             to_ms,
             event_type,
             limit,
         } => {
-            let db_path = cfg.event_log_dir();
+            let db_path = cfg.event_log_dir_in(&paths.data_dir);
             let rows = query::query_logs(&db_path, from_ms, to_ms, event_type.as_deref(), limit)?;
             println!("{}", serde_json::to_string_pretty(&rows)?);
             Ok(())
@@ -124,7 +145,7 @@ fn check(cfg: &Config, path: &std::path::Path) -> Result<()> {
     println!("skip fullscreen: {}", cfg.privacy.skip_fullscreen);
     println!(
         "database configured: {}",
-        cfg.database.resolved_uri().is_some()
+        cfg.database.configured_uri().is_some()
     );
     println!("ocr enabled: {}", cfg.ocr.enabled);
     println!("embeddings enabled: {}", cfg.embeddings.enabled);
@@ -142,7 +163,8 @@ fn check(cfg: &Config, path: &std::path::Path) -> Result<()> {
 /// user-only Unix socket and print the accepted response.
 fn trigger_summary(cfg: &Config, minutes: u32, reason: &str) -> Result<()> {
     use std::os::unix::net::UnixStream;
-    let path = ipc::socket_path(cfg);
+    let paths = hyprrecal_desktop_native::adapters::runtime::paths_from_env();
+    let path = ipc::socket_path(cfg, &paths.data_dir);
     let mut stream = UnixStream::connect(&path)
         .with_context(|| format!("connecting to daemon IPC at {}", path.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -185,7 +207,8 @@ fn trigger_summary(cfg: &Config, minutes: u32, reason: &str) -> Result<()> {
 
 fn reload_config(path: &std::path::Path) -> Result<()> {
     Config::load(path)?;
-    daemon_run::signal_reload(&Config::data_dir())?;
+    let paths = hyprrecal_desktop_native::adapters::runtime::paths_from_env();
+    daemon_run::signal_reload(&paths.data_dir)?;
     info!(path = %path.display(), "sent config reload signal");
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "reload signal sent to daemon")?;

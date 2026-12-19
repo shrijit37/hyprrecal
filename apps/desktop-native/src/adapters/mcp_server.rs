@@ -18,7 +18,10 @@ use std::{
     time::Duration,
 };
 
-use crate::daemon::{config::Config, insight, ipc, query, records, vector};
+use crate::adapters::vector;
+use crate::daemon::ports::SecretSource;
+use crate::daemon::ports::vector_store_path;
+use crate::daemon::{config::Config, insight, ipc, query, records};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -51,9 +54,9 @@ fn parse_events_from_ipc(body: &str) -> Option<Vec<Value>> {
         .or_else(|| parsed.as_array().cloned())
 }
 
-fn read_ipc_events(cfg: &Config) -> Option<Vec<Value>> {
+fn read_ipc_events(cfg: &Config, data_dir: &std::path::Path) -> Option<Vec<Value>> {
     use std::os::unix::net::UnixStream;
-    let path = ipc::socket_path(cfg);
+    let path = ipc::socket_path(cfg, data_dir);
     let mut stream = UnixStream::connect(&path).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     stream
@@ -89,11 +92,12 @@ fn read_ipc_events(cfg: &Config) -> Option<Vec<Value>> {
     parse_events_from_ipc(body)
 }
 
-fn load_events(cfg: &Config) -> Result<Vec<Value>> {
-    if let Some(events) = read_ipc_events(cfg) {
+fn load_events(cfg: &Config, data_dir: &std::path::Path) -> Result<Vec<Value>> {
+    if let Some(events) = read_ipc_events(cfg, data_dir) {
         return Ok(events);
     }
-    query::query_logs_tail(&cfg.event_log_dir(), None, MAX_EVENTS)
+    let db_path = cfg.event_log_dir_in(data_dir);
+    query::query_logs_tail(&db_path, None, MAX_EVENTS)
         .context("reading the local event log (is the daemon holding the log lock?)")
 }
 
@@ -170,6 +174,7 @@ pub fn tool_specs() -> Vec<Value> {
 }
 
 fn post_json_blocking(
+    secrets: &dyn SecretSource,
     endpoint: &str,
     api_key_env: &str,
     payload: &Value,
@@ -185,8 +190,7 @@ fn post_json_blocking(
         .map_err(|e| format!("building HTTP client: {e}"))?;
     let mut request = client.post(endpoint).json(payload);
     if !api_key_env.is_empty()
-        && let Ok(key) = std::env::var(api_key_env)
-        && !key.is_empty()
+        && let Some(key) = secrets.get(api_key_env).filter(|key| !key.is_empty())
     {
         request = request.bearer_auth(key);
     }
@@ -213,7 +217,12 @@ fn post_json_blocking(
     serde_json::from_slice(&bytes).map_err(|e| format!("endpoint returned invalid JSON: {e}"))
 }
 
-fn query_vector(cfg: &Config, args: &Value) -> std::result::Result<Value, String> {
+fn query_vector(
+    secrets: &dyn SecretSource,
+    data_dir: &std::path::Path,
+    cfg: &Config,
+    args: &Value,
+) -> std::result::Result<Value, String> {
     if !(cfg.embeddings.enabled && cfg.vector_store.enabled) {
         return Err("vector search is not configured".into());
     }
@@ -228,6 +237,7 @@ fn query_vector(cfg: &Config, args: &Value) -> std::result::Result<Value, String
         .unwrap_or(cfg.chat.top_k as u64)
         .clamp(1, 32) as usize;
     let response = post_json_blocking(
+        secrets,
         &cfg.embeddings.endpoint,
         &cfg.embeddings.api_key_env,
         &json!({ "model": cfg.embeddings.model, "input": [query] }),
@@ -244,11 +254,16 @@ fn query_vector(cfg: &Config, args: &Value) -> std::result::Result<Value, String
     let query_vector: Vec<f32> = serde_json::from_value(vector_value)
         .map_err(|_| "embedding response vector was not a list of numbers".to_string())?;
     if cfg.vector_store.adapter == "local" {
-        let matches = vector::query_local(&vector::store_path(cfg), &query_vector, top_k)
-            .map_err(|e| e.to_string())?;
+        let matches = vector::query_local(
+            &vector_store_path(data_dir, &cfg.vector_store.collection),
+            &query_vector,
+            top_k,
+        )
+        .map_err(|e| e.to_string())?;
         return Ok(vector::matches_json(&matches));
     }
     post_json_blocking(
+        secrets,
         &cfg.vector_store.endpoint,
         &cfg.vector_store.api_key_env,
         &json!({
@@ -261,6 +276,8 @@ fn query_vector(cfg: &Config, args: &Value) -> std::result::Result<Value, String
 }
 
 fn call_tool(
+    secrets: &dyn SecretSource,
+    data_dir: &std::path::Path,
     cfg: &Config,
     events: &[Value],
     name: &str,
@@ -304,7 +321,7 @@ fn call_tool(
                 "insights": insight::memory_insight_events(events, limit),
             }))
         }
-        "query_vector" => query_vector(cfg, args),
+        "query_vector" => query_vector(secrets, data_dir, cfg, args),
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -333,11 +350,36 @@ fn tool_result_payload(result: std::result::Result<Value, String>) -> Value {
     }
 }
 
+/// Resolved dependencies for the stdio server. The composition root reads the
+/// environment once and passes the resolved values in.
+pub struct ServerDeps {
+    pub cfg: Config,
+    pub data_dir: std::path::PathBuf,
+    pub secrets: std::sync::Arc<dyn SecretSource>,
+}
+
+impl ServerDeps {
+    /// Compose from a config plus the resolved data directory; secrets come
+    /// from the process environment (the CLI adapter).
+    pub fn from_config(cfg: Config, data_dir: std::path::PathBuf) -> Self {
+        Self {
+            cfg,
+            data_dir,
+            secrets: std::sync::Arc::new(crate::adapters::runtime::EnvSecrets),
+        }
+    }
+}
+
 fn handle_parsed_request(
-    cfg: &Config,
+    deps: &ServerDeps,
     request: &Value,
     events_override: Option<&[Value]>,
 ) -> Option<Value> {
+    let ServerDeps {
+        cfg,
+        data_dir,
+        secrets,
+    } = deps;
     let Some(object) = request.as_object() else {
         return Some(json_rpc_error(Value::Null, -32600, "invalid request"));
     };
@@ -376,7 +418,7 @@ fn handle_parsed_request(
             let loaded;
             let events: &[Value] = match events_override {
                 Some(events) => events,
-                None => match load_events(cfg) {
+                None => match load_events(cfg, data_dir) {
                     Ok(events) => {
                         loaded = events;
                         &loaded
@@ -390,7 +432,14 @@ fn handle_parsed_request(
                     }
                 },
             };
-            tool_result_payload(call_tool(cfg, events, name, &args))
+            tool_result_payload(call_tool(
+                secrets.as_ref(),
+                data_dir,
+                cfg,
+                events,
+                name,
+                &args,
+            ))
         }
         other => {
             return Some(json_rpc_error(
@@ -407,8 +456,24 @@ fn handle_parsed_request(
     }))
 }
 
-fn handle_line_with_events(
+/// Test helper: build default deps from a config, then dispatch one line.
+#[cfg(test)]
+fn handle_line(
     cfg: &Config,
+    data_dir: &std::path::Path,
+    line: &str,
+    events_override: Option<&[Value]>,
+) -> Option<Value> {
+    let deps = ServerDeps {
+        cfg: cfg.clone(),
+        data_dir: data_dir.to_path_buf(),
+        secrets: std::sync::Arc::new(crate::adapters::runtime::MapSecrets::default()),
+    };
+    handle_line_with_events(&deps, line, events_override)
+}
+
+fn handle_line_with_events(
+    deps: &ServerDeps,
     line: &str,
     events_override: Option<&[Value]>,
 ) -> Option<Value> {
@@ -419,12 +484,11 @@ fn handle_line_with_events(
         Ok(value) => value,
         Err(_) => return Some(json_rpc_error(Value::Null, -32700, "parse error")),
     };
-    handle_parsed_request(cfg, &request, events_override)
+    handle_parsed_request(deps, &request, events_override)
 }
 
-/// Run the JSON-RPC stdio server until stdin closes.
-pub fn run_stdio(cfg: &Config) -> Result<()> {
-    cfg.validate()?;
+pub fn run_stdio(deps: &ServerDeps) -> Result<()> {
+    deps.cfg.validate()?;
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -432,7 +496,7 @@ pub fn run_stdio(cfg: &Config) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_line_with_events(cfg, &line, None) {
+        if let Some(response) = handle_line_with_events(deps, &line, None) {
             writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
             stdout.flush()?;
         }
@@ -563,6 +627,10 @@ mod tests {
         ]
     }
 
+    fn test_data_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join("hyprrecal-mcp-server-test")
+    }
+
     fn request(method: &str, params: Value) -> String {
         json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string()
     }
@@ -570,8 +638,9 @@ mod tests {
     #[test]
     fn initializes_and_lists_tools() {
         let cfg = Config::default();
-        let init = handle_line_with_events(
+        let init = handle_line(
             &cfg,
+            &test_data_dir(),
             &request("initialize", json!({"protocolVersion": "2025-06-18"})),
             None,
         )
@@ -580,7 +649,13 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "hyprrecal");
         assert!(init["result"]["capabilities"]["tools"].is_object());
 
-        let list = handle_line_with_events(&cfg, &request("tools/list", json!({})), None).unwrap();
+        let list = handle_line(
+            &cfg,
+            &test_data_dir(),
+            &request("tools/list", json!({})),
+            None,
+        )
+        .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
         assert!(tools.iter().any(|tool| tool["name"] == "search_captures"));
         assert!(tools.iter().any(|tool| tool["name"] == "get_capture"));
@@ -596,8 +671,9 @@ mod tests {
     fn search_and_get_capture_return_context_and_paths() {
         let cfg = Config::default();
         let events = sample_events();
-        let search = handle_line_with_events(
+        let search = handle_line(
             &cfg,
+            &test_data_dir(),
             &request(
                 "tools/call",
                 json!({"name": "search_captures", "arguments": {"query": "hello"}}),
@@ -614,8 +690,9 @@ mod tests {
             "/data/frames/r1.png"
         );
 
-        let detail = handle_line_with_events(
+        let detail = handle_line(
             &cfg,
+            &test_data_dir(),
             &request(
                 "tools/call",
                 json!({"name": "get_capture", "arguments": {"run_id": "r1"}}),
@@ -629,8 +706,9 @@ mod tests {
         assert_eq!(parsed["ocr_text"], "fn main hello");
         assert_eq!(parsed["original"]["path"], "/data/frames/r1.png");
 
-        let missing = handle_line_with_events(
+        let missing = handle_line(
             &cfg,
+            &test_data_dir(),
             &request(
                 "tools/call",
                 json!({"name": "get_capture", "arguments": {"run_id": "missing"}}),
@@ -648,10 +726,17 @@ mod tests {
         events.push(event(
             "capture_deleted",
             "2026-01-02T12:00:00Z",
-            records::tombstone_payload("r1", "original", "curated", "llm"),
+            records::tombstone_payload_with(
+                &crate::adapters::runtime::FixedClock(0),
+                "r1",
+                "original",
+                "curated",
+                "llm",
+            ),
         ));
-        let detail = handle_line_with_events(
+        let detail = handle_line(
             &cfg,
+            &test_data_dir(),
             &request(
                 "tools/call",
                 json!({"name": "get_capture", "arguments": {"run_id": "r1"}}),
@@ -669,8 +754,9 @@ mod tests {
     fn lists_summaries_projects_and_memory() {
         let cfg = Config::default();
         let events = sample_events();
-        let summaries = handle_line_with_events(
+        let summaries = handle_line(
             &cfg,
+            &test_data_dir(),
             &request(
                 "tools/call",
                 json!({"name": "list_summaries", "arguments": {"period": "hourly"}}),
@@ -684,8 +770,9 @@ mod tests {
         assert_eq!(parsed["summaries"][0]["content"], "Built the daemon.");
         assert_eq!(parsed["summaries"][0]["curation"]["kept"], 1);
 
-        let projects = handle_line_with_events(
+        let projects = handle_line(
             &cfg,
+            &test_data_dir(),
             &request(
                 "tools/call",
                 json!({"name": "list_projects", "arguments": {}}),
@@ -699,8 +786,9 @@ mod tests {
         assert_eq!(parsed["projects"][0]["name"], "HyprRecal");
         assert_eq!(parsed["projects"][0]["accepted"], true);
 
-        let memory = handle_line_with_events(
+        let memory = handle_line(
             &cfg,
+            &test_data_dir(),
             &request(
                 "tools/call",
                 json!({"name": "memory_insights", "arguments": {}}),
@@ -719,26 +807,34 @@ mod tests {
     #[test]
     fn protocol_errors_and_notifications_are_handled() {
         let cfg = Config::default();
-        let parse = handle_line_with_events(&cfg, "{not json", Some(&[])).unwrap();
+        let parse = handle_line(&cfg, &test_data_dir(), "{not json", Some(&[])).unwrap();
         assert_eq!(parse["error"]["code"], -32700);
-        let too_big =
-            handle_line_with_events(&cfg, &"x".repeat(MAX_REQUEST_BYTES + 1), Some(&[])).unwrap();
-        assert_eq!(too_big["error"]["code"], -32600);
-        let notification = handle_line_with_events(
+        let too_big = handle_line(
             &cfg,
+            &test_data_dir(),
+            &"x".repeat(MAX_REQUEST_BYTES + 1),
+            Some(&[]),
+        )
+        .unwrap();
+        assert_eq!(too_big["error"]["code"], -32600);
+        let notification = handle_line(
+            &cfg,
+            &test_data_dir(),
             &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
             Some(&[]),
         );
         assert!(notification.is_none());
-        let unknown = handle_line_with_events(
+        let unknown = handle_line(
             &cfg,
+            &test_data_dir(),
             &json!({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}).to_string(),
             Some(&[]),
         )
         .unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
-        let unknown_tool = handle_line_with_events(
+        let unknown_tool = handle_line(
             &cfg,
+            &test_data_dir(),
             &request("tools/call", json!({"name": "nope", "arguments": {}})),
             Some(&[]),
         )
