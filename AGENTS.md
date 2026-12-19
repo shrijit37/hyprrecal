@@ -59,13 +59,15 @@ apps/desktop-native/
   nsh.json               NSH app manifest (GUI build)
   migrations/            Forward-only SQL migrations ({{schema}}.runs)
   src/
-    daemon/              Daemon core: focus, capture, diff, store, jobs, ipc, mcp
+    daemon/              Daemon core: focus, capture, diff, records, jobs, ipc, ports
+    adapters/            Port implementations: LevelDB, filesystem, HTTP, MCP
     backend/             GUI data access (feature `gui`)
     ui/                  NSH pages and components (feature `gui`)
-    lib.rs               `pub mod daemon`; GUI modules under `cfg(feature = "gui")`
+    lib.rs               `pub mod daemon` and `pub mod adapters`; GUI modules under `cfg(feature = "gui")`
     main.rs              GUI entry, `hyprrecal-desktop-native` (needs `gui`)
     bin/
-      hyprrecal-daemon.rs Headless CLI: run, check, summarize, mcp-server, query
+      hyprrecal-daemon.rs Headless CLI: run, check, reload-config, migrate-db,
+                           gui-schema, init-config, summarize, mcp-server, query
   tests/
     app.rs               Headless NSH UI tests (needs `gui`)
     daemon_integration.rs Daemon integration tests
@@ -79,9 +81,11 @@ scripts/
 
 Do not add separate `core/`, `ocr/`, `embeddings/`, `storage/`, `jobs/`, or
 `mcp/` trees. Shared domain rules live in `apps/desktop-native/src/daemon/`.
-Both the GUI and the headless daemon use them. The `daemon` module must not
-import `ui` or `backend`. Keep documentation in the READMEs unless you add a
-dedicated `docs/` directory.
+Both the GUI and the headless daemon use them. Adapters in
+`apps/desktop-native/src/adapters/` implement the ports the core defines in
+`daemon/ports.rs`. The `daemon` module must not import `ui` or `backend`.
+Keep documentation in the READMEs unless you add a dedicated `docs/`
+directory.
 
 Build the daemon alone with
 `cargo build --no-default-features --bin hyprrecal-daemon`. Build the GUI with
@@ -132,7 +136,7 @@ Build the daemon alone with
    results are cached by crop hash.
 8. Jobs: `apps/desktop-native/src/daemon/jobs.rs` schedules project inference, hourly, daily, and
    weekly summaries, AI capture descriptions, advisory memory patterns, and
-   hourly retention cleanup. It records each job output as an event. Custom
+   retention cleanup every 15 minutes. It records each job output as an event. Custom
    summaries enter through `JobCommand::Summarize`. LLM jobs stay disabled until
    the endpoints are set. Summaries include bounded activity groups and optional
    curation of `curated` originals through `curation.rs`.
@@ -146,8 +150,8 @@ Build the daemon alone with
     Local tools include notes, `search_captures`, `get_capture`,
     `list_summaries`, `list_projects`, `memory_insights`, `vector_query`, and
     optional `web_search`. The loop also uses allow-listed HTTPS MCP tools from
-    `apps/desktop-native/src/daemon/mcp.rs`. The UI shows tool calls, results, sources, and errors as
-    structured components. `apps/desktop-native/src/daemon/mcp_server.rs` exposes a read-only stdio
+    `apps/desktop-native/src/adapters/mcp.rs`. The UI shows tool calls, results, sources, and errors as
+    structured components. `apps/desktop-native/src/adapters/mcp_server.rs` exposes a read-only stdio
     MCP server with the same capture, summary, project, memory, and vector
     views. Every reader joins canonical records and honors tombstones.
 
@@ -259,7 +263,7 @@ Data directory contents:
 - `notes.json`: GUI notes. `capture_descriptions.json`: editable capture
   descriptions. `chat_history.json`: bounded chat transcript.
 
-Retention cleanup runs every hour and at startup. It deletes events older than
+Retention cleanup runs every 15 minutes and at startup. It deletes events older than
 `privacy.retention_days` from LevelDB in bounded batches. It also deletes
 expired crop directories, frame files, and local vector records. Crops expire
 after `privacy.crop_ttl_hours` (or `retention_days` when smaller). Artifacts
@@ -330,16 +334,26 @@ external daemon reloads on SIGUSR2.
   with cards, tables, badges, meters, tabs, and typed form fields. Do not show
   raw JSON or event payloads, or plain text logs in the UI.
 - Pages: Dashboard, Timeline, Projects, Summaries, Chat, Notes, Settings, and
-  Privacy / Data. Settings edits the real `config.json` with validation and
-  secret hiding. It includes capture mode, smart intervals, crop TTL, retention
-  modes, summary schedules and curation, memory patterns, web search, and MCP
-  servers. Privacy / Data has retention controls, skip audit, export, and
-  confirmed local log deletion.
+  Privacy / Data. Timeline has a dominant screenshot stage, one expandable
+  activity section, and a selectable 24-hour time bar at the bottom. The
+  screenshot stage shows the selected run's full screenshot with
+  changed-region overlay blocks. Hover or focus a region block to blur the
+  background and show that region's extracted OCR text and capture details. If
+  the full screenshot was not retained, map retained regions on the original
+  frame geometry and show a retention notice. Do not show a crop as a separate
+  fallback image. Settings
+  edits the real `config.json` with validation and secret hiding. It includes
+  capture mode, smart intervals, crop TTL, retention modes, summary schedules
+  and curation, memory patterns, web search, and MCP servers. Privacy / Data
+  has retention controls, skip audit, export, and confirmed local log deletion.
 - Backend modules in `apps/desktop-native/src/backend/` read IPC snapshots and
-  local config, notes, and crops. They also run chat tools. Keep blocking file
-  I/O off the UI thread.
+  local config, notes, and capture artifacts. They also run chat tools. Keep
+  blocking file I/O off the UI thread.
 - Use Wayland-compatible behavior and a minimum usable window size. Do not use
-  X11-only assumptions.
+  X11-only assumptions. Below 760 px width, the sidebar hides, navigation moves
+  to a compact header strip, and pages reflow. Tables and navigation scroll
+  horizontally. The Timeline stage refits after each resize. In short windows
+  the Timeline keeps its time bar pinned and scrolls the stage.
 
 ### NSH skills and rules
 

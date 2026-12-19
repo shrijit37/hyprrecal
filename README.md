@@ -23,10 +23,13 @@ the records. The app can also run the daemon in the same process.
 
 The daemon core is the `apps/desktop-native/src/daemon/` module tree. It does
 focus inference, capture, change detection, OCR, embeddings, jobs, summaries,
-memory insights, PostgreSQL output, and the MCP client. It also provides the
-LevelDB event log, the local IPC socket, the stdio MCP server, and a local
-vector store. The `gui` feature is on by default and adds the NSH GUI. The
-`daemon` module never imports `backend` or `ui`.
+memory insights, project inference, and curation. It defines ports for the
+event log, artifacts, outbound inference, and PostgreSQL. The implementations
+live in `apps/desktop-native/src/adapters/`: the LevelDB event log, the local
+vector store, the stdio MCP server, the HTTPS MCP client, and the HTTP and
+PostgreSQL clients. The daemon also serves the local IPC socket. The `gui`
+feature is on by default and adds the NSH GUI. The `daemon` module never
+imports `backend` or `ui`.
 
 ## Status
 
@@ -60,7 +63,7 @@ HyprRecal is early but runnable.
 - Retention modes: `off`, `hash_only`, `cropped_diff` (default, crop PNGs only),
   `curated` (originals kept until a summary deletes them), and `full_frame`
   (explicit full screenshots in `frames/`).
-- Retention cleanup: every hour and at startup, the daemon deletes expired
+- Retention cleanup: every 15 minutes and at startup, the daemon deletes expired
   events, crop directories, frame files, and local vector records. Crops use
   `privacy.crop_ttl_hours` (default 3). Cleanup uses recorded capture times, not
   file modification times.
@@ -74,13 +77,22 @@ HyprRecal is early but runnable.
   patterns such as rabbit holes, context switching, and late-night activity.
   It never changes config, projects, or notes.
 - Rust-native NSH desktop app with structured native components (cards, tables,
-  badges, meters, and forms). It does not show raw JSON dumps. One embedded
-  daemon process:
+  badges, meters, and forms). It does not show raw JSON dumps. Below 760 px
+  width, navigation compacts into a header strip and pages reflow. In short
+  windows the Timeline keeps its time bar pinned and scrolls the stage. One
+  embedded daemon process:
   - Dashboard: live snapshot and health, today's timeline, idle ratio, and
     skipped windows.
-  - Timeline: rolling 24-hour activity bar with status blocks and hover or focus
-    tooltips. The page also has capture-run cards, a crop gallery and lightbox,
-    editable descriptions, and an event table.
+  - Timeline: selectable 24-hour activity bar with status blocks, keyboard
+    selection, and hover or focus tooltips. The screenshot stage shows the
+    selected run's full screenshot and draws changed regions as overlay blocks.
+    Hover or focus a region block to blur the background and show that region's
+    extracted OCR text and capture details. If the full screenshot was not
+    retained, the stage maps retained regions on the original frame geometry and
+    shows a retention notice. It does not show a crop as a separate fallback
+    image. An Enlarge full screenshot control opens a retained full frame. One
+    expandable activity section shows block status, run details, editable
+    descriptions, and bounded events.
   - Projects: inferred projects with confidence and threshold meters, and
     tracking rules.
   - Summaries: summary cards with ranges, model, token metadata, curation
@@ -132,7 +144,7 @@ HyprRecal is early but runnable.
 - Live integration tests against real PostgreSQL, vector, LLM, search, and MCP
   endpoints. These need credentials. Local test doubles cover parsing and client
   behavior.
-- Rich screenshot annotation beyond the crop viewer.
+- Rich screenshot annotation beyond the screenshot viewer.
 - Code signing and store distribution. Local packaging works with
   `scripts/package.sh`.
 
