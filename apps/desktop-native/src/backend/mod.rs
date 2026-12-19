@@ -92,6 +92,11 @@ pub struct AppState {
     pub selected_time_ms: Signal<Option<i64>>,
     pub effective: Memo<timeline::TimelineAnchor>,
     pub run_description: Signal<String>,
+    /// The run that `run_description` belongs to. Saving targets this run,
+    /// not whatever the timeline anchor points at later.
+    pub description_run_id: Signal<Option<String>>,
+    /// Last saved value of the bound run, to detect a dirty draft.
+    pub description_saved: Signal<String>,
     pub chat_messages: Signal<Vec<chat::ChatMessage>>,
     pub chat_input: Signal<String>,
     pub chat_busy: Signal<bool>,
@@ -193,27 +198,32 @@ impl AppState {
             },
         );
         // Load the saved description only when the focused run changes. A
-        // periodic snapshot refresh must not overwrite an in-progress edit.
-        let description_loaded_for = signal(None::<String>);
+        // periodic snapshot refresh must not overwrite an in-progress edit,
+        // and a dirty draft stays bound to its own run until it is saved.
+        let description_run_id = signal(None::<String>);
+        let description_saved = signal(String::new());
         effect(move || {
             let Some(run_id) = effective.get().run_id else {
-                if description_loaded_for.get_untracked().is_some() {
-                    description_loaded_for.set(None);
-                }
                 return;
             };
-            if description_loaded_for.get_untracked().as_deref() == Some(run_id.as_str()) {
+            if description_run_id.get_untracked().as_deref() == Some(run_id.as_str()) {
                 return;
             }
             let Some(descriptions) = descriptions.get() else {
                 return;
             };
+            let dirty = description_run_id.get_untracked().is_some()
+                && run_description.get_untracked() != description_saved.get_untracked();
+            if dirty {
+                return;
+            }
             let description = descriptions
                 .get(&run_id)
                 .map(|d| d.description.clone())
                 .unwrap_or_default();
-            run_description.set(description);
-            description_loaded_for.set(Some(run_id));
+            run_description.set(description.clone());
+            description_saved.set(description);
+            description_run_id.set(Some(run_id));
         });
 
         let state = Self {
@@ -235,6 +245,8 @@ impl AppState {
             selected_time_ms,
             effective,
             run_description,
+            description_run_id,
+            description_saved,
             chat_messages: signal(Vec::new()),
             chat_input: signal(String::new()),
             chat_busy: signal(false),
@@ -500,12 +512,17 @@ impl AppState {
     }
 
     pub fn save_run_description(&self) {
-        let Some(run_id) = self.effective.get().run_id else {
+        let Some(run_id) = self
+            .description_run_id
+            .get()
+            .or_else(|| self.effective.get().run_id)
+        else {
             self.save_status
                 .set(Some(SaveStatus::err("No capture run selected.")));
             return;
         };
         let description = self.run_description.get();
+        let saved = description.clone();
         let this = self.clone();
         self.spawn_app(async move {
             let result = blocking(move || {
@@ -515,6 +532,7 @@ impl AppState {
             .await;
             match result {
                 Ok(Ok(_)) => {
+                    this.description_saved.set(saved);
                     this.save_status
                         .set(Some(SaveStatus::ok("Capture description saved.")));
                     this.refresh();

@@ -791,6 +791,31 @@ fn compact_window_reflows_shell_and_timeline() {
         "a short window scrolls the stage instead of clipping it"
     );
 
+    // A wide but short window (800x500) is the range that used to overflow:
+    // the activity section starts expanded at this width, so the stage must
+    // scroll while the time bar stays pinned and visible.
+    app.set_viewport(Size::new(Points(800.0), Points(500.0)))
+        .unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+    let mid_bar = app
+        .screen()
+        .layout("label:/Last 24 hours activity/")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !mid_bar.clipped && mid_bar.bounds.origin.y.0 + mid_bar.bounds.size.height.0 <= 500.5,
+        "the time bar stays visible in a wide short window: {mid_bar:?}"
+    );
+    let mid_canvas = app
+        .screen()
+        .layout("id:stage-canvas")
+        .unwrap()
+        .expect("stage canvas stays laid out in a wide short window");
+    assert!(
+        mid_canvas.bounds.size.width.0 > 40.0 && mid_canvas.bounds.size.height.0 > 40.0,
+        "the stage keeps a usable size in a wide short window: {mid_canvas:?}"
+    );
+
     // Resizing back restores the sidebar, hides the compact header, and
     // refits the Timeline stage to the wider canvas area.
     app.set_viewport(Size::new(Points(1400.0), Points(1000.0)))

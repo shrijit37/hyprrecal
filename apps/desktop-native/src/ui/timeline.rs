@@ -1658,7 +1658,9 @@ fn saved_description(state: AppState) -> AnyElement {
 }
 
 fn description_editor(state: AppState) -> AnyElement {
-    let Some(_run_id) = state.effective.get().run_id else {
+    let stage_run = state.effective.get().run_id;
+    let target = state.description_run_id.get().or_else(|| stage_run.clone());
+    let Some(target) = target else {
         return subtle_panel(
             view()
                 .flex_col()
@@ -1671,13 +1673,22 @@ fn description_editor(state: AppState) -> AnyElement {
         )
         .into_element();
     };
+    // A dirty draft stays with its own run when the stage moves on. Say so,
+    // and let Save write to the run the text belongs to.
+    let bound_elsewhere = stage_run.as_deref() != Some(target.as_str());
+    let label = if bound_elsewhere {
+        let short: String = target.chars().take(8).collect();
+        format!("Description draft (unsaved for run {short})")
+    } else {
+        "Description draft".to_string()
+    };
     let description = state.run_description;
     let save = state.clone();
     view()
         .flex_col()
         .gap(px(6.0))
         .child(
-            text("Description draft")
+            text(label)
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().foreground),
@@ -1755,7 +1766,6 @@ fn block_events(state: AppState, compact: Memo<bool>) -> AnyElement {
 pub fn timeline(state: AppState) -> impl IntoElement {
     let lightbox = signal(None::<StageImage>);
     let compact = compact_window();
-    let short_window = computed(|| window().height.0 < 480.0);
     // Narrow windows start with the secondary activity inspector collapsed
     // so the screenshot stage keeps the available height. It remains one
     // keyboard press away through its header.
@@ -1763,6 +1773,13 @@ pub fn timeline(state: AppState) -> impl IntoElement {
         Vec::new()
     } else {
         vec![SharedString::from("activity")]
+    });
+    // Height budget for the non-scrolling layout: the stage minimum, the
+    // activity section (expanded or collapsed), the gaps, the time bar, and
+    // page padding. Below it the stage scrolls while the bar stays pinned.
+    let short_window = computed(move || {
+        let activity_open = open.get().iter().any(|item| item.as_str() == "activity");
+        window().height.0 < if activity_open { 620.0 } else { 420.0 }
     });
     let body_state = state.clone();
     let body =
