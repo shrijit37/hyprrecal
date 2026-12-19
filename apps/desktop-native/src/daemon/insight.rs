@@ -516,7 +516,7 @@ pub fn analyze_memory_patterns(
         return (patterns, runs.len());
     }
     let sessions = build_sessions(&runs);
-    if let Some(pattern) = rabbit_hole_pattern(&runs, &sessions, min_confidence) {
+    if let Some(pattern) = rabbit_hole_pattern(&runs, &sessions, start_ms, min_confidence) {
         patterns.push(pattern);
     }
     if let Some(pattern) = switching_pattern(&runs, min_runs, end_ms, min_confidence) {
@@ -563,11 +563,12 @@ fn build_sessions(runs: &[SummaryRun]) -> Vec<(usize, usize, i64, String)> {
 fn rabbit_hole_pattern(
     runs: &[SummaryRun],
     sessions: &[(usize, usize, i64, String)],
+    start_ms: i64,
     min_confidence: f32,
 ) -> Option<MemoryPattern> {
     let (s, e, duration_ms, app) = sessions
         .iter()
-        .filter(|(s, e, _, _)| e - s >= 4)
+        .filter(|(s, e, _, _)| e - s >= 4 && runs[*s].timestamp_ms >= start_ms)
         .max_by_key(|(_, _, duration, _)| *duration)?;
     let minutes = (*duration_ms as f64 / 60_000.0).max(1.0);
     if minutes < 45.0 {
