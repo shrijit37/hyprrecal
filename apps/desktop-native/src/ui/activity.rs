@@ -22,6 +22,7 @@ use nsh_base::{button, theme, tooltip};
 use nsh_core::prelude::*;
 
 use super::components::{info_row, section_title};
+use crate::backend::timeline::time_in_block;
 
 const STATUSES: [ActivityStatus; 4] = [
     ActivityStatus::Inactive,
@@ -103,10 +104,6 @@ pub(crate) fn primary_summary(block: &ActivityBlock) -> String {
         ActivityStatus::Pending => format!("{} remaining to process", items(block.pending)),
         ActivityStatus::Processed => captures(block.captures),
     }
-}
-
-pub(crate) fn block_contains(block: &ActivityBlock, time_ms: i64) -> bool {
-    time_ms >= block.start_ms && time_ms < block.end_ms
 }
 
 fn block_accessible_label(block: &ActivityBlock) -> String {
@@ -234,6 +231,7 @@ fn segment(
     block: &ActivityBlock,
     index: usize,
     grow: f32,
+    window_end_ms: i64,
     selected_time: Rc<dyn Fn() -> Option<i64>>,
     on_select: Rc<dyn Fn(&ActivityBlock)>,
 ) -> AnyElement {
@@ -241,7 +239,8 @@ fn segment(
     let label = block_accessible_label(block);
     let bubble = tooltip_bubble(block);
     let selected_block = block.clone();
-    let is_selected = move || selected_time().is_some_and(|t| block_contains(&selected_block, t));
+    let is_selected =
+        move || selected_time().is_some_and(|t| time_in_block(&selected_block, window_end_ms, t));
     let press_block = block.clone();
     let segment = button()
         .on_press(move || on_select(&press_block))
@@ -350,6 +349,7 @@ fn time_bar_segments(
                         block,
                         index,
                         duration / total,
+                        window.window_end_ms,
                         selected_time.clone(),
                         on_select.clone(),
                     )

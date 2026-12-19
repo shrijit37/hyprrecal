@@ -1139,6 +1139,13 @@ fn timeline_shows_full_frame_with_ocr_and_details_on_hover() {
         "focusing a region darkens the stage background: {focused_scrim:?}"
     );
 
+    // The keyboard-opened panel is a real target: its scroll region is the
+    // next tab stop, and the panel stays open while focus is inside it.
+    app.press_key("tab").unwrap();
+    app.wait_for("Use the arrow keys to scroll. Drag to select text.")
+        .unwrap();
+    app.wait_for("Region 1 of 1").unwrap();
+
     // The dedicated enlarge control opens the retained full screenshot.
     app.press("Enlarge full screenshot").unwrap();
     app.wait_for("Screenshot viewer").unwrap();
@@ -1518,7 +1525,10 @@ fn structured_pages_project_events_into_components() {
     assert_no_raw_dumps(&app);
     let blob = screen_blob(&app);
     assert!(
-        blob.contains("2") && blob.contains("67%"),
+        blob.contains("private browsing window")
+            && blob.contains("password manager")
+            && blob.contains("67%")
+            && blob.contains("33%"),
         "skip audit groups reasons with counts and share: {blob}"
     );
 }
@@ -1795,9 +1805,7 @@ fn timeline_activity_bar_explains_rolling_status_blocks() {
     // blocks (no stale tooltip content).
     app.hover("label:/^Pending:/").unwrap();
     app.run_for(Duration::from_millis(220)).unwrap();
-    app.wait_for("1 item remaining to process").unwrap();
     app.wait_for("Captures").unwrap();
-    app.wait_for("1 capture").unwrap();
     app.wait_for("Captured and waiting for processing").unwrap();
 
     app.hover("label:/^Skipped:/").unwrap();
@@ -1810,9 +1818,11 @@ fn timeline_activity_bar_explains_rolling_status_blocks() {
 
     app.hover("label:/^Processed:/").unwrap();
     app.run_for(Duration::from_millis(220)).unwrap();
-    app.wait_for("1 capture").unwrap();
+    assert!(
+        !app.shows("Captures") && !app.shows("1 item skipped"),
+        "the pending and skipped tooltips close when the processed block opens"
+    );
     app.wait_for("Captured and fully processed").unwrap();
-    assert!(!app.shows("1 item skipped"));
 
     // Grey blocks distinguish a stopped daemon from an active daemon that
     // recorded no captures.
@@ -1857,6 +1867,7 @@ fn activity_theme_tokens_parse_in_light_and_dark() {
         "activity-skipped",
         "activity-pending",
         "activity-processed",
+        "scrim",
     ] {
         let color = theme
             .color(name)
@@ -1868,4 +1879,323 @@ fn activity_theme_tokens_parse_in_light_and_dark() {
             "{name} must adapt between light and dark"
         );
     }
+}
+
+/// Two capture runs in one activity block: the stage header's previous and
+/// next controls move the selection between them.
+#[test]
+fn timeline_previous_and_next_move_between_runs_in_a_block() {
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{Clock, ColorScheme, Environment, Points, Size};
+    use std::time::SystemTime;
+
+    let (_guard, dir) = isolate("run-nav");
+    let data = dir.join("data");
+    std::fs::create_dir_all(data.join("leveldb")).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let old = now - 60_000;
+    let new = now - 30_000;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store =
+            hyprrecal_desktop_native::adapters::store::Store::open(&data.join("leveldb")).unwrap();
+        store.init().await.unwrap();
+        store
+            .append(
+                "daemon_start",
+                now - 120_000,
+                &serde_json::json!({ "pid": 1 }),
+            )
+            .await
+            .unwrap();
+        for (at, id) in [(old, "run-old"), (new, "run-new")] {
+            store
+                .append(
+                    "capture_run",
+                    at,
+                    &serde_json::json!({
+                        "run_id": id,
+                        "status": "changed",
+                        "started_at": iso_ms(at),
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        store.flush().await.unwrap();
+        store.close().await.unwrap();
+    });
+    drop(rt);
+    wait_until_log_readable(&data.join("leveldb"));
+
+    let mut config = EngineConfig::new(Root::of::<App>());
+    config.clock = Clock::manual(SystemTime::now());
+    config.viewport = Size::new(Points(1280.0), Points(900.0));
+    config.environment = Environment {
+        os: Os::Linux,
+        idiom: Idiom::Desktop,
+        color_scheme: ColorScheme::Light,
+        ..Environment::default()
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Timeline").unwrap();
+    app.wait_for("Screenshot stage").unwrap();
+    // The newest run is selected automatically.
+    app.wait_for("run-new").unwrap();
+    app.wait_for("Run 2 of 2 in block").unwrap();
+    app.press("Previous capture in block").unwrap();
+    app.wait_for("run-old").unwrap();
+    app.wait_for("Run 1 of 2 in block").unwrap();
+    app.press("Next capture in block").unwrap();
+    app.wait_for("run-new").unwrap();
+    assert_no_raw_dumps(&app);
+}
+
+/// Activity bar segments are buttons: Enter and Space select the block that
+/// has keyboard focus.
+#[test]
+fn timeline_bar_blocks_activate_from_the_keyboard() {
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{Clock, ColorScheme, Environment, Points, Size};
+    use std::time::SystemTime;
+
+    let (_guard, dir) = isolate("bar-keyboard");
+    let data = dir.join("data");
+    std::fs::create_dir_all(data.join("leveldb")).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store =
+            hyprrecal_desktop_native::adapters::store::Store::open(&data.join("leveldb")).unwrap();
+        store.init().await.unwrap();
+        store
+            .append(
+                "daemon_start",
+                now - 2 * 3_600_000,
+                &serde_json::json!({ "pid": 1 }),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "capture_run",
+                now - 60_000,
+                &serde_json::json!({
+                    "run_id": "run-pending",
+                    "status": "changed",
+                    "started_at": iso_ms(now - 60_000),
+                }),
+            )
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+        store.close().await.unwrap();
+    });
+    drop(rt);
+    wait_until_log_readable(&data.join("leveldb"));
+
+    let mut config = EngineConfig::new(Root::of::<App>());
+    config.clock = Clock::manual(SystemTime::now());
+    config.viewport = Size::new(Points(1280.0), Points(900.0));
+    config.environment = Environment {
+        os: Os::Linux,
+        idiom: Idiom::Desktop,
+        color_scheme: ColorScheme::Light,
+        ..Environment::default()
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Timeline").unwrap();
+    app.wait_for("Last 24 hours").unwrap();
+    app.wait_for("run-pending").unwrap();
+
+    // Enter on an inactive block moves the stage to it.
+    let mut reached = false;
+    for _ in 0..96 {
+        app.press_key("tab").unwrap();
+        if app.shows("Daemon inactive — no data available") {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab must reach an inactive activity block");
+    app.press_key("enter").unwrap();
+    app.wait_for("No capture run in this block").unwrap();
+
+    // Space on the pending block selects its run again.
+    let mut reached = false;
+    for _ in 0..96 {
+        app.press_key("tab").unwrap();
+        if app.shows("Captured and waiting for processing") {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab must reach the pending activity block");
+    app.press_key("space").unwrap();
+    app.wait_for("run-pending").unwrap();
+    assert!(
+        app.screen().selected("label:/^Pending:/").unwrap(),
+        "Space selects the focused block"
+    );
+    assert_no_raw_dumps(&app);
+}
+
+/// A curated original that is gone and a full_frame run whose file is
+/// missing each explain the retention state, and out-of-bounds or zero-size
+/// regions are dropped instead of drawn.
+#[test]
+fn timeline_explains_missing_originals_and_clamps_regions() {
+    use hyprrecal_desktop_native::daemon::{
+        diff::{DiffAlgorithm, DiffStats, Rect},
+        focus::FocusInfo,
+        records::{CaptureManifest, MANIFEST_EVENT, MANIFEST_SCHEMA_VERSION, OriginalImage},
+    };
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{Clock, ColorScheme, Environment, Points, Size};
+    use std::time::SystemTime;
+
+    let (_guard, dir) = isolate("retention");
+    let data = dir.join("data");
+    std::fs::create_dir_all(data.join("leveldb")).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let manifest = |run_id: &str, mode: &str, captured: String| {
+        let valid = Rect {
+            x: 100,
+            y: 100,
+            width: 200,
+            height: 100,
+        };
+        let outside = Rect {
+            x: 5000,
+            y: 100,
+            width: 10,
+            height: 10,
+        };
+        let empty = Rect {
+            x: 10,
+            y: 10,
+            width: 0,
+            height: 10,
+        };
+        CaptureManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            run_id: run_id.into(),
+            captured_at: captured.clone(),
+            trigger: "interval".into(),
+            focus: FocusInfo {
+                class: "dev.hyprrecal".into(),
+                title: "HyprRecal".into(),
+                workspace_id: 1,
+                workspace_name: "1".into(),
+                ..Default::default()
+            },
+            window: Default::default(),
+            original: OriginalImage {
+                width: 1920,
+                height: 1080,
+                sha256: "frame-sha".into(),
+                bytes: 2048,
+                stored: false,
+                path: None,
+                retention_mode: mode.into(),
+            },
+            crops: vec![],
+            diff: DiffStats {
+                algorithm: DiffAlgorithm::AbsDiff,
+                width: 1920,
+                height: 1080,
+                threshold: 20,
+                changed_pixels: 128,
+                changed_ratio: 0.01,
+                components: 3,
+                is_idle: false,
+                regions: vec![valid, outside, empty],
+                computed_at: captured,
+            },
+        }
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store =
+            hyprrecal_desktop_native::adapters::store::Store::open(&data.join("leveldb")).unwrap();
+        store.init().await.unwrap();
+        store
+            .append(
+                "daemon_start",
+                now - 120_000,
+                &serde_json::json!({ "pid": 1 }),
+            )
+            .await
+            .unwrap();
+        for (offset, run_id, mode) in [
+            (60_000, "run-curated", "curated"),
+            (30_000, "run-full-missing", "full_frame"),
+        ] {
+            let at = now - offset;
+            store
+                .append(
+                    MANIFEST_EVENT,
+                    at,
+                    &serde_json::to_value(manifest(run_id, mode, iso_ms(at))).unwrap(),
+                )
+                .await
+                .unwrap();
+            store
+                .append(
+                    "capture_run",
+                    at + 100,
+                    &serde_json::json!({
+                        "run_id": run_id,
+                        "status": "changed",
+                        "started_at": iso_ms(at),
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        store.flush().await.unwrap();
+        store.close().await.unwrap();
+    });
+    drop(rt);
+    wait_until_log_readable(&data.join("leveldb"));
+
+    let mut config = EngineConfig::new(Root::of::<App>());
+    config.clock = Clock::manual(SystemTime::now());
+    config.viewport = Size::new(Points(1280.0), Points(900.0));
+    config.environment = Environment {
+        os: Os::Linux,
+        idiom: Idiom::Desktop,
+        color_scheme: ColorScheme::Light,
+        ..Environment::default()
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Timeline").unwrap();
+    app.wait_for("Screenshot stage").unwrap();
+    // The newest run is selected: its full_frame original is missing.
+    app.wait_for("run-full-missing").unwrap();
+    app.wait_for(
+        "Full screenshot file is missing for this run. Hover or focus a retained region for extracted text.",
+    )
+    .unwrap();
+    // Three manifest regions clamp to the one that fits the frame.
+    app.wait_for("1 changed region").unwrap();
+    assert!(
+        app.screen().layout("id:stage-region-0").unwrap().is_some(),
+        "the in-bounds region is drawn"
+    );
+    assert!(
+        app.screen().layout("id:stage-region-1").unwrap().is_none(),
+        "out-of-bounds and zero-size regions are dropped"
+    );
+    app.press("Previous capture in block").unwrap();
+    app.wait_for("run-curated").unwrap();
+    app.wait_for(
+        "Full screenshot was not retained: the curated original was removed or expired. Hover or focus a retained region for extracted text.",
+    )
+    .unwrap();
+    assert_no_raw_dumps(&app);
 }

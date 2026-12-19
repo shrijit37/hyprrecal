@@ -145,11 +145,11 @@ fn load_crops(dir: &Path) -> Result<Vec<CropImage>> {
         .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
         .collect();
     entries.sort();
+    // Keep the most recent crops (the tail of the sorted file names), not
+    // the first ones, while the daemon may retain up to 16 regions.
+    let start = entries.len().saturating_sub(TAIL_CAP);
     let mut out = Vec::new();
-    for path in entries {
-        if out.len() >= TAIL_CAP {
-            break;
-        }
+    for (position, path) in entries.into_iter().enumerate().skip(start) {
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
@@ -157,7 +157,13 @@ fn load_crops(dir: &Path) -> Result<Vec<CropImage>> {
             continue;
         }
         let (width, height) = read_png_dims(&path)?.unwrap_or((0, 0));
-        let index = out.len();
+        // The index is the crop's own number from its file stem, so a capped
+        // list still names the real region instead of the output position.
+        let index = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.parse::<usize>().ok())
+            .unwrap_or(position);
         out.push(CropImage {
             index,
             path: path.display().to_string(),
@@ -211,5 +217,25 @@ mod tests {
         ];
         assert_eq!(png_dims(&png), Some((10, 5)));
         assert_eq!(png_dims(b"not a png"), None);
+    }
+
+    #[test]
+    fn crop_list_keeps_the_most_recent_files_with_their_real_indices() {
+        let dir = std::env::temp_dir().join(format!("hyprrecal-crops-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let png = [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x05,
+        ];
+        for index in 0..12 {
+            fs::write(dir.join(format!("{index:03}.png")), png).unwrap();
+        }
+        let crops = load_crops(&dir).unwrap();
+        assert_eq!(crops.len(), TAIL_CAP);
+        assert_eq!(crops.first().map(|crop| crop.index), Some(3));
+        assert_eq!(crops.last().map(|crop| crop.index), Some(11));
+        assert!(crops[0].path.ends_with("003.png"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

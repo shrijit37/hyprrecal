@@ -96,27 +96,34 @@ struct StageView {
     regions: Vec<StageRegion>,
 }
 
-/// Which region block currently owns the hover or keyboard focus.
+/// Which region block currently owns the hover or keyboard focus. The
+/// geometry, not the list position, identifies the region: a refreshed
+/// region list can reorder or insert entries without retargeting the
+/// highlight.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StageFocus {
     run_id: SharedString,
-    index: usize,
+    region: Rect,
 }
 
-fn selected_block(
-    state: &AppState,
-) -> Option<(crate::backend::snapshot::UiSnapshot, ActivityBlock)> {
-    let snapshot = state.snapshot.get().flatten()?;
+fn selected_block(state: &AppState) -> Option<ActivityBlock> {
     let anchor = state.effective.get();
-    let block = selection::block_for_time(&snapshot.activity, anchor.time_ms?).cloned()?;
-    Some((snapshot, block))
+    state.snapshot.with(|value| {
+        let snapshot = value.and_then(|inner| inner.as_ref())?;
+        selection::block_for_time(&snapshot.activity, anchor.time_ms?).cloned()
+    })
 }
 
 fn stage(state: AppState, lightbox: Signal<Option<StageImage>>, compact: Memo<bool>) -> AnyElement {
     let header_state = state.clone();
     let hover_region = signal(None::<StageFocus>);
     let focus_region = signal(None::<StageFocus>);
+    let panel_focused = signal(false);
     let canvas_area = signal((780.0_f32, 400.0_f32));
+    // Focus leaving the whole stage closes the keyboard-driven details panel.
+    // Moving between the region block and the panel stays inside it.
+    let stage_ref = element_ref();
+    stage_ref.on_focus_out(move || focus_region.set(None));
     view()
         .flex_col()
         .gap(px(10.0))
@@ -141,97 +148,102 @@ fn stage(state: AppState, lightbox: Signal<Option<StageImage>>, compact: Memo<bo
                 lightbox,
                 hover_region,
                 focus_region,
+                panel_focused,
                 canvas_area,
+                stage_ref,
             )
         }))
         .into_element()
 }
 
 fn stage_header(state: AppState) -> AnyElement {
-    let Some(snapshot) = state.snapshot.get().flatten() else {
-        return view()
+    let snapshot_resource = state.snapshot;
+    snapshot_resource.with(move |value| {
+        let Some(snapshot) = value.and_then(|inner| inner.as_ref()) else {
+            return view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(section_title("Screenshot stage"))
+                .child(
+                    text("Waiting for local snapshot")
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .into_element();
+        };
+        let anchor = state.effective.get();
+        let block = anchor
+            .time_ms
+            .and_then(|time_ms| selection::block_for_time(&snapshot.activity, time_ms))
+            .cloned();
+        let runs = selection::capture_runs(&snapshot.events);
+        let block_runs = block
+            .as_ref()
+            .map(|block| selection::runs_in_block(&runs, block, snapshot.activity.window_end_ms))
+            .unwrap_or_default();
+        let current_pos = anchor
+            .run_id
+            .as_ref()
+            .and_then(|run_id| block_runs.iter().position(|run| &run.run_id == run_id));
+
+        let mut meta: Vec<AnyElement> = vec![section_title("Screenshot stage").into_element()];
+        if let Some(block) = &block {
+            meta.push(
+                tag(
+                    activity::status_label(block.status),
+                    activity_tone(block.status),
+                )
+                .into_element(),
+            );
+            meta.push(chip(activity::block_range(block)));
+        }
+
+        let position = match &block {
+            Some(_) if !block_runs.is_empty() => match current_pos {
+                Some(index) => format!("Run {} of {} in block", index + 1, block_runs.len()),
+                None => format!(
+                    "{} run{} in block",
+                    block_runs.len(),
+                    if block_runs.len() == 1 { "" } else { "s" }
+                ),
+            },
+            Some(_) => "No capture run in this block".into(),
+            None => String::new(),
+        };
+
+        let prev_target = current_pos
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| block_runs.get(index))
+            .map(|run| run.run_id.clone());
+        let next_target = current_pos
+            .and_then(|index| block_runs.get(index + 1))
+            .map(|run| run.run_id.clone());
+
+        view()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(section_title("Screenshot stage"))
+            .flex_wrap()
             .child(
-                text("Waiting for local snapshot")
-                    .text_size(px(11.0))
-                    .text_color(move || theme().muted_foreground),
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_wrap()
+                    .children(meta),
             )
-            .into_element();
-    };
-    let anchor = state.effective.get();
-    let block = anchor
-        .time_ms
-        .and_then(|time_ms| selection::block_for_time(&snapshot.activity, time_ms))
-        .cloned();
-    let runs = selection::capture_runs(&snapshot.events);
-    let block_runs = block
-        .as_ref()
-        .map(|block| selection::runs_in_block(&runs, block))
-        .unwrap_or_default();
-    let current_pos = anchor
-        .run_id
-        .as_ref()
-        .and_then(|run_id| block_runs.iter().position(|run| &run.run_id == run_id));
-
-    let mut meta: Vec<AnyElement> = vec![section_title("Screenshot stage").into_element()];
-    if let Some(block) = &block {
-        meta.push(
-            tag(
-                activity::status_label(block.status),
-                activity_tone(block.status),
-            )
-            .into_element(),
-        );
-        meta.push(chip(activity::block_range(block)));
-    }
-
-    let position = match &block {
-        Some(_) if !block_runs.is_empty() => match current_pos {
-            Some(index) => format!("Run {} of {} in block", index + 1, block_runs.len()),
-            None => format!(
-                "{} run{} in block",
-                block_runs.len(),
-                if block_runs.len() == 1 { "" } else { "s" }
-            ),
-        },
-        Some(_) => "No capture run in this block".into(),
-        None => String::new(),
-    };
-
-    let prev_target = current_pos
-        .and_then(|index| index.checked_sub(1))
-        .and_then(|index| block_runs.get(index))
-        .map(|run| run.run_id.clone());
-    let next_target = current_pos
-        .and_then(|index| block_runs.get(index + 1))
-        .map(|run| run.run_id.clone());
-
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .flex_wrap()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .flex_wrap()
-                .children(meta),
-        )
-        .child(stage_nav_controls(
-            state.clone(),
-            state,
-            prev_target,
-            next_target,
-            position,
-        ))
-        .into_element()
+            .child(stage_nav_controls(
+                state.clone(),
+                state,
+                prev_target,
+                next_target,
+                position,
+            ))
+            .into_element()
+    })
 }
 
 fn stage_nav_controls(
@@ -495,10 +507,31 @@ fn active_region_index(
     hover: Signal<Option<StageFocus>>,
     focus: Signal<Option<StageFocus>>,
     run_id: &str,
+    regions: &[Rect],
 ) -> Option<usize> {
     let hovered = hover.get().filter(|focus| focus.run_id.as_str() == run_id);
     let focused = focus.get().filter(|focus| focus.run_id.as_str() == run_id);
-    hovered.or(focused).map(|focus| focus.index)
+    hovered.or(focused).and_then(|focus| {
+        regions
+            .iter()
+            .position(|region| same_rect(region, &focus.region))
+    })
+}
+
+fn region_rects(regions: &[StageRegion]) -> Vec<Rect> {
+    regions.iter().map(|region| region.region.clone()).collect()
+}
+
+/// Whether the hover or focus marker points at this exact region.
+fn region_focused(
+    hover: Signal<Option<StageFocus>>,
+    focus: Signal<Option<StageFocus>>,
+    run_id: &str,
+    region: &Rect,
+) -> bool {
+    let matches =
+        |focus: &StageFocus| focus.run_id.as_str() == run_id && same_rect(&focus.region, region);
+    hover.get().as_ref().is_some_and(matches) || focus.get().as_ref().is_some_and(matches)
 }
 
 fn panel_heading(label: &'static str) -> AnyElement {
@@ -593,6 +626,8 @@ fn stage_region_panel(
     details: Option<&selection::RunDetails>,
     width: f32,
     max_height: f32,
+    interactive: bool,
+    panel_focused: Signal<bool>,
 ) -> AnyElement {
     let Some(region) = stage.regions.get(index) else {
         return view().into_element();
@@ -652,11 +687,34 @@ fn stage_region_panel(
             scroll()
                 .w_full()
                 .min_w(px(0.0))
-                .flex_1()
                 .min_h(px(0.0))
                 .max_h(px(body_max_h))
-                .child(body),
+                // Keyboard focus reaches the panel only when the keyboard
+                // opened it; the hover panel stays out of the tab order.
+                .focusable(interactive)
+                .accessible(interactive)
+                .label("Region details")
+                .test_id("region-details-scroll")
+                .on_focus(move || panel_focused.set(true))
+                .on_blur(move || panel_focused.set(false))
+                .focus_visible(|style| {
+                    style
+                        .outline(px(2.0))
+                        .outline_color(move || theme().ring)
+                        .outline_offset(px(1.0))
+                })
+                .child(view().selectable(interactive).child(body)),
         )
+        .child(dynamic(move || {
+            if panel_focused.get() {
+                text("Use the arrow keys to scroll. Drag to select text.")
+                    .text_size(px(10.0))
+                    .text_color(move || theme().muted_foreground)
+                    .into_element()
+            } else {
+                view().into_element()
+            }
+        }))
         .into_element()
 }
 
@@ -822,17 +880,22 @@ fn stage_region_overlay(
     details: Option<selection::RunDetails>,
     hover_region: Signal<Option<StageFocus>>,
     focus_region: Signal<Option<StageFocus>>,
+    panel_focused: Signal<bool>,
     canvas_area: Signal<(f32, f32)>,
 ) -> AnyElement {
-    let Some(index) = active_region_index(hover_region, focus_region, &stage.run_id) else {
+    let rects = region_rects(&stage.regions);
+    let Some(index) = active_region_index(hover_region, focus_region, &stage.run_id, &rects) else {
         return view().into_element();
     };
-    if index >= stage.regions.len() {
-        return view().into_element();
-    }
     let (available_w, available_h) = canvas_area.get();
     let panel_w = (available_w - 20.0).clamp(220.0, 860.0);
     let panel_max_h = (available_h - 20.0).max(48.0);
+    // A hover-driven panel must not take the pointer from the region that
+    // shows it. When the keyboard opened it, it is a real target: its text
+    // can be selected and its scroll region reached with Tab.
+    let interactive = focus_region
+        .get()
+        .is_some_and(|focus| focus.run_id.as_str() == stage.run_id);
     view()
         .absolute()
         .inset_0()
@@ -840,13 +903,19 @@ fn stage_region_overlay(
         .flex_row()
         .items_center()
         .justify_center()
-        .pointer_events(PointerEvents::None)
+        .pointer_events(if interactive {
+            PointerEvents::Auto
+        } else {
+            PointerEvents::None
+        })
         .child(stage_region_panel(
             &stage,
             index,
             details.as_ref(),
             panel_w,
             panel_max_h,
+            interactive,
+            panel_focused,
         ))
         .into_element()
 }
@@ -855,7 +924,9 @@ struct StageSignals {
     lightbox: Signal<Option<StageImage>>,
     hover_region: Signal<Option<StageFocus>>,
     focus_region: Signal<Option<StageFocus>>,
+    panel_focused: Signal<bool>,
     canvas_area: Signal<(f32, f32)>,
+    stage_ref: ElementRef,
 }
 
 struct StageMeta {
@@ -895,15 +966,19 @@ fn stage_body(
     lightbox: Signal<Option<StageImage>>,
     hover_region: Signal<Option<StageFocus>>,
     focus_region: Signal<Option<StageFocus>>,
+    panel_focused: Signal<bool>,
     canvas_area: Signal<(f32, f32)>,
+    stage_ref: ElementRef,
 ) -> AnyElement {
-    let Some(snapshot) = state.snapshot.get().flatten() else {
-        return empty_state(
-            "No snapshot yet",
-            "Waiting for the daemon snapshot or local event log.",
-        )
-        .into_element();
-    };
+    let snapshot_resource = state.snapshot;
+    snapshot_resource.with(move |value| {
+        let Some(snapshot) = value.and_then(|inner| inner.as_ref()) else {
+            return empty_state(
+                "No snapshot yet",
+                "Waiting for the daemon snapshot or local event log.",
+            )
+            .into_element();
+        };
     let anchor = state.effective.get();
     if anchor
         .time_ms
@@ -962,7 +1037,9 @@ fn stage_body(
         lightbox,
         hover_region,
         focus_region,
+        panel_focused,
         canvas_area,
+        stage_ref,
     };
 
     let media = match stage_media_for_run(state.run_media, &meta) {
@@ -981,6 +1058,7 @@ fn stage_body(
         );
     };
     stage_ready_content(stage_view, details, &meta, &signals)
+    })
 }
 
 fn stage_status_err(meta: AnyElement, content: impl IntoElement + 'static) -> Box<AnyElement> {
@@ -1088,9 +1166,12 @@ fn stage_ready_content(
     let overlay_view = stage_view;
     let hover_region = signals.hover_region;
     let focus_region = signals.focus_region;
+    let panel_focused = signals.panel_focused;
     let canvas_area = signals.canvas_area;
+    let stage_ref = signals.stage_ref;
     body.child(
         view()
+            .element_ref(&stage_ref)
             .test_id("stage-wrapper")
             .relative()
             .flex_1()
@@ -1125,6 +1206,7 @@ fn stage_ready_content(
                     panel_details.clone(),
                     hover_region,
                     focus_region,
+                    panel_focused,
                     canvas_area,
                 )
             })),
@@ -1144,7 +1226,12 @@ fn stage_canvas(
     let (disp_w, disp_h) = fit_dims(stage.width, stage.height, max_w, max_h);
     let run_key: SharedString = stage.run_id.clone().into();
     let backdrop = stage_backdrop(&stage, &run_key, hover_region, focus_region);
-    let scrim = stage_scrim(&run_key, hover_region, focus_region);
+    let scrim = stage_scrim(
+        &run_key,
+        hover_region,
+        focus_region,
+        region_rects(&stage.regions),
+    );
     let mut canvas = view()
         .relative()
         .w(px(disp_w))
@@ -1173,6 +1260,7 @@ fn stage_canvas(
         .child(stage_region_hint(
             disp_w,
             stage.regions.len(),
+            region_rects(&stage.regions),
             run_key,
             hover_region,
             focus_region,
@@ -1187,9 +1275,11 @@ fn stage_backdrop(
     focus_region: Signal<Option<StageFocus>>,
 ) -> impl IntoElement {
     let region_count = stage.regions.len();
+    let regions = region_rects(&stage.regions);
     let background_run = run_key.clone();
-    let background_active =
-        move || active_region_index(hover_region, focus_region, &background_run).is_some();
+    let background_active = move || {
+        active_region_index(hover_region, focus_region, &background_run, &regions).is_some()
+    };
     let mut backdrop = view().absolute().inset_0();
     if let Some(frame) = &stage.frame {
         backdrop = backdrop.child(
@@ -1243,15 +1333,16 @@ fn stage_scrim(
     run_key: &SharedString,
     hover_region: Signal<Option<StageFocus>>,
     focus_region: Signal<Option<StageFocus>>,
+    regions: Vec<Rect>,
 ) -> impl IntoElement {
     let scrim_run = run_key.clone();
     let scrim = view()
         .absolute()
         .inset_0()
         .pointer_events(PointerEvents::None)
-        .bg(move || theme().foreground)
+        .bg(move || theme().color("scrim").unwrap_or(theme().foreground))
         .opacity(move || {
-            if active_region_index(hover_region, focus_region, &scrim_run).is_some() {
+            if active_region_index(hover_region, focus_region, &scrim_run, &regions).is_some() {
                 0.32_f32
             } else {
                 0.0_f32
@@ -1305,11 +1396,13 @@ fn stage_region_block(
     let border_color_run = run_key.clone();
     let hover_enter_focus = StageFocus {
         run_id: run_key.clone(),
-        index,
+        region: region.region.clone(),
     };
     let hover_leave_focus = hover_enter_focus.clone();
     let focus_on_focus = hover_enter_focus.clone();
-    let focus_on_blur = hover_enter_focus.clone();
+    let bg_region = region.region.clone();
+    let border_width_region = region.region.clone();
+    let border_color_region = region.region.clone();
     // A focusable inspector target, not a button: hovering or focusing it
     // reveals the region's text and details. Announcing it as a button would
     // promise an activation that does not exist.
@@ -1327,21 +1420,31 @@ fn stage_region_block(
         .p(px(0.0))
         .rounded(px(4.0))
         .border(move || {
-            if active_region_index(hover_region, focus_region, &border_width_run) == Some(index) {
+            if region_focused(
+                hover_region,
+                focus_region,
+                &border_width_run,
+                &border_width_region,
+            ) {
                 px(2.0)
             } else {
                 px(1.0)
             }
         })
         .border_color(move || {
-            if active_region_index(hover_region, focus_region, &border_color_run) == Some(index) {
+            if region_focused(
+                hover_region,
+                focus_region,
+                &border_color_run,
+                &border_color_region,
+            ) {
                 theme().primary
             } else {
                 theme().primary.opacity(0.8)
             }
         })
         .bg(move || {
-            if active_region_index(hover_region, focus_region, &bg_run) == Some(index) {
+            if region_focused(hover_region, focus_region, &bg_run, &bg_region) {
                 theme().primary.opacity(0.30)
             } else {
                 theme().primary.opacity(0.15)
@@ -1363,11 +1466,6 @@ fn stage_region_block(
         })
         .on_focus(move || {
             focus_region.set(Some(focus_on_focus.clone()));
-        })
-        .on_blur(move || {
-            if focus_region.get().as_ref() == Some(&focus_on_blur) {
-                focus_region.set(None);
-            }
         });
     if reduce_motion() {
         block.into_element()
@@ -1383,6 +1481,7 @@ fn stage_region_block(
 fn stage_region_hint(
     disp_w: f32,
     region_count: usize,
+    regions: Vec<Rect>,
     run_key: SharedString,
     hover_region: Signal<Option<StageFocus>>,
     focus_region: Signal<Option<StageFocus>>,
@@ -1410,7 +1509,7 @@ fn stage_region_hint(
     dynamic(move || {
         if region_count == 0
             || hint_w < 24.0
-            || active_region_index(hover_region, focus_region, &run_key).is_some()
+            || active_region_index(hover_region, focus_region, &run_key, &regions).is_some()
         {
             return view().into_element();
         }
@@ -1493,7 +1592,7 @@ fn captures_label(count: usize) -> String {
 }
 
 fn block_summary(state: AppState) -> AnyElement {
-    let Some((_, block)) = selected_block(&state) else {
+    let Some(block) = selected_block(&state) else {
         return empty_state(
             "No block selected",
             "Select a time block on the 24-hour bar to inspect its activity.",
@@ -1540,23 +1639,54 @@ fn block_summary(state: AppState) -> AnyElement {
 }
 
 fn selected_run_summary(state: AppState) -> AnyElement {
-    let Some(snapshot) = state.snapshot.get().flatten() else {
-        return empty_state(
-            "No snapshot yet",
-            "Waiting for the daemon snapshot or local event log.",
-        )
-        .into_element();
-    };
-    let anchor = state.effective.get();
-    let Some(run_id) = anchor.run_id else {
-        return empty_state(
-            "No capture run in this block",
-            "The selected block has no capture run in the event tail.",
-        )
-        .into_element();
-    };
-    let Some(event) = find_capture_run(&snapshot.events, &run_id) else {
-        return subtle_panel(
+    let snapshot_resource = state.snapshot;
+    snapshot_resource.with(move |value| {
+        let Some(snapshot) = value.and_then(|inner| inner.as_ref()) else {
+            return empty_state(
+                "No snapshot yet",
+                "Waiting for the daemon snapshot or local event log.",
+            )
+            .into_element();
+        };
+        let anchor = state.effective.get();
+        let Some(run_id) = anchor.run_id else {
+            return empty_state(
+                "No capture run in this block",
+                "The selected block has no capture run in the event tail.",
+            )
+            .into_element();
+        };
+        let Some(event) = find_capture_run(&snapshot.events, &run_id) else {
+            return subtle_panel(
+                view()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(section_title("Selected run"))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_wrap()
+                            .child(tag("Run unavailable", Tone::Warning))
+                            .child(chip(truncate(&run_id, 22))),
+                    )
+                    .child(
+                        text("The selected run is no longer in the event log tail.")
+                            .text_size(px(11.0))
+                            .text_color(move || theme().muted_foreground),
+                    ),
+            )
+            .into_element();
+        };
+        let payload = event_payload(event);
+        let status = payload
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let summary = summarize_event("capture_run", payload);
+        let when = local_time(event_time(event));
+        subtle_panel(
             view()
                 .flex_col()
                 .gap(px(5.0))
@@ -1567,42 +1697,14 @@ fn selected_run_summary(state: AppState) -> AnyElement {
                         .items_center()
                         .gap(px(6.0))
                         .flex_wrap()
-                        .child(tag("Run unavailable", Tone::Warning))
-                        .child(chip(truncate(&run_id, 22))),
+                        .child(tag(status, event_tone("capture_run", payload)))
+                        .child(chip(truncate(&run_id, 22)))
+                        .child(chip(when)),
                 )
-                .child(
-                    text("The selected run is no longer in the event log tail.")
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                ),
+                .child(text(summary).text_size(px(12.0))),
         )
-        .into_element();
-    };
-    let payload = event_payload(event);
-    let status = payload
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let summary = summarize_event("capture_run", payload);
-    let when = local_time(event_time(event));
-    subtle_panel(
-        view()
-            .flex_col()
-            .gap(px(5.0))
-            .child(section_title("Selected run"))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_wrap()
-                    .child(tag(status, event_tone("capture_run", payload)))
-                    .child(chip(truncate(&run_id, 22)))
-                    .child(chip(when)),
-            )
-            .child(text(summary).text_size(px(12.0))),
-    )
-    .into_element()
+        .into_element()
+    })
 }
 
 fn saved_description(state: AppState) -> AnyElement {
@@ -1711,55 +1813,66 @@ fn description_editor(state: AppState) -> AnyElement {
 }
 
 fn block_events(state: AppState, compact: Memo<bool>) -> AnyElement {
-    let Some((snapshot, block)) = selected_block(&state) else {
-        return view().into_element();
-    };
-    let widths: &'static [f32] = if compact.get() {
-        &[70.0, 86.0, 0.0]
-    } else {
-        &[140.0, 130.0, 0.0]
-    };
-    let events: Vec<&Value> = snapshot
-        .events
-        .iter()
-        .rev()
-        .filter(|event| {
-            selection::parse_ms(event_time(event))
-                .is_some_and(|time_ms| time_ms >= block.start_ms && time_ms < block.end_ms)
-        })
-        .take(30)
-        .collect();
-    let mut body = view()
-        .flex_col()
-        .gap(px(6.0))
-        .child(section_title("Block events"));
-    if events.is_empty() {
-        return body
-            .child(empty_state(
-                "No events in this block",
-                "The selected time has no recorded events in the event tail.",
-            ))
-            .into_element();
-    }
-    let rows: Vec<Vec<AnyElement>> = events
-        .into_iter()
-        .map(|event| {
-            let kind = event_kind(event).to_string();
-            let payload = event_payload(event).clone();
-            let when = local_time_short(event_time(event));
-            let summary = summarize_event(&kind, &payload);
-            vec![
-                text(when)
-                    .text_size(px(11.0))
-                    .text_color(move || theme().muted_foreground)
-                    .into_element(),
-                tag(kind_label(&kind), event_tone(&kind, &payload)).into_element(),
-                text(summary).text_size(px(11.0)).into_element(),
-            ]
-        })
-        .collect();
-    body = body.child(table_shell(&["Time", "Event", "Summary"], widths, rows));
-    body.into_element()
+    let anchor = state.effective.get();
+    let snapshot_resource = state.snapshot;
+    snapshot_resource.with(move |value| {
+        let Some(snapshot) = value.and_then(|inner| inner.as_ref()) else {
+            return view().into_element();
+        };
+        let Some(block) = anchor
+            .time_ms
+            .and_then(|time_ms| selection::block_for_time(&snapshot.activity, time_ms))
+            .cloned()
+        else {
+            return view().into_element();
+        };
+        let widths: &'static [f32] = if compact.get() {
+            &[70.0, 86.0, 0.0]
+        } else {
+            &[140.0, 130.0, 0.0]
+        };
+        let events: Vec<&Value> = snapshot
+            .events
+            .iter()
+            .rev()
+            .filter(|event| {
+                selection::event_time_ms(event)
+                    .is_some_and(|time_ms| time_ms >= block.start_ms && time_ms < block.end_ms)
+            })
+            .take(30)
+            .collect();
+        let mut body = view()
+            .flex_col()
+            .gap(px(6.0))
+            .child(section_title("Block events"));
+        if events.is_empty() {
+            return body
+                .child(empty_state(
+                    "No events in this block",
+                    "The selected time has no recorded events in the event tail.",
+                ))
+                .into_element();
+        }
+        let rows: Vec<Vec<AnyElement>> = events
+            .into_iter()
+            .map(|event| {
+                let kind = event_kind(event).to_string();
+                let payload = event_payload(event).clone();
+                let when = local_time_short(event_time(event));
+                let summary = summarize_event(&kind, &payload);
+                vec![
+                    text(when)
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground)
+                        .into_element(),
+                    tag(kind_label(&kind), event_tone(&kind, &payload)).into_element(),
+                    text(summary).text_size(px(11.0)).into_element(),
+                ]
+            })
+            .collect();
+        body = body.child(table_shell(&["Time", "Event", "Summary"], widths, rows));
+        body.into_element()
+    })
 }
 
 /// The Timeline page root. The stage flexes above the single activity
@@ -1798,11 +1911,11 @@ pub fn timeline(state: AppState) -> impl IntoElement {
         .child(body)
         .child(view().flex_shrink_0().child(activity::time_bar(
             move || {
-                window_state
-                    .snapshot
-                    .get()
-                    .flatten()
-                    .map(|snapshot| snapshot.activity)
+                window_state.snapshot.with(|value| {
+                    value
+                        .and_then(|inner| inner.as_ref())
+                        .map(|snapshot| snapshot.activity.clone())
+                })
             },
             move || time_state.effective.get().time_ms,
             move |block| select_state.select_block(block),
@@ -1906,4 +2019,84 @@ fn screenshot_viewer(lightbox: Signal<Option<StageImage>>) -> impl IntoElement {
                 .into_element()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamped_region_rejects_empty_and_out_of_bounds_rects() {
+        let (width, height) = (1920, 1080);
+        for bad in [
+            Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 10,
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 0,
+            },
+            Rect {
+                x: 1920,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+            Rect {
+                x: 0,
+                y: 1080,
+                width: 10,
+                height: 10,
+            },
+        ] {
+            assert_eq!(clamped_region(&bad, width, height), None, "{bad:?}");
+        }
+        assert_eq!(
+            clamped_region(
+                &Rect {
+                    x: 1900,
+                    y: 1000,
+                    width: 100,
+                    height: 100
+                },
+                width,
+                height
+            ),
+            Some(Rect {
+                x: 1900,
+                y: 1000,
+                width: 20,
+                height: 80
+            })
+        );
+        let inside = Rect {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        assert_eq!(clamped_region(&inside, width, height), Some(inside));
+    }
+
+    #[test]
+    fn retention_notes_name_curated_and_full_frame_originals() {
+        let details = |mode: Option<&str>| selection::RunDetails {
+            retention_mode: mode.map(str::to_string),
+            ..selection::RunDetails::default()
+        };
+        assert!(stage_retention_note(Some(&details(Some("curated")))).contains("curated original"));
+        assert!(
+            stage_retention_note(Some(&details(Some("full_frame"))))
+                .contains("Full screenshot file is missing")
+        );
+        assert!(
+            stage_retention_note(Some(&details(Some("cropped_diff")))).contains("cropped_diff")
+        );
+        assert!(stage_retention_note(None).contains("not retained"));
+    }
 }

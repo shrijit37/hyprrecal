@@ -176,18 +176,20 @@ impl AppState {
         let run_description = signal(String::new());
         let (snapshot, health, notes, descriptions) = Self::init_resources(refresh_tick);
         let effective = computed(move || {
-            let snapshot = snapshot.get().flatten();
-            let (events, window): (&[Value], Option<&crate::daemon::activity::ActivityWindow>) =
-                match &snapshot {
-                    Some(s) => (s.events.as_slice(), Some(&s.activity)),
-                    None => (&[], None),
-                };
-            timeline::anchor(
-                events,
-                selected_run_id.get().as_deref(),
-                selected_time_ms.get(),
-                window,
-            )
+            snapshot.with(|value| {
+                let snapshot = value.and_then(|inner| inner.as_ref());
+                let (events, window): (&[Value], Option<&crate::daemon::activity::ActivityWindow>) =
+                    match snapshot {
+                        Some(s) => (s.events.as_slice(), Some(&s.activity)),
+                        None => (&[], None),
+                    };
+                timeline::anchor(
+                    events,
+                    selected_run_id.get().as_deref(),
+                    selected_time_ms.get(),
+                    window,
+                )
+            })
         });
         let run_media = resource(
             move || effective.get().run_id,
@@ -488,11 +490,13 @@ impl AppState {
     /// Pick a capture run for the screenshot stage and update the selected
     /// time to the run's timestamp.
     pub fn select_run(&self, run_id: String) {
-        let time_ms = self.snapshot.get().flatten().and_then(|s| {
-            timeline::capture_runs(&s.events)
-                .into_iter()
-                .find(|run| run.run_id == run_id)
-                .map(|run| run.time_ms)
+        let time_ms = self.snapshot.with(|value| {
+            value.and_then(|inner| inner.as_ref()).and_then(|s| {
+                timeline::capture_runs(&s.events)
+                    .into_iter()
+                    .find(|run| run.run_id == run_id)
+                    .map(|run| run.time_ms)
+            })
         });
         if let Some(time_ms) = time_ms {
             self.selected_time_ms.set(Some(time_ms));
@@ -503,9 +507,10 @@ impl AppState {
     /// Select one activity block. The block anchors the stage to its newest
     /// capture run, or leaves the stage without a run when the block has none.
     pub fn select_block(&self, block: &ActivityBlock) {
-        let latest = self.snapshot.get().flatten().and_then(|s| {
-            let runs = timeline::capture_runs(&s.events);
-            timeline::latest_run_in_block(&runs, block).cloned()
+        let latest = self.snapshot.with(|value| {
+            let snapshot = value.and_then(|inner| inner.as_ref())?;
+            let runs = timeline::capture_runs(&snapshot.events);
+            timeline::latest_run_in_block(&runs, block, snapshot.activity.window_end_ms).cloned()
         });
         self.selected_time_ms.set(Some(block.start_ms));
         self.selected_run_id.set(latest.map(|run| run.run_id));

@@ -269,7 +269,12 @@ pub fn modal_overlay(
                     .items_center()
                     .justify_center()
                     .p(px(24.0))
-                    .bg(move || theme().foreground.opacity(0.55))
+                    .bg(move || {
+                        theme()
+                            .color("scrim")
+                            .unwrap_or(theme().foreground)
+                            .opacity(0.55)
+                    })
                     .child(
                         view()
                             .flex_col()

@@ -262,33 +262,42 @@ pub fn capture_runs(events: &[Value]) -> Vec<CaptureRun> {
     runs
 }
 
+/// Whether `time_ms` falls inside `block`. Interior boundaries are
+/// half-open, so adjacent blocks never both match. The final window edge
+/// belongs to the block that ends there: a selection at exactly
+/// `window_end_ms` still resolves to the last block.
+pub fn time_in_block(block: &ActivityBlock, window_end_ms: i64, time_ms: i64) -> bool {
+    (time_ms >= block.start_ms && time_ms < block.end_ms)
+        || (time_ms == window_end_ms && block.end_ms == window_end_ms)
+}
+
 /// The block containing `time_ms`; a time at the final window edge selects
 /// the last block.
 pub fn block_for_time(window: &ActivityWindow, time_ms: i64) -> Option<&ActivityBlock> {
     window
         .blocks
         .iter()
-        .find(|block| time_ms >= block.start_ms && time_ms < block.end_ms)
-        .or_else(|| {
-            (time_ms == window.window_end_ms)
-                .then(|| window.blocks.last())
-                .flatten()
-        })
+        .find(|block| time_in_block(block, window.window_end_ms, time_ms))
 }
 
 pub fn latest_run_in_block<'a>(
     runs: &'a [CaptureRun],
     block: &ActivityBlock,
+    window_end_ms: i64,
 ) -> Option<&'a CaptureRun> {
     runs.iter()
-        .find(|run| run.time_ms >= block.start_ms && run.time_ms < block.end_ms)
+        .find(|run| time_in_block(block, window_end_ms, run.time_ms))
 }
 
 /// Runs inside a block, oldest first, for bounded previous/next navigation.
-pub fn runs_in_block(runs: &[CaptureRun], block: &ActivityBlock) -> Vec<CaptureRun> {
+pub fn runs_in_block(
+    runs: &[CaptureRun],
+    block: &ActivityBlock,
+    window_end_ms: i64,
+) -> Vec<CaptureRun> {
     let mut out: Vec<CaptureRun> = runs
         .iter()
-        .filter(|run| run.time_ms >= block.start_ms && run.time_ms < block.end_ms)
+        .filter(|run| time_in_block(block, window_end_ms, run.time_ms))
         .cloned()
         .collect();
     out.sort_by(|a, b| {
@@ -320,8 +329,10 @@ pub fn anchor(
     }
     if let Some(time_ms) = selected_time_ms {
         let run_id = window
-            .and_then(|window| block_for_time(window, time_ms))
-            .and_then(|block| latest_run_in_block(&runs, block))
+            .and_then(|window| {
+                block_for_time(window, time_ms)
+                    .and_then(|block| latest_run_in_block(&runs, block, window.window_end_ms))
+            })
             .map(|run| run.run_id.clone());
         return TimelineAnchor {
             run_id,
@@ -554,13 +565,80 @@ mod tests {
             vec!["b", "a"]
         );
         let block = block_for_time(&window, a).unwrap();
-        let in_block = runs_in_block(&runs, block);
+        let in_block = runs_in_block(&runs, block, window.window_end_ms);
         assert_eq!(
             in_block
                 .iter()
                 .map(|r| r.run_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn the_window_end_belongs_to_the_last_block() {
+        use crate::daemon::activity::{ActivityStatus, ActivityTotals};
+
+        fn block(start_ms: i64, end_ms: i64) -> ActivityBlock {
+            ActivityBlock {
+                status: ActivityStatus::Processed,
+                start_ms,
+                end_ms,
+                active: true,
+                skipped: 0,
+                pending: 0,
+                processed: 0,
+                captures: 0,
+            }
+        }
+        let window = ActivityWindow {
+            generated_at_ms: 3_000,
+            window_start_ms: 0,
+            window_end_ms: 3_000,
+            blocks: vec![block(0, 1_000), block(1_000, 3_000)],
+            totals: ActivityTotals::default(),
+        };
+        let runs = vec![
+            CaptureRun {
+                run_id: "edge".into(),
+                time_ms: 3_000,
+                status: "changed".into(),
+            },
+            CaptureRun {
+                run_id: "b".into(),
+                time_ms: 2_000,
+                status: "changed".into(),
+            },
+            CaptureRun {
+                run_id: "a".into(),
+                time_ms: 500,
+                status: "changed".into(),
+            },
+        ];
+
+        let last = block_for_time(&window, window.window_end_ms).unwrap();
+        assert_eq!(last, &window.blocks[1]);
+        assert_eq!(
+            runs_in_block(&runs, last, window.window_end_ms)
+                .iter()
+                .map(|run| run.run_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "edge"]
+        );
+        assert_eq!(
+            latest_run_in_block(&runs, last, window.window_end_ms).map(|run| run.run_id.as_str()),
+            Some("edge")
+        );
+
+        // An interior boundary belongs to the next block only.
+        assert_eq!(block_for_time(&window, 1_000).unwrap(), &window.blocks[1]);
+        assert_eq!(block_for_time(&window, 999).unwrap(), &window.blocks[0]);
+        assert_eq!(
+            runs_in_block(&runs, &window.blocks[0], window.window_end_ms)
+                .iter()
+                .map(|run| run.run_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a"]
         );
     }
 }
