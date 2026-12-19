@@ -355,6 +355,19 @@ impl DatabaseConfig {
             Some(self.uri.clone())
         }
     }
+
+    /// Resolve the connection URI. The secret named by `uri_env` is an
+    /// override; the configured `uri` is the fallback when the variable is
+    /// unset or empty. Never log the result.
+    pub fn resolved_uri(&self, secrets: &dyn crate::daemon::ports::SecretSource) -> Option<String> {
+        if self.uri_env.is_empty() {
+            return self.configured_uri();
+        }
+        secrets
+            .get(&self.uri_env)
+            .filter(|uri| !uri.is_empty())
+            .or_else(|| self.configured_uri())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -947,5 +960,58 @@ impl GuiSettings {
             serde_json::json!({"key":"capture_interval_quick_presets","type":"number[]","label":"Capture interval presets"}),
             serde_json::json!({"key":"dashboard_refresh_secs","type":"number","min":1,"max":300,"label":"Dashboard refresh (s)"}),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::ports::SecretSource;
+    use std::collections::HashMap;
+
+    struct Secrets(HashMap<String, String>);
+
+    impl SecretSource for Secrets {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0.get(name).cloned()
+        }
+    }
+
+    fn db(uri: &str, uri_env: &str) -> DatabaseConfig {
+        DatabaseConfig {
+            uri: uri.to_string(),
+            uri_env: uri_env.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn database_uri_prefers_the_environment_override() {
+        let secrets = Secrets(HashMap::from([(
+            "DATABASE_URL".to_string(),
+            "postgresql://env/db".to_string(),
+        )]));
+        assert_eq!(
+            db("postgresql://cfg/db", "DATABASE_URL").resolved_uri(&secrets),
+            Some("postgresql://env/db".to_string())
+        );
+    }
+
+    #[test]
+    fn database_uri_falls_back_to_the_configured_value() {
+        // The variable name is set in the config but absent from the
+        // environment: the configured URI must still be used.
+        let secrets = Secrets(HashMap::new());
+        assert_eq!(
+            db("postgresql://cfg/db", "DATABASE_URL").resolved_uri(&secrets),
+            Some("postgresql://cfg/db".to_string())
+        );
+        // An empty override is not a URI either.
+        let empty = Secrets(HashMap::from([("DATABASE_URL".to_string(), String::new())]));
+        assert_eq!(
+            db("postgresql://cfg/db", "DATABASE_URL").resolved_uri(&empty),
+            Some("postgresql://cfg/db".to_string())
+        );
+        assert_eq!(db("", "DATABASE_URL").resolved_uri(&secrets), None);
     }
 }

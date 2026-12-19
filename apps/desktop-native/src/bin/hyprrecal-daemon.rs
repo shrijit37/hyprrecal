@@ -72,11 +72,9 @@ fn main() -> Result<()> {
     let cfg = Config::load_or_default(&config_path)?;
     let secrets: std::sync::Arc<dyn hyprrecal_desktop_native::daemon::ports::SecretSource> =
         std::sync::Arc::new(hyprrecal_desktop_native::adapters::runtime::EnvSecrets);
-    let resolved_uri = if cfg.database.uri_env.is_empty() {
-        cfg.database.configured_uri()
-    } else {
-        secrets.get(&cfg.database.uri_env)
-    };
+    // The environment variable is an override, not a replacement: when its
+    // name is set but the secret is absent, fall back to the configured URI.
+    let resolved_uri = cfg.database.resolved_uri(secrets.as_ref());
 
     match cli.command.unwrap_or(Commands::Run) {
         Commands::Run => daemon_run::run_with(

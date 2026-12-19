@@ -842,11 +842,10 @@ impl Pipeline {
             if config_rx.has_changed().unwrap_or(false) {
                 cfg = config_rx.borrow_and_update().clone();
             }
-            let resolved_uri = if cfg.database.uri_env.is_empty() {
-                cfg.database.configured_uri()
-            } else {
-                deps.secrets.get(&cfg.database.uri_env)
-            };
+            // The environment variable is an override, not a replacement:
+            // when its name is set but the secret is absent, fall back to the
+            // configured URI instead of silently disabling PostgreSQL.
+            let resolved_uri = cfg.database.resolved_uri(deps.secrets.as_ref());
             let sink = crate::adapters::api::PostgresSink::new(&cfg, resolved_uri);
             if let Err(e) = sink.insert_run(&record).await {
                 warn!(error = %e, "postgres sink unavailable; LevelDB record retained");
