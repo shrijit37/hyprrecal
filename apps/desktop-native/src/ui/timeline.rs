@@ -1310,12 +1310,14 @@ fn stage_region_block(
     let hover_leave_focus = hover_enter_focus.clone();
     let focus_on_focus = hover_enter_focus.clone();
     let focus_on_blur = hover_enter_focus.clone();
+    // A focusable inspector target, not a button: hovering or focusing it
+    // reveals the region's text and details. Announcing it as a button would
+    // promise an activation that does not exist.
     let block = view()
         .accessible(true)
-        .role(AccessibilityRole::Button)
+        .role(AccessibilityRole::Group)
         .label(label)
         .focusable(true)
-        .on_press(|| {})
         .test_id(&format!("stage-region-{index}"))
         .absolute()
         .left(px(sx))
@@ -1345,7 +1347,6 @@ fn stage_region_block(
                 theme().primary.opacity(0.15)
             }
         })
-        .active(|style| style.opacity(0.88))
         .focus_visible(|style| {
             style
                 .outline(px(2.0))
