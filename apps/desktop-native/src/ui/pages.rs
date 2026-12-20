@@ -2056,6 +2056,13 @@ fn ocr_section(draft: Signal<Value>, state: AppState) -> AnyElement {
                 Some("Run OCR on cropped changed regions."),
             ))
             .child(provider)
+            .child(draft_field(
+                draft,
+                &["ocr", "model_id"],
+                "Local OCR model id",
+                Some("Catalog id of the local OCR model. Default: ppocr-en-mobile."),
+                false,
+            ))
             .child(local_models_subsection(
                 state,
                 draft,
@@ -2145,6 +2152,13 @@ fn embeddings_section(draft: Signal<Value>, state: AppState) -> AnyElement {
                 Some("Embed OCR text plus structured context."),
             ))
             .child(provider)
+            .child(draft_field(
+                draft,
+                &["embeddings", "model_id"],
+                "Local embedding model id",
+                Some("Catalog id of the local embedding model. Default: bge-small-en-v1.5."),
+                false,
+            ))
             .child(local_models_subsection(
                 state.clone(),
                 draft,
@@ -2242,20 +2256,22 @@ fn configured_model_id(state: &AppState, section: &str) -> String {
 /// Dimension-change notice: switching local embedding models changes vector
 /// dimensions; the vector store ignores mismatched records.
 fn embedding_model_notice(state: AppState, draft: Signal<Value>) -> AnyElement {
-    let model_id = configured_model_id(&state, "embeddings");
-    let provider = json_str(&draft.get(), &["embeddings", "provider"]);
-    if provider != "local" {
-        return view().into_element();
-    }
-    let dimensions = crate::daemon::models::entry(&model_id)
-        .map(|entry| entry.dimensions)
-        .unwrap_or(0);
-    muted(move || {
-        format!(
-            "Local model '{model_id}' outputs {dimensions}-dimension vectors. Switching models does not re-index old vectors. The vector store ignores records with different dimensions."
-        )
+    dynamic(move || {
+        let provider = json_str(&draft.get(), &["embeddings", "provider"]);
+        if provider != "local" {
+            return view().into_element();
+        }
+        let model_id = configured_model_id(&state, "embeddings");
+        let dimensions = crate::daemon::models::entry(&model_id)
+            .map(|entry| entry.dimensions)
+            .unwrap_or(0);
+        muted(move || {
+            format!(
+                "Local model '{model_id}' outputs {dimensions}-dimension vectors. Switching models does not re-index old vectors. The vector store ignores records with different dimensions."
+            )
+        })
+        .into_element()
     })
-    .into_element()
 }
 
 fn vector_section(draft: Signal<Value>) -> AnyElement {

@@ -1125,7 +1125,12 @@ pub fn draft_field(
     hint: Option<&'static str>,
     multiline: bool,
 ) -> impl IntoElement {
-    form_field(label, hint, draft_text(draft, path, multiline))
+    let label: SharedString = label.into();
+    form_field(
+        label.clone(),
+        hint,
+        draft_text(draft, path, multiline).label(label),
+    )
 }
 
 /// A labelled numeric input bound to a number path.

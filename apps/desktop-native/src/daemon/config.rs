@@ -699,11 +699,43 @@ impl Default for GuiSettings {
     }
 }
 
+/// Configs from before the provider field used the HTTP endpoint whenever one
+/// was configured. Keep that behavior instead of switching them to local.
+fn preserve_legacy_providers(root: &mut serde_json::Value) {
+    let Some(object) = root.as_object_mut() else {
+        return;
+    };
+    for section in ["ocr", "embeddings"] {
+        let Some(section_value) = object.get_mut(section) else {
+            continue;
+        };
+        let Some(section_object) = section_value.as_object_mut() else {
+            continue;
+        };
+        if section_object.contains_key("provider") {
+            continue;
+        }
+        let has_endpoint = section_object
+            .get("endpoint")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|endpoint| !endpoint.trim().is_empty());
+        if has_endpoint {
+            section_object.insert(
+                "provider".to_string(),
+                serde_json::Value::String("http".to_string()),
+            );
+        }
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&raw)
+        let mut value: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing config {}", path.display()))?;
+        preserve_legacy_providers(&mut value);
+        let cfg: Self = serde_json::from_value(value)
             .with_context(|| format!("parsing config {}", path.display()))?;
         cfg.validate()?;
         Ok(cfg)
@@ -1121,5 +1153,22 @@ mod tests {
         assert!(err.contains("ocr.threads"), "{err}");
         cfg.ocr.provider = "http".to_string();
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn legacy_configs_with_endpoints_keep_the_http_provider() {
+        let mut value = serde_json::json!({
+            "ocr": { "enabled": true, "endpoint": "https://ocr.example" },
+            "embeddings": { "enabled": true, "endpoint": "  " }
+        });
+        preserve_legacy_providers(&mut value);
+        assert_eq!(value["ocr"]["provider"], "http");
+        assert!(value["embeddings"].get("provider").is_none());
+
+        let mut explicit = serde_json::json!({
+            "ocr": { "provider": "local", "endpoint": "https://ocr.example" }
+        });
+        preserve_legacy_providers(&mut explicit);
+        assert_eq!(explicit["ocr"]["provider"], "local");
     }
 }

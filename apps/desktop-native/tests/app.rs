@@ -1571,8 +1571,17 @@ fn provider_sections_hold_their_local_model_cards() {
     app.wait_for("Local runtime").unwrap();
     app.wait_for("Local OCR model").unwrap();
     app.wait_for("Local embedding models").unwrap();
+    app.wait_for("Local OCR model id").unwrap();
+    app.wait_for("Local embedding model id").unwrap();
     app.wait_for("PP-OCR English (mobile)").unwrap();
     app.wait_for("BGE small English v1.5").unwrap();
+    app.wait_for(r"text:/Local model 'bge-small-en-v1\.5' outputs 384-dimension vectors/")
+        .unwrap();
+    let field = "label:Local embedding model id";
+    app.clear(field).unwrap();
+    app.type_text(field, "bge-small-en-v1.5-q").unwrap();
+    app.wait_for(r"text:/Local model 'bge-small-en-v1\.5-q' outputs 384-dimension vectors/")
+        .unwrap();
 }
 
 #[test]

@@ -320,11 +320,11 @@ ONNX Runtime dylib and the model files on demand.
   share it through `local_embeddings::ort_environment`.
 - The Settings page shows one card per model. OCR models appear in the OCR
   section and embedding models appear in the embeddings section when that
-  provider is local. The shared ONNX Runtime card appears in the Local runtime
-  section. Each card shows measured disk use, estimated RAM, CPU threads, GPU
-  note, and quality note, plus a Download, Cancel, or Delete button. Actions
-  go through `POST /models`. When the daemon is down, the GUI measures the
-  `models/` directory itself.
+  provider is local. Each section has a local model id field. The shared ONNX
+  Runtime card appears in the Local runtime section. Each card shows measured
+  disk use, estimated RAM, CPU threads, GPU note, and quality note, plus a
+  Download, Cancel, or Delete button. Actions go through `POST /models`. When
+  the daemon is down, the GUI measures the `models/` directory itself.
 - `ocr_result` and `embedding` events record the model id that produced them.
 
 ## PostgreSQL and migrations
