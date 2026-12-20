@@ -402,11 +402,13 @@ The full guides are authoritative. These rules are the minimum:
 
 - Rust: run commands in `apps/desktop-native/`. Format with `cargo fmt --all`.
   Lint with `cargo clippy --all-targets --all-features -- -D warnings`. Test with
-  `cargo test --all-targets`. Check the headless daemon with
-  `cargo clippy --no-default-features --lib --bin hyprrecal-daemon -- -D warnings`,
-  `cargo test --no-default-features --lib`, and
-  `cargo build --no-default-features --bin hyprrecal-daemon`. Do not run parallel
-  cargo builds of the same target.
+  `cargo test --tests`. Use `cargo check --all-targets` for fast type and borrow
+  feedback while you edit. Check the headless daemon in a separate target dir so
+  the headless feature set does not invalidate the GUI build cache:
+  `CARGO_TARGET_DIR=target/headless cargo clippy --no-default-features --lib --bin hyprrecal-daemon -- -D warnings`,
+  `CARGO_TARGET_DIR=target/headless cargo test --no-default-features --lib`, and
+  `CARGO_TARGET_DIR=target/headless cargo build --no-default-features --bin hyprrecal-daemon`.
+  Do not run parallel cargo builds of the same target.
 - SQL: one forward migration per change. Do not make destructive data changes
   without an explicit migration note.
 - Errors: use typed errors with context. Log at boundaries, not in every helper.
