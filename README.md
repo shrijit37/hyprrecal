@@ -115,8 +115,7 @@ HyprRecal is early but runnable.
 - Local OCR and embeddings: models run on this device through the ONNX
   Runtime. The app downloads models from allowlisted HTTPS sources, verifies
   sha256, and installs them under `models/`. The catalog records storage,
-  RAM, CPU, GPU, and quality notes per model. Nothing is bundled in the
-  binary.
+  RAM, CPU, GPU, and quality notes per model. The binary has no model files.
 - External MCP client over HTTPS and an exposed read-only stdio MCP server for
   capture search, capture detail, summaries, projects, memory insights, and
   vector query.

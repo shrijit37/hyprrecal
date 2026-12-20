@@ -146,9 +146,9 @@ Build the daemon alone with
    `POST /summary`, and `POST /models` on a user-only Unix socket. The snapshot has a bounded
    recent-event tail, the rolling 24-hour activity window, and the `models`
    status list. `POST /models` takes `{"action": "download"|"cancel"|"delete",
-   "model": "<id>"}` and returns 202 when the manager accepts it, 409 for an
-   unknown model or conflict, 400 for a bad body, and 503 when no model
-   manager runs. The GUI also reads
+   "model": "<id>"}`. The manager returns 202 when it accepts the action. It
+   returns 409 for an unknown model or a conflict. It returns 400 for a bad
+   body and 503 when no model manager runs. The GUI also reads
    config, notes, and crops directly. It starts an embedded daemon when no
    external daemon runs. `hyprrecal-daemon summarize --minutes N` sends a custom
    trigger to the running daemon.
@@ -190,11 +190,11 @@ Key settings are in nested `config.json` groups (see `apps/desktop-native/src/da
   `min_component_pixels`, `region_padding`, `idle_changed_ratio`, and
   `grayscale`.
 - `ocr`, `embeddings`: `enabled` (OCR), `provider` (`local` default or
-  `http`), `model_id` (catalog id used by the local provider), `model`
-  (remote model name used by `http`), `threads` (local inference threads,
-  default 2), `endpoint`, `api_key_env`, timeouts, and bounded retries.
-  `validate_local_models` rejects a `local` provider with an unknown
-  `model_id` and `threads` below 1.
+  `http`), `model_id`, `model`, `threads`, `endpoint`, `api_key_env`,
+  timeouts, and bounded retries. `model_id` is the catalog id for the local
+  provider. `model` is the remote name for `http`. `threads` is the local
+  thread count (default 2). `validate_local_models` rejects a `local`
+  provider with an unknown `model_id` and `threads` below 1.
 - `vector_store`: `enabled`, endpoint, API key env, model and collection
   settings, timeouts, and bounded retries.
   `vector_store.adapter` is `local` (default, JSONL under the data directory) or
@@ -314,8 +314,8 @@ ONNX Runtime dylib and the model files on demand.
   `embeddings.provider` from the live config on every call. A reload can flip
   local or http, change `model_id`, or change `threads` without a restart.
   When a local model is missing, the adapter reports
-  itself disabled. The pipeline then treats the run as complete instead of
-  failing every capture.
+  itself disabled. The pipeline then treats the run as complete instead of a
+  failure on every capture.
 - One ONNX Runtime environment exists per process. OCR sessions and fastembed
   share it through `local_embeddings::ort_environment`.
 - The Settings page shows one card per model. OCR models appear in the OCR
