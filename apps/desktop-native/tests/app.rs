@@ -1563,6 +1563,19 @@ fn number_inputs_keep_intermediate_text_while_editing() {
 }
 
 #[test]
+fn provider_sections_hold_their_local_model_cards() {
+    let (mut app, _guard) = start("provider-models");
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Settings").unwrap();
+    app.wait_for("Capture settings").unwrap();
+    app.wait_for("Local runtime").unwrap();
+    app.wait_for("Local OCR model").unwrap();
+    app.wait_for("Local embedding models").unwrap();
+    app.wait_for("PP-OCR English (mobile)").unwrap();
+    app.wait_for("BGE small English v1.5").unwrap();
+}
+
+#[test]
 fn saving_settings_reports_reload_failure_after_writing_config() {
     let (mut app, _guard) = start("save-reload");
     app.wait_for("HyprRecal").unwrap();

@@ -1553,7 +1553,7 @@ fn settings_sections(draft: Signal<Value>, state: AppState) -> AnyElement {
         .child(capture_section(draft))
         .child(privacy_section(draft))
         .child(diff_section(draft))
-        .child(local_models_section(state.clone()))
+        .child(runtime_section(state.clone()))
         .child(ocr_section(draft, state.clone()))
         .child(embeddings_section(draft, state))
         .child(vector_section(draft))
@@ -1770,9 +1770,9 @@ fn model_state_label(state: &str) -> &'static str {
     }
 }
 
-/// The "Local models" section: one card per catalog entry with resource
-/// estimates, storage measured from disk, and download/cancel/delete actions.
-fn local_models_section(state: AppState) -> AnyElement {
+/// The shared ONNX Runtime section. OCR and embedding models live in their
+/// own provider sections.
+fn runtime_section(state: AppState) -> AnyElement {
     let refresh = state.clone();
     let status = state.save_status;
     panel(
@@ -1786,38 +1786,81 @@ fn local_models_section(state: AppState) -> AnyElement {
                     .justify_between()
                     .flex_wrap()
                     .gap(px(8.0))
-                    .child(section_title("Local models"))
+                    .child(section_title("Local runtime"))
                     .child(secondary_button("Refresh", move || refresh.refresh())),
             )
             .child(status_banner(status))
             .child(caption(
-                "Models run fully on this device. Storage is measured from disk. RAM, CPU and quality notes are estimates. The ONNX Runtime powers every local model.",
+                "ONNX Runtime runs every local OCR and embedding model. Storage is measured from disk. RAM and CPU notes are estimates.",
             ))
-            .child(dynamic(move || {
-                let models = state
-                    .snapshot
-                    .get()
-                    .flatten()
-                    .map(|snapshot| snapshot.models)
-                    .unwrap_or_default();
-                if models.is_empty() {
-                    return empty_state(
-                        "No model status",
-                        "Start the daemon or refresh to load model status.",
-                    )
-                    .into_element();
-                }
-                view()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .children(models.iter().map(|model| {
-                        let card_state = state.clone();
-                        model_card(&card_state, model)
-                    }))
-                    .into_element()
-            })),
+            .child(model_cards_by_kind(&state, "runtime")),
     )
     .into_element()
+}
+
+/// Local-model cards embedded in a provider section. Shows the catalog
+/// entries for that provider's model kind when the provider is local.
+fn local_models_subsection(
+    state: AppState,
+    draft: Signal<Value>,
+    provider_path: &'static [&'static str],
+    kind: &'static str,
+    title: &'static str,
+    caption_text: &'static str,
+) -> AnyElement {
+    dynamic(move || {
+        if json_str(&draft.get(), provider_path) != "local" {
+            return view().into_element();
+        }
+        let refresh = state.clone();
+        let state_for_cards = state.clone();
+        subtle_panel(
+            view()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(section_title(title))
+                        .child(secondary_button("Refresh models", move || {
+                            refresh.refresh()
+                        })),
+                )
+                .child(caption(caption_text))
+                .child(model_cards_by_kind(&state_for_cards, kind)),
+        )
+        .into_element()
+    })
+}
+
+/// One card per catalog entry of `kind`, read live from the snapshot.
+fn model_cards_by_kind(state: &AppState, kind: &'static str) -> AnyElement {
+    let card_state = state.clone();
+    dynamic(move || {
+        let models = card_state
+            .snapshot
+            .get()
+            .flatten()
+            .map(|snapshot| snapshot.models)
+            .unwrap_or_default();
+        let matching: Vec<_> = models.into_iter().filter(|m| m.kind == kind).collect();
+        if matching.is_empty() {
+            return empty_state(
+                "No model status",
+                "Start the daemon or refresh to load model status.",
+            )
+            .into_element();
+        }
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .children(matching.iter().map(|model| model_card(&card_state, model)))
+            .into_element()
+    })
 }
 
 /// One model card: identity, state, resources, and actions.
@@ -2013,7 +2056,14 @@ fn ocr_section(draft: Signal<Value>, state: AppState) -> AnyElement {
                 Some("Run OCR on cropped changed regions."),
             ))
             .child(provider)
-            .child(local_model_hint(state, "ocr", "OCR model"))
+            .child(local_models_subsection(
+                state,
+                draft,
+                &["ocr", "provider"],
+                "ocr",
+                "Local OCR model",
+                "Runs on this device. Storage is measured from disk. RAM, CPU, GPU and quality notes are estimates.",
+            ))
             .child(
                 view()
                     .flex_row()
@@ -2095,6 +2145,14 @@ fn embeddings_section(draft: Signal<Value>, state: AppState) -> AnyElement {
                 Some("Embed OCR text plus structured context."),
             ))
             .child(provider)
+            .child(local_models_subsection(
+                state.clone(),
+                draft,
+                &["embeddings", "provider"],
+                "embeddings",
+                "Local embedding models",
+                "Run on this device. Storage is measured from disk. RAM, CPU, GPU and quality notes are estimates.",
+            ))
             .child(embedding_model_notice(state, draft))
             .child(
                 view()
@@ -2159,8 +2217,8 @@ fn embeddings_section(draft: Signal<Value>, state: AppState) -> AnyElement {
 const PROVIDER_OPTIONS: &[(&str, &str)] =
     &[("local", "Local (on-device)"), ("http", "HTTP endpoint")];
 
-/// Which model id each provider section uses, so the Local models card can
-/// name the exact model the section will run.
+/// Which model id each provider section uses, so its notice names the exact
+/// model the section will run.
 fn configured_model_id(state: &AppState, section: &str) -> String {
     let path = if section == "ocr" {
         vec!["ocr", "model_id"]
@@ -2179,36 +2237,6 @@ fn configured_model_id(state: &AppState, section: &str) -> String {
     } else {
         crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string()
     }
-}
-
-/// One-line hint under a provider picker naming the configured local model
-/// and its install state.
-fn local_model_hint(state: AppState, section: &'static str, label: &'static str) -> AnyElement {
-    let model_id = configured_model_id(&state, section);
-    let snapshot_model_id = model_id.clone();
-    let installed = move || {
-        state
-            .snapshot
-            .get()
-            .flatten()
-            .map(|snapshot| {
-                snapshot
-                    .models
-                    .iter()
-                    .any(|m| m.id == snapshot_model_id && m.state == "installed")
-            })
-            .unwrap_or(false)
-    };
-    let model_id_line = model_id.clone();
-    muted(move || {
-        let state_text = if installed() {
-            "installed"
-        } else {
-            "not installed yet"
-        };
-        format!("{label}: {model_id_line} ({state_text})")
-    })
-    .into_element()
 }
 
 /// Dimension-change notice: switching local embedding models changes vector

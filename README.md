@@ -105,8 +105,10 @@ HyprRecal is early but runnable.
     values, keeps redacted secrets, and signals a daemon reload. It includes
     capture mode, smart intervals, crop TTL, retention, summaries, memory, web
     search, and MCP controls. OCR and embeddings have a local/HTTP provider
-    picker, thread controls, and a Local models section with one card per
-    model. Each card shows measured storage, RAM, CPU, GPU, and quality notes
+    picker and thread controls. When the provider is local, the OCR section
+    shows its OCR model card and the embeddings section shows one card per
+    embedding model. A Local runtime section shows the shared ONNX Runtime
+    card. Each card shows measured storage, RAM, CPU, GPU, and quality notes
     with Download, Cancel, and Delete buttons.
   - Privacy / Data: skip audit grouped by reason, rule cards, retention
     controls, export, and confirmed delete.
