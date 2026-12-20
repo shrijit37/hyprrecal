@@ -204,4 +204,39 @@ mod tests {
         assert_eq!(models[0].state, "not_installed");
         assert_eq!(models[0].dimensions, 384);
     }
+
+    /// The wire contract: what the daemon actually serializes must parse
+    /// into `UiModelStatus`. Guards against drift between the two shapes.
+    #[test]
+    fn daemon_model_status_json_deserializes_into_ui_status() {
+        let entry = crate::daemon::models::entry("bge-small-en-v1.5").expect("catalog entry");
+        let status = crate::daemon::model_manager::ModelStatus {
+            id: entry.id.to_string(),
+            kind: entry.kind,
+            name: entry.name.to_string(),
+            license: entry.license.to_string(),
+            languages: entry.languages.to_string(),
+            dimensions: entry.dimensions,
+            disk_bytes: entry.disk_bytes,
+            disk_used: 1234,
+            state: crate::daemon::model_manager::DownloadState::Downloading,
+            progress: 42.5,
+            error: None,
+            resources: entry.resources,
+        };
+        let snapshot = serde_json::json!({ "models": [status] });
+        let models = statuses_from_snapshot(&snapshot);
+        assert_eq!(models.len(), 1, "daemon JSON failed to parse: {snapshot}");
+        let model = &models[0];
+        assert_eq!(model.id, "bge-small-en-v1.5");
+        assert_eq!(model.kind, "embeddings");
+        assert_eq!(model.state, "downloading");
+        assert_eq!(model.disk_bytes, entry.disk_bytes);
+        assert_eq!(model.disk_used, 1234);
+        assert_eq!(model.progress, 42.5);
+        assert_eq!(model.ram_bytes, entry.resources.ram_bytes);
+        assert_eq!(model.cpu_threads, entry.resources.cpu_threads);
+        assert_eq!(model.gpu_note, entry.resources.gpu_note);
+        assert_eq!(model.intelligence, entry.resources.intelligence);
+    }
 }

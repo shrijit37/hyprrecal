@@ -25,9 +25,6 @@ use crate::adapters::model_store;
 use crate::daemon::models::{self, ModelKind};
 use crate::daemon::ports::{Clock, SharedStore};
 
-/// How often download progress is flushed to `models/state.json`.
-#[allow(dead_code)]
-const STATE_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 /// Per-file hard cap (largest catalog file is ~470 MB).
 const MAX_FILE_BYTES: u64 = 600 * 1024 * 1024;
 /// Read-chunk size while downloading.
@@ -42,8 +39,11 @@ pub enum DownloadState {
     Failed,
 }
 
-/// UI-facing status of one catalog entry.
+/// UI-facing status of one catalog entry. The JSON shape is the flat
+/// camelCase contract the GUI's `UiModelStatus` deserializes; the resource
+/// estimates are flattened into the top level.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelStatus {
     pub id: String,
     pub kind: ModelKind,
@@ -59,6 +59,7 @@ pub struct ModelStatus {
     /// 0-100 while downloading, else 0 or 100.
     pub progress: f32,
     pub error: Option<String>,
+    #[serde(flatten)]
     pub resources: models::ResourceInfo,
 }
 
@@ -189,14 +190,17 @@ impl ModelManager {
         let active = ActiveDownload {
             id: id.to_string(),
             bytes_done: 0,
-            bytes_total: entry.disk_bytes,
+            // The progress meter must divide by what the worker actually
+            // downloads (the runtime fetches a tarball, not the installed
+            // dylib), so the denominator comes from the files themselves.
+            bytes_total: entry.files.iter().map(|file| file.bytes).sum(),
         };
         inner.active = Some(active);
         drop(inner);
 
         self.record_event("model_download_started", id, json!({ "model": id }))
             .await;
-        self.persist_state(Some(id)).await;
+        self.persist_state_current().await;
 
         let manager = self.clone();
         let id_string = id.to_string();
@@ -205,20 +209,33 @@ impl ModelManager {
             let result = manager.run_download(&id_string).await;
             if let Err(error) = result {
                 warn!(model = %id_string, error = %format!("{error:#}"), "model download failed");
-                let mut inner = manager.inner.lock().await;
-                inner
-                    .failures
-                    .insert(id_string.clone(), format!("{error:#}"));
-                inner.active = None;
-                drop(inner);
-                manager
-                    .record_event(
-                        "model_download_failed",
-                        &id_string,
-                        json!({ "model": id_string, "error": error.to_string() }),
-                    )
-                    .await;
-                manager.persist_state(None).await;
+                // Record the failure only while this worker still owns the
+                // active slot. A cancelled or superseded worker must not
+                // clear a newer download's state or duplicate its events.
+                let owns_slot = {
+                    let mut inner = manager.inner.lock().await;
+                    let owns = inner
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.id == id_string);
+                    if owns {
+                        inner
+                            .failures
+                            .insert(id_string.clone(), format!("{error:#}"));
+                        inner.active = None;
+                    }
+                    owns
+                };
+                if owns_slot {
+                    manager
+                        .record_event(
+                            "model_download_failed",
+                            &id_string,
+                            json!({ "model": id_string, "error": error.to_string() }),
+                        )
+                        .await;
+                    manager.persist_state_current().await;
+                }
             }
         });
         Ok(())
@@ -237,7 +254,7 @@ impl ModelManager {
                     json!({ "model": id, "error": "cancelled" }),
                 )
                 .await;
-                self.persist_state(None).await;
+                self.persist_state_current().await;
                 Ok(())
             }
             Some(active) => bail!("a different model ('{}') is downloading", active.id),
@@ -284,7 +301,13 @@ impl ModelManager {
             self.fetch_verified(&http, url, file.sha256, file.bytes, &dest, id)
                 .await
                 .with_context(|| format!("downloading {}", file.name))?;
-            self.add_progress(file.bytes).await;
+            self.add_progress(id, file.bytes).await;
+        }
+
+        // Re-check after the last file: a cancel may have landed while the
+        // final bytes were verified. Never install what the user cancelled.
+        if !self.is_active(id).await {
+            bail!("download cancelled");
         }
 
         // Every file verified in staging: move them into the install dir.
@@ -305,19 +328,29 @@ impl ModelManager {
         model_store::write_manifest(&data_dir, entry, &self.clock.now_iso())?;
         std::fs::remove_dir_all(&staging).ok();
 
-        // After a runtime install, nothing else to verify; after anything
-        // else, the runtime must already exist for the model to be usable.
-        info!(model = %id, "model installed");
-        self.record_event(
-            "model_download_completed",
-            id,
-            json!({ "model": id, "bytes": entry.disk_bytes }),
-        )
-        .await;
-        let mut inner = self.inner.lock().await;
-        inner.active = None;
-        drop(inner);
-        self.persist_state(None).await;
+        // Finish only while this worker still owns the active slot. A cancel
+        // during the install step already recorded its own outcome, so a
+        // `completed` milestone after it would contradict `failed`.
+        let owns_slot = {
+            let mut inner = self.inner.lock().await;
+            let owns = inner.active.as_ref().is_some_and(|a| a.id == id);
+            if owns {
+                inner.active = None;
+            }
+            owns
+        };
+        if owns_slot {
+            info!(model = %id, "model installed");
+            self.record_event(
+                "model_download_completed",
+                id,
+                json!({ "model": id, "bytes": entry.disk_bytes }),
+            )
+            .await;
+            self.persist_state_current().await;
+        } else {
+            warn!(model = %id, "model files installed after cancel; download state already recorded");
+        }
         Ok(())
     }
 
@@ -331,10 +364,13 @@ impl ModelManager {
             .is_some_and(|active| active.id == id)
     }
 
-    /// Add one file's byte count to the active download's progress.
-    async fn add_progress(&self, bytes: u64) {
+    /// Add one file's byte count to the active download's progress. The id
+    /// must match so a superseded worker cannot inflate another download.
+    async fn add_progress(&self, id: &str, bytes: u64) {
         let mut inner = self.inner.lock().await;
-        if let Some(active) = inner.active.as_mut() {
+        if let Some(active) = inner.active.as_mut()
+            && active.id == id
+        {
             active.bytes_done += bytes;
         }
     }
@@ -422,35 +458,20 @@ impl ModelManager {
         self.persist_state_current().await;
     }
 
-    /// Persist `state.json` from the current inner state.
+    /// Persist `state.json` from the current inner state. The lock is held
+    /// across the write, so a snapshot read before a newer state change can
+    /// never overwrite the newer state's file.
     async fn persist_state_current(&self) {
         let inner = self.inner.lock().await;
         let state = PersistedState {
             downloading: inner.active.as_ref().map(|a| a.id.clone()),
         };
         let path = inner.state_path.clone();
-        drop(inner);
-        let json = match serde_json::to_vec(&state) {
-            Ok(json) => json,
-            Err(_) => return,
-        };
-        let _ = tokio::fs::write(&path, json).await;
-    }
-
-    /// Persist the state file with an explicit download id.
-    async fn persist_state(&self, downloading: Option<&str>) {
-        let inner = self.inner.lock().await;
-        let state = PersistedState {
-            downloading: downloading.map(str::to_string),
-        };
-        let path = inner.state_path.clone();
-        drop(inner);
         if let Some(parent) = path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
-        let json = match serde_json::to_vec(&state) {
-            Ok(json) => json,
-            Err(_) => return,
+        let Ok(json) = serde_json::to_vec(&state) else {
+            return;
         };
         let _ = tokio::fs::write(&path, json).await;
     }

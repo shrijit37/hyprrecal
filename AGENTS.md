@@ -190,10 +190,11 @@ Key settings are in nested `config.json` groups (see `apps/desktop-native/src/da
   `min_component_pixels`, `region_padding`, `idle_changed_ratio`, and
   `grayscale`.
 - `ocr`, `embeddings`: `enabled` (OCR), `provider` (`local` default or
-  `http`), `model_id` (catalog id when `local`, remote model name when
-  `http`), `threads` (local inference threads, default 2), `endpoint`,
-  `api_key_env`, timeouts, and bounded retries. `validate_local_models`
-  rejects a `local` provider with an unknown `model_id` and `threads` below 1.
+  `http`), `model_id` (catalog id used by the local provider), `model`
+  (remote model name used by `http`), `threads` (local inference threads,
+  default 2), `endpoint`, `api_key_env`, timeouts, and bounded retries.
+  `validate_local_models` rejects a `local` provider with an unknown
+  `model_id` and `threads` below 1.
 - `vector_store`: `enabled`, endpoint, API key env, model and collection
   settings, timeouts, and bounded retries.
   `vector_store.adapter` is `local` (default, JSONL under the data directory) or
@@ -267,10 +268,10 @@ Data directory contents:
   also has `*_error` records.
 - `ipc.sock` and `daemon.pid`: local daemon IPC and pid.
 - `models/<model_id>/`: installed local model files with an `install.json`
-  manifest (hashes were verified at download). The ONNX Runtime entry stores
-  the extracted `libonnxruntime.so`. `models/state.json` records the active
-  download; `models/.staging/` holds in-progress downloads that are deleted
-  on reset or failure.
+  manifest. The daemon verified the hashes at download. The ONNX Runtime
+  entry stores the extracted `libonnxruntime.so`. `models/state.json` records
+  the active download. `models/.staging/` holds in-progress downloads. The
+  daemon deletes them on reset or failure.
 - `crops/<run_id>/NNN.png`: cropped changed regions in `cropped_diff`,
   `curated`, and `full_frame` modes.
 - `frames/<run_id>.png`: original screenshots in `curated` and `full_frame`
@@ -292,9 +293,9 @@ store no image files. Metadata and hashes still have timestamps.
 
 ## Local OCR and embedding models
 
-Local OCR and local embeddings are always compiled in. They are not a Cargo
-feature. The binary bundles no model weights: the ONNX Runtime dylib and the
-model files are downloaded on demand.
+The build always includes local OCR and local embeddings. They are not a
+Cargo feature. The binary bundles no model weights. The daemon downloads the
+ONNX Runtime dylib and the model files on demand.
 
 - The static catalog in `apps/desktop-native/src/daemon/models.rs` pins the
   URL, sha256, byte size, and resource notes for every file. Resource notes
@@ -303,14 +304,18 @@ model files are downloaded on demand.
   time. It stages the fetch, verifies the sha256, then installs atomically.
   Downloads come only from allowlisted HTTPS hosts (huggingface.co,
   github.com, and their CDN redirect hosts). The ONNX Runtime entry downloads
-  a release tarball; the daemon extracts `libonnxruntime.so` from it.
+  a release tarball. The daemon extracts `libonnxruntime.so` from it.
 - `apps/desktop-native/src/adapters/model_store.rs` owns the `models/`
   layout. The readiness check is cheap: it compares file sizes, not hashes.
-  Hashes are verified once at download.
-- The composition root in `apps/desktop-native/src/daemon/run.rs` picks the
-  local or HTTP adapter from `ocr.provider` and `embeddings.provider`. When a
-  local model is missing, the adapter reports itself disabled. The pipeline
-  then treats the run as complete instead of failing every capture.
+  The daemon verifies hashes once at download.
+- The composition root in `apps/desktop-native/src/daemon/run.rs` wires both
+  provider paths once. The routing adapters in
+  `apps/desktop-native/src/adapters/provider.rs` read `ocr.provider` and
+  `embeddings.provider` from the live config on every call, so a reload that
+  flips local or http, changes `model_id`, or changes `threads` applies
+  without a restart. When a local model is missing, the adapter reports
+  itself disabled. The pipeline then treats the run as complete instead of
+  failing every capture.
 - One ONNX Runtime environment exists per process. OCR sessions and fastembed
   share it through `local_embeddings::ort_environment`.
 - The Settings page shows one card per model. The card shows measured disk

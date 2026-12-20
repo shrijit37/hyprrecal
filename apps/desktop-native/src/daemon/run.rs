@@ -124,7 +124,7 @@ pub fn run_with(
                 secrets.clone(),
                 data_dir.clone(),
             )?
-            .with_config(config_rx),
+            .with_config(config_rx.clone()),
         );
         // Local model manager: downloads, deletes, and status for the Settings
         // page. Owns `models/` under the data directory.
@@ -133,38 +133,34 @@ pub fn run_with(
             store.clone(),
             clock.clone(),
         ));
-        // Worker adapters: local ONNX models when the provider asks for them,
-        // the HTTP adapter bundle otherwise. Both read config per call.
-        let (ocr_adapter, embeddings_adapter): (
-            Arc<dyn crate::daemon::ports::OcrClient>,
-            Arc<dyn crate::daemon::ports::EmbeddingClient>,
-        ) = if cfg.ocr.provider == "local" || cfg.embeddings.provider == "local" {
-            let readiness_ocr = crate::adapters::local_embeddings::LocalModelReadiness::new(
-                data_dir.clone(),
-                cfg.ocr.model_id.clone(),
-            );
-            let readiness_embed =
-                crate::adapters::local_embeddings::LocalModelReadiness::new(
-                    data_dir.clone(),
-                    cfg.embeddings.model_id.clone(),
-                );
-            (
-                if cfg.ocr.provider == "local" {
-                    Arc::new(crate::adapters::local_ocr::LocalOcrClient::new(readiness_ocr))
-                } else {
-                    api.clone()
-                },
-                if cfg.embeddings.provider == "local" {
-                    Arc::new(crate::adapters::local_embeddings::LocalEmbeddingClient::new(
-                        readiness_embed,
-                    ))
-                } else {
-                    api.clone()
-                },
-            )
-        } else {
-            (api.clone(), api.clone())
-        };
+        // Both provider paths are wired once. The routing adapters read the
+        // live config per call, so a reload that flips local/http or changes
+        // model_id or threads applies without a restart.
+        let readiness_ocr = crate::adapters::local_embeddings::LocalModelReadiness::new(
+            data_dir.clone(),
+            crate::adapters::local_embeddings::ConfigSection::Ocr,
+            config_rx.clone(),
+        );
+        let readiness_embed = crate::adapters::local_embeddings::LocalModelReadiness::new(
+            data_dir.clone(),
+            crate::adapters::local_embeddings::ConfigSection::Embeddings,
+            config_rx.clone(),
+        );
+        let ocr_adapter: Arc<dyn crate::daemon::ports::OcrClient> =
+            Arc::new(crate::adapters::provider::RoutingOcrClient::new(
+                Arc::new(crate::adapters::local_ocr::LocalOcrClient::new(readiness_ocr)),
+                api.clone(),
+                config_rx.clone(),
+            ));
+        let embeddings_adapter: Arc<dyn crate::daemon::ports::EmbeddingClient> = Arc::new(
+            crate::adapters::provider::RoutingEmbeddingClient::new(
+                Arc::new(crate::adapters::local_embeddings::LocalEmbeddingClient::new(
+                    readiness_embed,
+                )),
+                api.clone(),
+                config_rx,
+            ),
+        );
         let deps = DaemonDeps {
             clock: clock.clone(),
             secrets: secrets.clone(),

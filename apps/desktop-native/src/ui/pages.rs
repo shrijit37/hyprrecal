@@ -1791,7 +1791,7 @@ fn local_models_section(state: AppState) -> AnyElement {
             )
             .child(status_banner(status))
             .child(caption(
-                "Models run fully on this device. Storage is measured from disk; RAM, CPU and quality notes are estimates. The ONNX Runtime powers every local model.",
+                "Models run fully on this device. Storage is measured from disk. RAM, CPU and quality notes are estimates. The ONNX Runtime powers every local model.",
             ))
             .child(dynamic(move || {
                 let models = state
@@ -1982,7 +1982,7 @@ fn model_card(state: &AppState, model: &UiModelStatus) -> AnyElement {
     }
     if failed {
         card = card.child(caption(
-            "The last download failed. Press Download to retry; partial files are discarded.",
+            "The last download failed. Press Download to retry. The app discards partial files.",
         ));
     }
     card = card.child(actions);
@@ -1995,7 +1995,7 @@ fn ocr_section(draft: Signal<Value>, state: AppState) -> AnyElement {
         &["ocr", "provider"],
         "OCR provider",
         Some(
-            "local runs an on-device PP-OCR model; http sends cropped diffs to a remote endpoint.",
+            "The local provider runs an on-device PP-OCR model. The HTTP provider sends cropped diffs to a remote endpoint.",
         ),
         PROVIDER_OPTIONS,
     );
@@ -2076,7 +2076,9 @@ fn embeddings_section(draft: Signal<Value>, state: AppState) -> AnyElement {
         draft,
         &["embeddings", "provider"],
         "Embedding provider",
-        Some("local runs an on-device model; http sends text to a remote endpoint."),
+        Some(
+            "The local provider runs an on-device model. The HTTP provider sends text to a remote endpoint.",
+        ),
         PROVIDER_OPTIONS,
     );
     panel(
@@ -2165,10 +2167,15 @@ fn configured_model_id(state: &AppState, section: &str) -> String {
     };
     let draft = state.config_draft.get();
     let id = json_str(&draft, &path);
-    if id.is_empty() {
-        crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string()
+    if !id.is_empty() {
+        return id;
+    }
+    // An empty id falls back to the section's own default, never the other
+    // section's model: an embedding id can never satisfy the OCR card.
+    if section == "ocr" {
+        crate::daemon::models::DEFAULT_OCR_MODEL.to_string()
     } else {
-        id
+        crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string()
     }
 }
 
@@ -2215,7 +2222,7 @@ fn embedding_model_notice(state: AppState, draft: Signal<Value>) -> AnyElement {
         .unwrap_or(0);
     muted(move || {
         format!(
-            "Local model '{model_id}' outputs {dimensions}-dimension vectors. Switching models does not re-index old vectors; the vector store ignores records with different dimensions."
+            "Local model '{model_id}' outputs {dimensions}-dimension vectors. Switching models does not re-index old vectors. The vector store ignores records with different dimensions."
         )
     })
     .into_element()

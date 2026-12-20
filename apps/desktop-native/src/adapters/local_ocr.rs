@@ -41,20 +41,33 @@ struct OcrSessions {
     dict: Vec<String>,
 }
 
-/// Readiness + lazy loading. Cheap to clone; sessions load on first use.
+/// Loaded sessions plus the config key they were built for. A reload that
+/// changes the model id or the thread count makes the next call rebuild.
+struct LoadedOcr {
+    key: (String, usize),
+    sessions: Arc<OcrSessions>,
+}
+
+/// Readiness + lazy loading. Cheap to clone; sessions load on first use and
+/// rebuild when the config key changes.
 pub struct LocalOcrClient {
     readiness: LocalModelReadiness,
     /// Taken out of the slot for each inference call (sessions need `&mut`);
     /// put back when the call finishes.
-    sessions: Arc<Mutex<Option<Arc<OcrSessions>>>>,
+    sessions: Mutex<Option<LoadedOcr>>,
 }
 
 impl LocalOcrClient {
     pub fn new(readiness: LocalModelReadiness) -> Self {
         Self {
             readiness,
-            sessions: Arc::new(Mutex::new(None)),
+            sessions: Mutex::new(None),
         }
+    }
+
+    /// The config key the current settings imply.
+    fn session_key(&self) -> (String, usize) {
+        (self.readiness.model_id(), self.readiness.threads())
     }
 
     async fn load_sessions(&self) -> Result<Arc<OcrSessions>> {
@@ -91,12 +104,17 @@ fn build_sessions(readiness: &LocalModelReadiness) -> Result<Arc<OcrSessions>> {
     }
 
     let environment = crate::adapters::local_embeddings::ort_environment(readiness.data_dir())?;
+    let threads = readiness.threads();
     let det = Session::builder(&environment)
         .context("building det session builder")?
+        .with_intra_threads(threads)
+        .map_err(|e| anyhow::anyhow!("setting det intra-op threads: {e}"))?
         .commit_from_memory(&det_bytes)
         .map_err(|e| anyhow::anyhow!("loading OCR det model: {e}"))?;
     let rec = Session::builder(&environment)
         .context("building rec session builder")?
+        .with_intra_threads(threads)
+        .map_err(|e| anyhow::anyhow!("setting rec intra-op threads: {e}"))?
         .commit_from_memory(&rec_bytes)
         .map_err(|e| anyhow::anyhow!("loading OCR rec model: {e}"))?;
     Ok(Arc::new(OcrSessions { det, rec, dict }))
@@ -290,7 +308,7 @@ impl OcrClient for LocalOcrClient {
     }
 
     fn model_id(&self) -> String {
-        self.readiness.model_id().to_string()
+        self.readiness.model_id()
     }
 
     async fn ocr(&self, png_crop: &[u8], language: &str) -> Result<OcrResponse> {
@@ -300,30 +318,54 @@ impl OcrClient for LocalOcrClient {
                 self.readiness.model_id()
             );
         }
+        // Load on first use (or rebuild after a config reload changed the
+        // model id or thread count), then take the sessions for exclusive use.
+        let key = self.session_key();
         let taken = {
             let mut guard = self.sessions.lock().await;
-            if guard.is_none() {
-                *guard = Some(self.load_sessions().await?);
+            if guard
+                .as_ref()
+                .map(|loaded| loaded.key != key)
+                .unwrap_or(true)
+            {
+                let sessions = self.load_sessions().await?;
+                *guard = Some(LoadedOcr {
+                    key: key.clone(),
+                    sessions,
+                });
             }
             guard.take().context("OCR sessions missing after load")?
         };
+        let LoadedOcr {
+            key: loaded_key,
+            sessions,
+        } = taken;
         let png = png_crop.to_vec();
         let language = language.to_string();
-        let (result, sessions) =
-            tokio::task::spawn_blocking(move || match Arc::try_unwrap(taken) {
+        let (result, loaded) =
+            tokio::task::spawn_blocking(move || match Arc::try_unwrap(sessions) {
                 Ok(mut sessions) => {
                     let result = run_ocr(&mut sessions, &png);
-                    (result, Arc::new(sessions))
+                    (
+                        result,
+                        LoadedOcr {
+                            key: loaded_key,
+                            sessions: Arc::new(sessions),
+                        },
+                    )
                 }
                 Err(shared) => (
                     Err(anyhow::anyhow!("OCR sessions are already in use")),
-                    shared,
+                    LoadedOcr {
+                        key: loaded_key,
+                        sessions: shared,
+                    },
                 ),
             })
             .await
             .context("OCR task panicked")?;
         // Put the sessions back for the next call.
-        *self.sessions.lock().await = Some(sessions);
+        *self.sessions.lock().await = Some(loaded);
         let (text, confidence) = result?;
         Ok(OcrResponse {
             text,

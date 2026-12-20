@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod mcp_server;
 pub mod model_store;
 pub mod ocr_post;
+pub mod provider;
 pub mod query;
 pub mod runtime;
 pub mod store;

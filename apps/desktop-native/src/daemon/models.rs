@@ -48,8 +48,11 @@ pub struct ModelFile {
     pub bytes: u64,
 }
 
-/// Static resource metadata for one catalog entry.
+/// Static resource metadata for one catalog entry. Serialized flat and
+/// camelCase inside `ModelStatus` so the GUI reads `ramBytes`, `cpuThreads`,
+/// `gpuNote`, and `intelligence` directly.
 #[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ResourceInfo {
     /// Estimated peak RSS while the model runs, in bytes.
     pub ram_bytes: u64,
@@ -94,7 +97,9 @@ pub const MODELS: &[ModelEntry] = &[
     // -- ONNX Runtime 1.31.0 (ort 2.0.0-rc.15 targets api-25) -----------
     // The release tarball is fetched and the dylib inside it is extracted
     // and verified by its own sha256 (see ModelFile notes below).
-    #[cfg(target_os = "linux")]
+    // The x86_64 tarball must not appear on aarch64, where `runtime_entry`
+    // would pick it first and install an incompatible dylib.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     ModelEntry {
         id: "onnxruntime-linux-x64",
         kind: ModelKind::Runtime,
@@ -427,6 +432,15 @@ mod tests {
         assert!(entry(DEFAULT_OCR_MODEL).is_some_and(|m| m.kind == ModelKind::Ocr));
         let runtime = runtime_entry().expect("runtime entry for this platform");
         assert_eq!(runtime.kind, ModelKind::Runtime);
+        // Exactly one runtime entry compiles per platform, so an arm64 build
+        // can never fall through to the x86_64 tarball.
+        assert_eq!(
+            MODELS
+                .iter()
+                .filter(|m| m.kind == ModelKind::Runtime)
+                .count(),
+            1
+        );
     }
 
     #[test]

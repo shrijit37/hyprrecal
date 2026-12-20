@@ -16,47 +16,94 @@ use fastembed::{
     InitOptionsUserDefined, Pooling, QuantizationMode, TextEmbedding, UserDefinedEmbeddingModel,
 };
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use tokio::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
+use crate::daemon::config::Config;
 use crate::daemon::ports::EmbeddingClient;
 use crate::daemon::{models, models::ModelKind};
 
+/// Which config section feeds one readiness check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSection {
+    Ocr,
+    Embeddings,
+}
+
 /// Build (once per process) the shared ONNX Runtime environment from the
-/// installed dylib. `load-dynamic` means nothing ML ships in the binary; the
+/// installed dylib. `load-dynamic` means nothing ML ships in the binary. The
 /// dylib arrives through the model download manager.
+///
+/// Only a successful build is cached. An early call can fail before the user
+/// downloads the dylib, and that failure must stay retryable afterwards.
 pub fn ort_environment(data_dir: &Path) -> Result<ort::environment::Environment> {
-    static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
-    let resolved = ENV.get_or_init(|| {
-        let dylib = crate::adapters::model_store::runtime_dylib_path(data_dir)
-            .ok_or_else(|| "ONNX Runtime dylib is not installed yet".to_string())?;
-        let builder = ort::init_from(&dylib)
-            .map_err(|e| format!("loading ONNX Runtime from {}: {e}", dylib.display()))?;
-        builder
-            .build()
-            .map_err(|e| format!("initializing ONNX Runtime: {e}"))
-    });
-    match resolved {
-        Ok(env) => Ok(env.clone()),
-        Err(message) => bail!("{message}"),
+    static ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
+    let mut guard = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(environment) = guard.as_ref() {
+        return Ok(environment.clone());
     }
+    let dylib = crate::adapters::model_store::runtime_dylib_path(data_dir)
+        .ok_or_else(|| anyhow::anyhow!("ONNX Runtime dylib is not installed yet"))?;
+    let environment = ort::init_from(&dylib)
+        .map_err(|e| anyhow::anyhow!("loading ONNX Runtime from {}: {e}", dylib.display()))?
+        .build()
+        .map_err(|e| anyhow::anyhow!("initializing ONNX Runtime: {e}"))?;
+    *guard = Some(environment.clone());
+    Ok(environment)
 }
 
 /// Readiness check shared by the adapter and the IPC snapshot.
+///
+/// The configured model id and thread count are read from the live config
+/// watch channel, so a config reload applies without a daemon restart.
 #[derive(Clone)]
 pub struct LocalModelReadiness {
     data_dir: PathBuf,
-    model_id: String,
+    section: ConfigSection,
+    config_rx: watch::Receiver<Config>,
 }
 
 impl LocalModelReadiness {
-    pub fn new(data_dir: PathBuf, model_id: String) -> Self {
-        Self { data_dir, model_id }
+    pub fn new(
+        data_dir: PathBuf,
+        section: ConfigSection,
+        config_rx: watch::Receiver<Config>,
+    ) -> Self {
+        Self {
+            data_dir,
+            section,
+            config_rx,
+        }
+    }
+
+    /// Current config snapshot. A reload replaces it in place.
+    fn cfg(&self) -> Config {
+        self.config_rx.borrow().clone()
+    }
+
+    /// The configured model id for this section.
+    pub fn model_id(&self) -> String {
+        let cfg = self.cfg();
+        match self.section {
+            ConfigSection::Ocr => cfg.ocr.model_id,
+            ConfigSection::Embeddings => cfg.embeddings.model_id,
+        }
+    }
+
+    /// The configured intra-op thread count for the local sessions.
+    pub fn threads(&self) -> usize {
+        let cfg = self.cfg();
+        let threads = match self.section {
+            ConfigSection::Ocr => cfg.ocr.threads,
+            ConfigSection::Embeddings => cfg.embeddings.threads,
+        };
+        threads.max(1)
     }
 
     /// The configured catalog entry, when it exists and matches `kind`.
     pub fn entry(&self, kind: ModelKind) -> Option<&'static models::ModelEntry> {
-        models::entry(&self.model_id).filter(|entry| entry.kind == kind)
+        let id = self.model_id();
+        models::entry(&id).filter(|entry| entry.kind == kind)
     }
 
     /// True when the configured model is installed and the runtime dylib is
@@ -70,11 +117,7 @@ impl LocalModelReadiness {
     }
 
     pub fn model_dir(&self) -> PathBuf {
-        crate::adapters::model_store::model_dir(&self.data_dir, &self.model_id)
-    }
-
-    pub fn model_id(&self) -> &str {
-        &self.model_id
+        crate::adapters::model_store::model_dir(&self.data_dir, &self.model_id())
     }
 
     /// The resolved data directory (models live under `<data_dir>/models`).
@@ -83,21 +126,27 @@ impl LocalModelReadiness {
     }
 }
 
+/// A loaded session plus the config key it was built for. A reload that
+/// changes the model id or the thread count makes the next call rebuild.
+struct LoadedEmbedding {
+    key: (String, usize),
+    session: Arc<TextEmbedding>,
+}
+
 /// Text embeddings from a local ONNX model. The fastembed session is built
-/// lazily on first use and reused for the life of the client; config reloads
-/// swap the whole client (the composition root owns that).
+/// lazily on first use and reused until the config key changes.
 pub struct LocalEmbeddingClient {
     readiness: LocalModelReadiness,
     /// Taken out of the slot for each inference call so `embed(&mut self)`
     /// gets unique access; put back when the call finishes.
-    session: Arc<Mutex<Option<Arc<TextEmbedding>>>>,
+    session: AsyncMutex<Option<LoadedEmbedding>>,
 }
 
 impl LocalEmbeddingClient {
     pub fn new(readiness: LocalModelReadiness) -> Self {
         Self {
             readiness,
-            session: Arc::new(Mutex::new(None)),
+            session: AsyncMutex::new(None),
         }
     }
 
@@ -107,6 +156,11 @@ impl LocalEmbeddingClient {
             .entry(ModelKind::Embeddings)
             .map(|entry| entry.dimensions)
             .unwrap_or(0)
+    }
+
+    /// The config key the current settings imply.
+    fn session_key(&self) -> (String, usize) {
+        (self.readiness.model_id(), self.readiness.threads())
     }
 
     /// Build the session from installed files. Runs on a blocking thread.
@@ -119,7 +173,7 @@ impl LocalEmbeddingClient {
 }
 
 /// Build one fastembed session from files in the model directory. Pure file
-/// reads plus ONNX session creation; no network access anywhere in this path.
+/// reads plus ONNX session creation. No network access anywhere in this path.
 fn build_session(readiness: &LocalModelReadiness) -> Result<Arc<TextEmbedding>> {
     let Some(entry) = readiness.entry(ModelKind::Embeddings) else {
         bail!(
@@ -142,7 +196,9 @@ fn build_session(readiness: &LocalModelReadiness) -> Result<Arc<TextEmbedding>> 
         .with_pooling(pooling_for(entry.id))
         .with_quantization(quantization_for(entry.id));
     let environment = ort_environment(&readiness.data_dir)?;
-    let options = InitOptionsUserDefined::default().with_environment(environment);
+    let options = InitOptionsUserDefined::default()
+        .with_environment(environment)
+        .with_intra_threads(readiness.threads());
     let session = TextEmbedding::try_new_from_user_defined(user_model, options)
         .map_err(|e| anyhow::anyhow!("loading embedding model '{}': {e}", entry.id))?;
     Ok(Arc::new(session))
@@ -176,7 +232,7 @@ impl EmbeddingClient for LocalEmbeddingClient {
     }
 
     fn model_id(&self) -> String {
-        self.readiness.model_id().to_string()
+        self.readiness.model_id()
     }
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -189,33 +245,57 @@ impl EmbeddingClient for LocalEmbeddingClient {
                 self.readiness.model_id()
             );
         }
-        // Load on first use, then take the session out for exclusive access.
+        // Load on first use (or rebuild after a config reload changed the
+        // model id or thread count), then take the session for exclusive use.
+        let key = self.session_key();
         let taken = {
             let mut guard = self.session.lock().await;
-            if guard.is_none() {
-                *guard = Some(self.load_session().await?);
+            if guard
+                .as_ref()
+                .map(|loaded| loaded.key != key)
+                .unwrap_or(true)
+            {
+                let session = self.load_session().await?;
+                *guard = Some(LoadedEmbedding {
+                    key: key.clone(),
+                    session,
+                });
             }
             guard
                 .take()
                 .context("embedding session missing after load")?
         };
+        let LoadedEmbedding {
+            key: loaded_key,
+            session,
+        } = taken;
         let owned = texts.to_vec();
-        let (result, session) = tokio::task::spawn_blocking(move || match Arc::try_unwrap(taken) {
-            Ok(mut session) => {
-                let result = session
-                    .embed(owned, None)
-                    .map_err(|e| anyhow::anyhow!("embedding inference failed: {e}"));
-                (result, Arc::new(session))
-            }
-            Err(shared) => (
-                Err(anyhow::anyhow!("embedding session is already in use")),
-                shared,
-            ),
-        })
-        .await
-        .context("embedding task panicked")?;
+        let (result, loaded) =
+            tokio::task::spawn_blocking(move || match Arc::try_unwrap(session) {
+                Ok(mut session) => {
+                    let result = session
+                        .embed(owned, None)
+                        .map_err(|e| anyhow::anyhow!("embedding inference failed: {e}"));
+                    (
+                        result,
+                        LoadedEmbedding {
+                            key: loaded_key,
+                            session: Arc::new(session),
+                        },
+                    )
+                }
+                Err(shared) => (
+                    Err(anyhow::anyhow!("embedding session is already in use")),
+                    LoadedEmbedding {
+                        key: loaded_key,
+                        session: shared,
+                    },
+                ),
+            })
+            .await
+            .context("embedding task panicked")?;
         // Put the session back for the next call.
-        *self.session.lock().await = Some(session);
+        *self.session.lock().await = Some(loaded);
         result
     }
 }
