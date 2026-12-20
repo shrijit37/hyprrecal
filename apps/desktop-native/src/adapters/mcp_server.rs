@@ -18,9 +18,9 @@ use std::{
     time::Duration,
 };
 
-use crate::adapters::vector;
+use crate::adapters::{query, vector};
 use crate::daemon::ports::SecretSource;
-use crate::daemon::{config::Config, insight, ipc, query, records};
+use crate::daemon::{config::Config, insight, records};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -54,41 +54,21 @@ fn parse_events_from_ipc(body: &str) -> Option<Vec<Value>> {
 }
 
 fn read_ipc_events(cfg: &Config, data_dir: &std::path::Path) -> Option<Vec<Value>> {
-    use std::os::unix::net::UnixStream;
-    let path = ipc::socket_path(cfg, data_dir);
-    let mut stream = UnixStream::connect(&path).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .ok()?;
     let request = format!(
         "GET /snapshot?limit={MAX_EVENTS} HTTP/1.1\r\nHost: hyprrecal\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(request.as_bytes()).ok()?;
-    stream.flush().ok()?;
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let read = stream.read(&mut buf).ok()?;
-        if read == 0 {
-            break;
-        }
-        if raw.len().saturating_add(read) > MAX_SNAPSHOT_BYTES {
-            return None;
-        }
-        raw.extend_from_slice(&buf[..read]);
-    }
-    let text = String::from_utf8_lossy(&raw);
-    let (head, body) = text.split_once("\r\n\r\n")?;
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())?;
-    if !(200..300).contains(&status) {
+    let reply = crate::adapters::ipc_client::request(
+        cfg,
+        data_dir,
+        &request,
+        MAX_SNAPSHOT_BYTES,
+        Duration::from_secs(5),
+    )
+    .ok()?;
+    if !(200..300).contains(&reply.status) {
         return None;
     }
-    parse_events_from_ipc(body)
+    parse_events_from_ipc(&reply.body)
 }
 
 fn load_events(cfg: &Config, data_dir: &std::path::Path) -> Result<Vec<Value>> {

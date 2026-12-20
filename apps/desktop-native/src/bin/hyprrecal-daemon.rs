@@ -1,13 +1,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use hyprrecal_desktop_native::adapters::api::PostgresSink;
-use hyprrecal_desktop_native::daemon::{config, ipc, query, run as daemon_run};
-use std::{
-    io::{Read, Write},
-    path::PathBuf,
-    time::Duration,
-};
+use hyprrecal_desktop_native::adapters::query;
+use hyprrecal_desktop_native::daemon::{config, ipc, run as daemon_run};
+use std::{io::Write, path::PathBuf, time::Duration};
 use tracing::info;
 
 use config::Config;
@@ -160,46 +157,26 @@ fn check(cfg: &Config, path: &std::path::Path) -> Result<()> {
 /// Send `POST /summary?minutes=N&reason=...` to a running daemon over its
 /// user-only Unix socket and print the accepted response.
 fn trigger_summary(cfg: &Config, minutes: u32, reason: &str) -> Result<()> {
-    use std::os::unix::net::UnixStream;
     let paths = hyprrecal_desktop_native::adapters::runtime::paths_from_env();
-    let path = ipc::socket_path(cfg, &paths.data_dir);
-    let mut stream = UnixStream::connect(&path)
-        .with_context(|| format!("connecting to daemon IPC at {}", path.display()))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let encoded_reason = ipc::encode_query_component(reason);
     let request = format!(
         "POST /summary?minutes={minutes}&reason={encoded_reason} HTTP/1.1\r\nHost: hyprrecal\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(request.as_bytes())?;
-    stream.flush()?;
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 2048];
-    loop {
-        let read = stream.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        if raw.len().saturating_add(read) > 64 * 1024 {
-            bail!("daemon IPC response too large");
-        }
-        raw.extend_from_slice(&buf[..read]);
-    }
-    let text = String::from_utf8_lossy(&raw);
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_ref(), ""));
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
-        .unwrap_or(0);
-    if !(200..300).contains(&status) {
+    let reply = hyprrecal_desktop_native::adapters::ipc_client::request(
+        cfg,
+        &paths.data_dir,
+        &request,
+        64 * 1024,
+        Duration::from_secs(5),
+    )?;
+    if !(200..300).contains(&reply.status) {
         bail!(
-            "daemon rejected summary trigger (HTTP {status}): {}",
-            body.trim()
+            "daemon rejected summary trigger (HTTP {}): {}",
+            reply.status,
+            reply.body.trim()
         );
     }
-    println!("{}", body.trim());
+    println!("{}", reply.body.trim());
     Ok(())
 }
 

@@ -1,7 +1,7 @@
+use crate::adapters::query::query_snapshot_state;
 use crate::daemon::{
     activity::{self, ActivityTracker, ActivityWindow},
     config::Config,
-    query::query_snapshot_state,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{Local, Utc};

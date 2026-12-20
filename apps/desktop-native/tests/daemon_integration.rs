@@ -1,10 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use hyprrecal_desktop_native::adapters::artifacts::FsArtifacts;
 use hyprrecal_desktop_native::adapters::descriptions::FsDescriptions;
+use hyprrecal_desktop_native::adapters::query;
 use hyprrecal_desktop_native::adapters::runtime::{FixedClock, MapSecrets};
 use hyprrecal_desktop_native::adapters::store::Store;
-use hyprrecal_desktop_native::daemon::ports::DaemonDeps;
-use hyprrecal_desktop_native::daemon::{config::Config, pipeline::Pipeline, query};
+use hyprrecal_desktop_native::daemon::ports::{DaemonDeps, FocusSource};
+use hyprrecal_desktop_native::daemon::{config::Config, pipeline::Pipeline};
 use std::{fs, sync::Arc, time::Duration};
 use tempfile::TempDir;
 
@@ -73,7 +74,7 @@ fn test_deps(data_dir: &std::path::Path) -> DaemonDeps {
             vector: Arc::new(DisabledWorkers),
             llm: Arc::new(DisabledWorkers),
         },
-        focus_override: None,
+        focus: None,
     }
 }
 
@@ -138,9 +139,11 @@ fn skip_rules_match_video_and_allow_override() {
         fullscreen: false,
         ..Default::default()
     };
-    let inference =
-        hyprrecal_desktop_native::daemon::focus::FocusInference::new(&cfg, Arc::new(FixedClock(0)))
-            .unwrap();
+    let inference = hyprrecal_desktop_native::adapters::hyprland::FocusInference::new(
+        &cfg,
+        Arc::new(FixedClock(0)),
+    )
+    .unwrap();
     let decision = inference.evaluate_phase(
         &focus,
         hyprrecal_desktop_native::daemon::focus::SkipPhase::Capture,
@@ -162,7 +165,7 @@ fn skip_rules_match_video_and_allow_override() {
             reason: "user approved".into(),
             ..Default::default()
         });
-    let inference = hyprrecal_desktop_native::daemon::focus::FocusInference::new(
+    let inference = hyprrecal_desktop_native::adapters::hyprland::FocusInference::new(
         &allow_cfg,
         Arc::new(FixedClock(0)),
     )
@@ -190,13 +193,13 @@ async fn capture_is_skipped_when_focus_is_unavailable() {
     let mut deps = test_deps(&dir.path().join("data"));
     let unavailable = dir.path().join("missing.sock");
     let mut inference =
-        hyprrecal_desktop_native::daemon::focus::FocusInference::new(&cfg, deps.clock.clone())
+        hyprrecal_desktop_native::adapters::hyprland::FocusInference::new(&cfg, deps.clock.clone())
             .unwrap();
-    inference.set_socket_env(hyprrecal_desktop_native::daemon::focus::SocketEnv {
+    inference.set_socket_env(hyprrecal_desktop_native::adapters::hyprland::SocketEnv {
         socket_override: Some(unavailable.display().to_string()),
         ..Default::default()
     });
-    deps.focus_override = Some(Arc::new(inference));
+    deps.focus = Some(Arc::new(inference));
 
     let (config_tx, _config_rx) = tokio::sync::watch::channel(cfg.clone());
     let mut pipeline = Pipeline::new(cfg, deps, store.clone(), config_tx).unwrap();

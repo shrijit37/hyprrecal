@@ -550,6 +550,21 @@ impl Default for ChatConfig {
     }
 }
 
+/// Whether one tool name is allowed by a `chat.allowed_tools` entry list.
+/// Entries are exact names or trailing wildcards (`"read_*"` covers
+/// `read_note`). A bare `"*"` has an empty prefix and is not a wildcard; an
+/// empty list allows nothing. The caller trims the stored entry, so a
+/// whitespace-padded entry still matches.
+pub fn tool_allowed(name: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|entry| {
+        let entry = entry.trim();
+        entry == name
+            || entry
+                .strip_suffix('*')
+                .is_some_and(|prefix| !prefix.is_empty() && name.starts_with(prefix))
+    })
+}
+
 /// Explicit web search for the chat copilot. Disabled by default; when
 /// enabled the tool sends only the sanitized query text to the configured
 /// provider and never forwards local capture content. API keys come from
@@ -913,11 +928,14 @@ impl Config {
     /// directory comes from the composition root (`Paths`), not the
     /// environment.
     pub fn event_log_dir_in(&self, data_dir: &Path) -> PathBuf {
-        self.daemon
-            .db_path
-            .clone()
-            .unwrap_or_else(|| data_dir.join("leveldb"))
+        resolve_path(self.daemon.db_path.as_deref(), data_dir, "leveldb")
     }
+}
+
+/// Resolve one daemon path: an explicit config override wins over the default
+/// name under the composition root's resolved data directory.
+pub fn resolve_path(override_path: Option<&Path>, data_dir: &Path, default: &str) -> PathBuf {
+    override_path.map_or_else(|| data_dir.join(default), Path::to_path_buf)
 }
 
 #[derive(Debug, Clone)]

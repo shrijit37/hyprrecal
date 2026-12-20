@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::daemon::{
     config::Config,
+    focus::FocusInfo,
     records::{self, CaptureRecord},
 };
 
@@ -89,6 +90,9 @@ pub struct SummaryRun {
     pub class: String,
     pub title: String,
     pub workspace: i64,
+    /// Focused window recorded in the capture manifest. LLM paths evaluate
+    /// their per-phase skip rules against it before sending any context.
+    pub focus: FocusInfo,
     pub window: String,
     pub ocr_text: String,
     pub regions: usize,
@@ -111,6 +115,7 @@ impl SummaryRun {
             class: manifest.focus.class.clone(),
             title: manifest.focus.title.clone(),
             workspace: manifest.focus.workspace_id,
+            focus: manifest.focus.clone(),
             window: run_window_summary(record),
             ocr_text: record.ocr_text(),
             regions: manifest.crops.len().max(manifest.diff.regions.len()),
@@ -128,10 +133,24 @@ pub fn summary_runs(
     end_ms: i64,
     max_runs: usize,
 ) -> Vec<SummaryRun> {
+    summary_runs_allowed(events, start_ms, end_ms, max_runs, |_| true)
+}
+
+/// [`summary_runs`] for an LLM prompt: `allow` decides which runs may leave
+/// the machine (the per-phase skip policy), and the cap applies after
+/// filtering so excluded runs never crowd allowed ones out of the prompt.
+pub fn summary_runs_allowed(
+    events: &[Value],
+    start_ms: i64,
+    end_ms: i64,
+    max_runs: usize,
+    allow: impl Fn(&SummaryRun) -> bool,
+) -> Vec<SummaryRun> {
     let mut runs: Vec<SummaryRun> = records::visible_records(events)
         .iter()
         .filter_map(SummaryRun::from_record)
         .filter(|run| run.timestamp_ms >= start_ms && run.timestamp_ms <= end_ms)
+        .filter(|run| allow(run))
         .collect();
     runs.sort_by_key(|run| run.timestamp_ms);
     if runs.len() > max_runs {
@@ -457,11 +476,16 @@ fn describe_rule(rule: &CompiledProjectRule) -> String {
 }
 
 /// Compact recent run context for AI project inference. No local file paths
-/// are included.
-pub fn project_prompt_context(events: &[Value], start_ms: i64, end_ms: i64) -> String {
-    let runs = summary_runs(events, start_ms, end_ms, 40);
+/// are included. `allow` filters runs whose skip rules disable LLM context.
+pub fn project_prompt_context(
+    events: &[Value],
+    start_ms: i64,
+    end_ms: i64,
+    allow: impl Fn(&SummaryRun) -> bool,
+) -> String {
+    let runs = summary_runs_allowed(events, start_ms, end_ms, 40, allow);
     let mut out = String::new();
-    for run in runs.iter().rev().take(40).rev() {
+    for run in &runs {
         let line = format!(
             "at={} app={} class={} title=\"{}\" workspace={} ocr=\"{}\"\n",
             run.captured_at,
@@ -1408,7 +1432,7 @@ mod tests {
         let events = sample_events();
         let start = parse_iso_ms("2026-01-02T10:00:00Z").unwrap();
         let end = parse_iso_ms("2026-01-02T10:30:00Z").unwrap();
-        let text = project_prompt_context(&events, start, end);
+        let text = project_prompt_context(&events, start, end, |_| true);
         assert!(text.contains("dev.zed.Zed"));
         assert!(!text.contains("/data/frames"));
         assert!(text.chars().count() <= 6_000);

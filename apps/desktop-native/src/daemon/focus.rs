@@ -1,26 +1,14 @@
-//! Hyprland focused-window inference and skip-list evaluation.
+//! Focused-window types, Hyprland reply parsing, and the skip policy.
 //!
-//! Socket resolution (an adapter concern) lives in [`socket`], driven by an
-//! injectable [`SocketEnv`] snapshot instead of direct environment reads.
-//! The skip policy (`evaluate`, `evaluate_phase`) is pure: no I/O, no clock,
-//! only the injected timestamp. Results are typed and carry timestamps for
-//! time-backed records.
+//! The transport that talks to the compositor and inspects processes lives in
+//! `adapters::hyprland`. Everything here is pure: parsing works on the reply
+//! text, and skip evaluation uses only the injected timestamp.
 
-use anyhow::{Context, Result, bail};
-use async_trait::async_trait;
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{HashMap, HashSet},
-    io::{Read, Write},
-    os::unix::{fs::FileTypeExt, net::UnixStream},
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
-use tracing::{debug, warn};
+use std::collections::HashMap;
 
 use crate::daemon::config::{CompiledRule, Config};
-use crate::daemon::ports::{Clock, FocusSource};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FocusInfo {
@@ -138,43 +126,6 @@ const BUILTIN_SKIP_RULES: &[(&str, &str, SkipPhase)] = &[
     ("vault", "secret manager", SkipPhase::Capture),
 ];
 
-/// The environment values the socket resolver needs. The composition root
-/// captures these once; tests build their own snapshot instead of mutating
-/// the process environment.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SocketEnv {
-    pub xdg_runtime_dir: Option<String>,
-    pub instance_signature: Option<String>,
-    pub socket_override: Option<String>,
-}
-
-impl SocketEnv {
-    /// Capture the Hyprland-relevant environment values.
-    pub fn from_process() -> Self {
-        Self {
-            xdg_runtime_dir: std::env::var("XDG_RUNTIME_DIR").ok(),
-            instance_signature: std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok(),
-            socket_override: std::env::var("HYPRRECAL_HYPR_SOCKET").ok(),
-        }
-    }
-}
-
-pub struct FocusInference {
-    /// Instance from config. It may be stale after a compositor restart, so
-    /// sockets are resolved at query time instead of being pinned here. A
-    /// reload updates it through `&self`, hence the lock.
-    instance: std::sync::Mutex<String>,
-    /// Explicit socket override (used by tests and advanced setups). When None,
-    /// candidates come from the captured environment and live socket discovery.
-    socket_override: Option<PathBuf>,
-    /// Hyprland environment snapshot; refreshed by `set_socket_env`.
-    socket_env: SocketEnv,
-    /// Config-derived skip policy behind a lock so a reload can swap it
-    /// through the `&self` port method.
-    policy: std::sync::Mutex<SkipPolicy>,
-    clock: Arc<dyn Clock>,
-}
-
 /// The config-derived half of focus inference: compiled skip rules plus the
 /// builtin and fullscreen switches. Immutable between reloads.
 #[derive(Default)]
@@ -186,98 +137,21 @@ pub struct SkipPolicy {
     class_patterns: Vec<regex::Regex>,
 }
 
-impl FocusInference {
-    pub fn new(cfg: &Config, clock: Arc<dyn Clock>) -> Result<Self> {
-        let inference = Self {
-            instance: std::sync::Mutex::new(String::new()),
-            socket_override: None,
-            socket_env: SocketEnv::from_process(),
-            policy: std::sync::Mutex::new(SkipPolicy::default()),
-            clock,
-        };
-        inference.reload_from(cfg)?;
-        Ok(inference)
-    }
-
-    /// Rebuild every config-derived field from `cfg` in one pass.
-    fn reload_from(&self, cfg: &Config) -> Result<()> {
+impl SkipPolicy {
+    /// Compile every rule and pattern once for one config snapshot.
+    pub fn from_config(cfg: &Config) -> Result<Self> {
         let compiled = cfg.compile_skip_patterns()?;
-        *self
-            .instance
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = cfg.daemon.instance.clone();
-        let mut policy = self
-            .policy
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        policy.rules = compiled.rules;
-        policy.skip_fullscreen = cfg.privacy.skip_fullscreen;
-        policy.use_builtin = cfg.privacy.use_builtin_skip_rules;
-        policy.title_patterns = compiled.title_patterns;
-        policy.class_patterns = compiled.class_patterns;
-        Ok(())
-    }
-
-    pub fn from_config_mut(&self, cfg: &Config) -> Result<()> {
-        self.reload_from(cfg)
-    }
-
-    /// Replace the socket-resolution environment snapshot (reload path).
-    pub fn set_socket_env(&mut self, env: SocketEnv) {
-        self.socket_env = env;
-    }
-
-    /// Ask Hyprland for the active window. Returns None only when Hyprland
-    /// reports no focused window. Socket failures are propagated so callers can
-    /// fail closed instead of evaluating skip rules against empty data.
-    pub fn current(&self) -> Result<Option<FocusInfo>> {
-        let raw = self.query("activewindow")?;
-        if raw.trim().is_empty() || raw.starts_with("Invalid") {
-            return Ok(None);
-        }
-        let mut info = parse_active_window(&raw)?;
-        info.timestamp = self.clock.now_iso();
-        Ok(Some(info))
-    }
-
-    /// Ordered socket candidates for this focus query. Resolving on every call
-    /// lets the daemon follow a compositor restart without a config reload.
-    fn socket_candidates(&self) -> Result<Vec<PathBuf>> {
-        match &self.socket_override {
-            Some(path) => Ok(vec![path.clone()]),
-            None => {
-                let instance = self
-                    .instance
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .clone();
-                socket::candidates(&self.socket_env, &instance)
-            }
-        }
-    }
-
-    fn query(&self, command: &str) -> Result<String> {
-        let candidates = self.socket_candidates()?;
-        let mut last_error = None;
-        for socket in candidates {
-            match query_socket(&socket, command) {
-                Ok(response) => return Ok(response),
-                Err(e) => {
-                    debug!(error = %e, socket = %socket.display(), "focus query failed on socket candidate");
-                    last_error = Some(e);
-                }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no Hyprland socket candidates")))
+        Ok(Self {
+            rules: compiled.rules,
+            skip_fullscreen: cfg.privacy.skip_fullscreen,
+            use_builtin: cfg.privacy.use_builtin_skip_rules,
+            title_patterns: compiled.title_patterns,
+            class_patterns: compiled.class_patterns,
+        })
     }
 
     /// Evaluate every phase. Allow rules override skip rules.
-    pub fn evaluate(&self, focus: &FocusInfo) -> Vec<SkipDecision> {
-        let policy = self
-            .policy
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let evaluated_at = self.clock.now_iso();
+    pub fn evaluate_all(&self, focus: &FocusInfo, evaluated_at: &str) -> Vec<SkipDecision> {
         [
             SkipPhase::Capture,
             SkipPhase::Ocr,
@@ -285,29 +159,20 @@ impl FocusInference {
             SkipPhase::Llm,
         ]
         .into_iter()
-        .map(|phase| Self::evaluate_phase_with(&policy, focus, phase, &evaluated_at))
+        .map(|phase| self.evaluate(focus, phase, evaluated_at))
         .collect()
-    }
-
-    pub fn evaluate_phase(&self, focus: &FocusInfo, phase: SkipPhase) -> SkipDecision {
-        let policy = self
-            .policy
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let evaluated_at = self.clock.now_iso();
-        Self::evaluate_phase_with(&policy, focus, phase, &evaluated_at)
     }
 
     /// Pure decision function: identical rules for every config snapshot,
     /// timestamp injected.
-    fn evaluate_phase_with(
-        policy: &SkipPolicy,
+    pub fn evaluate(
+        &self,
         focus: &FocusInfo,
         phase: SkipPhase,
         evaluated_at: &str,
     ) -> SkipDecision {
         // Explicit allow rules first.
-        for rule in &policy.rules {
+        for rule in &self.rules {
             if rule.group != "allow" || !rule_matches(rule, focus) {
                 continue;
             }
@@ -322,8 +187,8 @@ impl FocusInference {
             }
         }
 
-        if policy.use_builtin
-            && policy.skip_fullscreen
+        if self.use_builtin
+            && self.skip_fullscreen
             && focus.fullscreen
             && phase == SkipPhase::Capture
         {
@@ -342,7 +207,7 @@ impl FocusInference {
         )
         .to_ascii_lowercase();
 
-        if policy.use_builtin {
+        if self.use_builtin {
             for (needle, reason, builtin_phase) in BUILTIN_SKIP_RULES {
                 if *builtin_phase == phase && haystack.contains(needle) {
                     return SkipDecision {
@@ -356,7 +221,7 @@ impl FocusInference {
             }
         }
 
-        for pattern in &policy.class_patterns {
+        for pattern in &self.class_patterns {
             if pattern.is_match(&focus.class) || pattern.is_match(&focus.initial_class) {
                 return SkipDecision {
                     skipped: true,
@@ -367,7 +232,7 @@ impl FocusInference {
                 };
             }
         }
-        for pattern in &policy.title_patterns {
+        for pattern in &self.title_patterns {
             if pattern.is_match(&focus.title) || pattern.is_match(&focus.initial_title) {
                 return SkipDecision {
                     skipped: true,
@@ -379,7 +244,7 @@ impl FocusInference {
             }
         }
 
-        for rule in &policy.rules {
+        for rule in &self.rules {
             if rule.group != "extra" || !rule_matches(rule, focus) {
                 continue;
             }
@@ -408,26 +273,6 @@ impl FocusInference {
     }
 }
 
-#[async_trait]
-impl FocusSource for FocusInference {
-    async fn current(&self) -> Result<Option<FocusInfo>> {
-        // A blocking Unix-socket exchange; keep it off the reactor threads.
-        FocusInference::current(self)
-    }
-
-    fn evaluate(&self, focus: &FocusInfo) -> Vec<SkipDecision> {
-        FocusInference::evaluate(self, focus)
-    }
-
-    fn evaluate_phase(&self, focus: &FocusInfo, phase: SkipPhase) -> SkipDecision {
-        FocusInference::evaluate_phase(self, focus, phase)
-    }
-
-    fn reload_config(&self, cfg: &Config) -> Result<()> {
-        self.from_config_mut(cfg)
-    }
-}
-
 fn rule_matches(rule: &CompiledRule, focus: &FocusInfo) -> bool {
     if let Some(w) = rule.workspace
         && w != focus.workspace_id
@@ -447,124 +292,6 @@ fn rule_matches(rule: &CompiledRule, focus: &FocusInfo) -> bool {
         return false;
     }
     true
-}
-
-fn query_socket(socket: &Path, command: &str) -> Result<String> {
-    let mut stream = UnixStream::connect(socket).with_context(|| {
-        format!(
-            "connecting to Hyprland socket {} (is Hyprland running?)",
-            socket.display()
-        )
-    })?;
-    stream.set_read_timeout(Some(Duration::from_millis(800)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(800)))?;
-    stream.write_all(command.as_bytes())?;
-    stream.flush()?;
-    let mut buf = Vec::with_capacity(4096);
-    stream.read_to_end(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
-/// Hyprland socket resolution over an injected environment snapshot.
-pub mod socket {
-    use super::*;
-
-    fn runtime_dir(env: &SocketEnv) -> PathBuf {
-        match &env.xdg_runtime_dir {
-            Some(dir) => PathBuf::from(dir),
-            None => PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })),
-        }
-    }
-
-    fn socket_path_in(runtime: &Path, instance: &str) -> PathBuf {
-        runtime.join("hypr").join(instance).join(".socket.sock")
-    }
-
-    fn is_live_socket(path: &Path) -> bool {
-        std::fs::metadata(path)
-            .map(|m| m.file_type().is_socket())
-            .unwrap_or(false)
-    }
-
-    /// Path for a single instance, without checking whether it is still alive.
-    pub fn path(env: &SocketEnv, instance: &str) -> Result<PathBuf> {
-        if let Some(path) = &env.socket_override {
-            return Ok(PathBuf::from(path));
-        }
-        let instance = if instance.is_empty() {
-            env.instance_signature
-                .clone()
-                .filter(|sig| !sig.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("no HYPRLAND_INSTANCE_SIGNATURE"))?
-        } else {
-            instance.to_string()
-        };
-        Ok(socket_path_in(&runtime_dir(env), &instance))
-    }
-
-    /// Resolve live Hyprland command sockets in priority order: explicit
-    /// override, live environment signature, configured instance, then
-    /// discovered sockets. A stale config signature can no longer pin focus to
-    /// a compositor that is gone. Fail closed with an actionable error when
-    /// nothing is listening.
-    pub fn candidates(env: &SocketEnv, instance: &str) -> Result<Vec<PathBuf>> {
-        if let Some(path) = &env.socket_override {
-            return Ok(vec![PathBuf::from(path)]);
-        }
-
-        let runtime = runtime_dir(env);
-        let root = runtime.join("hypr");
-        let mut signatures = Vec::new();
-        if let Some(sig) = &env.instance_signature
-            && !sig.is_empty()
-        {
-            signatures.push(sig.clone());
-        }
-        if !instance.is_empty() {
-            signatures.push(instance.to_string());
-        }
-
-        // Discovery is a fallback for restarts that changed the signature
-        // after the daemon (and its environment) started. Order is
-        // deterministic so retries are reproducible.
-        let mut discovered = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                // `root` already contains the `hypr` component.
-                if is_live_socket(&root.join(&name).join(".socket.sock")) {
-                    discovered.push(name);
-                }
-            }
-        }
-        discovered.sort();
-        signatures.extend(discovered);
-
-        let mut seen = HashSet::new();
-        let mut candidates = Vec::new();
-        for sig in signatures {
-            if !seen.insert(sig.clone()) {
-                continue;
-            }
-            let path = root.join(&sig).join(".socket.sock");
-            if is_live_socket(&path) {
-                candidates.push(path);
-            }
-        }
-        if candidates.is_empty() {
-            bail!(
-                "no live Hyprland IPC socket found under {} (is Hyprland running? set HYPRRECAL_HYPR_SOCKET to override)",
-                root.display()
-            );
-        }
-        if candidates.len() > 1 {
-            warn!(
-                count = candidates.len(),
-                "multiple live Hyprland sockets; trying candidates in order"
-            );
-        }
-        Ok(candidates)
-    }
 }
 
 /// Parse Hyprland's human-readable `activewindow` reply.
@@ -659,123 +386,9 @@ fn parse_pair(raw: &str) -> Option<(i64, i64)> {
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
 }
 
-/// Best-effort process name from /proc for extra inference signal.
-pub fn process_name(pid: i64) -> Option<String> {
-    if pid <= 0 {
-        return None;
-    }
-    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    let comm = comm.trim();
-    (!comm.is_empty()).then(|| comm.to_string())
-}
-
-/// Extra context for the focused window. This is best-effort metadata and
-/// never reads command-line arguments, which can contain secrets.
-pub fn window_context(focus: &FocusInfo) -> WindowContext {
-    let classes = format!("{} {}", focus.class, focus.initial_class).to_ascii_lowercase();
-    let browser = is_browser_class(&classes);
-    let terminal = is_terminal_class(&classes);
-    let mut context = WindowContext {
-        process: process_name(focus.pid),
-        browser_tab: browser
-            .then(|| browser_tab_from_title(&focus.title))
-            .flatten(),
-        ..Default::default()
-    };
-    if terminal && let Some((child, cwd)) = terminal_child_context(focus.pid) {
-        context.terminal_child = Some(child);
-        context.terminal_cwd = cwd;
-    }
-    context
-}
-
-fn is_browser_class(classes: &str) -> bool {
-    [
-        "firefox",
-        "chromium",
-        "chrome",
-        "brave",
-        "vivaldi",
-        "opera",
-        "librewolf",
-        "floorp",
-        "qutebrowser",
-        "epiphany",
-        "falkon",
-    ]
-    .iter()
-    .any(|token| classes.contains(token))
-}
-
-fn is_terminal_class(classes: &str) -> bool {
-    [
-        "kitty",
-        "alacritty",
-        "foot",
-        "wezterm",
-        "ghostty",
-        "konsole",
-        "xterm",
-        "terminator",
-        "tilix",
-        "urxvt",
-        "terminal",
-    ]
-    .iter()
-    .any(|token| classes.contains(token))
-}
-
-/// Extract the active tab title from a browser window title. Browsers put the
-/// page title first, followed by a separator and the browser name.
-fn browser_tab_from_title(title: &str) -> Option<String> {
-    let title = title.trim();
-    if title.is_empty() {
-        return None;
-    }
-    for separator in [" — ", " - ", " | "] {
-        if let Some((tab, _)) = title.split_once(separator) {
-            let tab = tab.trim();
-            if !tab.is_empty() {
-                return Some(tab.to_string());
-            }
-        }
-    }
-    Some(title.to_string())
-}
-
-fn terminal_child_context(pid: i64) -> Option<(String, Option<String>)> {
-    if pid <= 0 {
-        return None;
-    }
-    let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
-    let child = children.split_whitespace().next()?;
-    let child_pid: i64 = child.parse().ok()?;
-    let comm = std::fs::read_to_string(format!("/proc/{child_pid}/comm"))
-        .ok()
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())?;
-    let cwd = std::fs::read_link(format!("/proc/{child_pid}/cwd"))
-        .ok()
-        .map(|path| path.to_string_lossy().into_owned())
-        .filter(|path| !path.is_empty());
-    Some((comm, cwd))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::runtime::FixedClock;
-    use std::os::unix::net::UnixListener;
-
-    fn make_socket(root: &Path, signature: &str) -> PathBuf {
-        let dir = root.join("hypr").join(signature);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(".socket.sock");
-        // Keep the listener alive: dropping it removes the socket file.
-        let listener = UnixListener::bind(&path).unwrap();
-        std::mem::forget(listener);
-        path
-    }
 
     #[test]
     fn parse_active_window_keeps_focus_data_without_usable_geometry() {
@@ -796,127 +409,44 @@ mod tests {
     }
 
     #[test]
-    fn no_live_socket_fails_closed_with_actionable_error() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let env = SocketEnv {
-            xdg_runtime_dir: Some(dir.path().display().to_string()),
-            ..Default::default()
-        };
-        let error = socket::candidates(&env, "stale-signature")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("no live Hyprland IPC socket found"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn stale_config_instance_falls_back_to_discovered_socket() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let env = SocketEnv {
-            xdg_runtime_dir: Some(dir.path().display().to_string()),
-            ..Default::default()
-        };
-        let live = make_socket(dir.path(), "live-signature");
-        let candidates = socket::candidates(&env, "stale-signature").unwrap();
-        assert_eq!(candidates, vec![live]);
-    }
-
-    #[test]
-    fn live_environment_signature_wins_over_stale_config() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let env = SocketEnv {
-            xdg_runtime_dir: Some(dir.path().display().to_string()),
-            instance_signature: Some("env-signature".to_string()),
-            socket_override: None,
-        };
-        let live = make_socket(dir.path(), "env-signature");
-        let stale = make_socket(dir.path(), "config-signature");
-        let candidates = socket::candidates(&env, "config-signature").unwrap();
-        assert_eq!(candidates.first(), Some(&live));
-        assert!(candidates.contains(&stale));
-    }
-
-    #[test]
-    fn focus_follows_the_configured_instance_after_reload() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let preferred = make_socket(dir.path(), "zzz-preferred");
-        let other = make_socket(dir.path(), "aaa-other");
-        let mut cfg = Config::default();
-        cfg.daemon.instance = "zzz-preferred".to_string();
-        let mut inference = FocusInference::new(&cfg, Arc::new(FixedClock(0))).unwrap();
-        inference.set_socket_env(SocketEnv {
-            xdg_runtime_dir: Some(dir.path().display().to_string()),
-            ..Default::default()
-        });
-        // The configured instance outranks alphabetically earlier discovery.
-        assert_eq!(
-            inference.socket_candidates().unwrap().first(),
-            Some(&preferred)
-        );
-
-        cfg.daemon.instance = "aaa-other".to_string();
-        inference.from_config_mut(&cfg).unwrap();
-        assert_eq!(inference.socket_candidates().unwrap().first(), Some(&other));
-    }
-
-    #[test]
-    fn explicit_socket_override_is_used_verbatim() {
-        let custom = PathBuf::from("/tmp/hyprrecal-explicit.sock");
-        let env = SocketEnv {
-            socket_override: Some(custom.display().to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            socket::candidates(&env, "any-instance").unwrap(),
-            vec![custom]
-        );
-    }
-
-    #[test]
-    fn socket_path_requires_instance_and_uses_explicit_instance() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let env = SocketEnv {
-            xdg_runtime_dir: Some(dir.path().display().to_string()),
-            ..Default::default()
-        };
-
-        let empty = socket::path(&env, "");
-        let explicit = socket::path(&env, "instance-abc");
-
-        // No signature means no usable socket path, not a bogus path.
-        assert!(empty.is_err());
-        assert_eq!(
-            explicit.unwrap(),
-            dir.path()
-                .join("hypr")
-                .join("instance-abc")
-                .join(".socket.sock")
-        );
-    }
-
-    #[test]
-    fn missing_socket_override_is_reported_as_unavailable() {
-        let clock = Arc::new(FixedClock(0));
-        let mut inference =
-            FocusInference::new(&crate::daemon::config::Config::default(), clock).unwrap();
-        inference.socket_override = Some(PathBuf::from("/nonexistent/hyprrecal-test/.socket.sock"));
-        // Propagate the error so the capture pipeline can fail closed.
-        assert!(inference.current().is_err());
-    }
-
-    #[test]
     fn skip_decisions_carry_the_injected_timestamp() {
-        let clock = Arc::new(FixedClock(1_500));
-        let inference =
-            FocusInference::new(&crate::daemon::config::Config::default(), clock).unwrap();
-        let focus = FocusInfo::default();
-        let decisions = inference.evaluate(&focus);
+        let policy = SkipPolicy::from_config(&Config::default()).unwrap();
+        let decisions = policy.evaluate_all(&FocusInfo::default(), "1970-01-01T00:00:01.500Z");
         assert!(
             decisions
                 .iter()
                 .all(|d| d.evaluated_at == "1970-01-01T00:00:01.500Z")
         );
+    }
+
+    #[test]
+    fn non_capture_skip_decisions_survive_when_capture_enforcement_is_off() {
+        let mut cfg = Config::default();
+        cfg.capture.enforce_skip_list = false;
+        cfg.privacy.extra_skip_rules = vec![crate::daemon::config::SkipRule {
+            id: "private".to_string(),
+            title_regex: Some("secret".to_string()),
+            skip_capture: true,
+            skip_ocr: true,
+            skip_embedding: true,
+            skip_llm: true,
+            reason: "private".to_string(),
+            ..Default::default()
+        }];
+        let policy = SkipPolicy::from_config(&cfg).unwrap();
+        let focus = FocusInfo {
+            title: "secret notes".to_string(),
+            ..Default::default()
+        };
+        let skips = policy.evaluate_all(&focus, "1970-01-01T00:00:00.000Z");
+        // `enforce_skip_list` gates capture at the call site only; the OCR and
+        // embedding decisions must remain so private windows are never inferred.
+        assert!(skips.iter().any(|s| s.phase == SkipPhase::Ocr && s.skipped));
+        assert!(
+            skips
+                .iter()
+                .any(|s| s.phase == SkipPhase::Embedding && s.skipped)
+        );
+        assert!(skips.iter().any(|s| s.phase == SkipPhase::Llm && s.skipped));
     }
 }

@@ -19,10 +19,7 @@ use crate::daemon::{
     capture::{CaptureResult, Screenshotter, hex_encode},
     config::Config,
     diff::{self, DiffStats, GrayImage, Rect},
-    focus::{
-        FocusInference, FocusInfo, SkipDecision, SkipPhase, SocketEnv, WindowContext, process_name,
-        window_context,
-    },
+    focus::{FocusInfo, SkipDecision, SkipPhase, WindowContext},
     jobs::JobScheduler,
     ports::{DaemonDeps, FocusSource, OcrResponse, SharedStore},
     records,
@@ -153,6 +150,9 @@ pub struct Pipeline {
     trigger: String,
     trigger_rx: Option<mpsc::Receiver<()>>,
     trigger_task: Option<tokio::task::JoinHandle<()>>,
+    /// A smart-mode wakeup received before a cancelled wait. It survives a
+    /// reload so the next wait does not fall back to the heartbeat.
+    trigger_pending: bool,
 }
 
 impl Pipeline {
@@ -167,23 +167,19 @@ impl Pipeline {
         store: SharedStore,
         config_tx: watch::Sender<Config>,
     ) -> Result<Self> {
-        let focus = match deps.focus_override.clone() {
-            Some(focus) => focus,
-            None => {
-                let mut focus = FocusInference::new(&cfg, deps.clock.clone())?;
-                focus.set_socket_env(SocketEnv::from_process());
-                Arc::new(focus)
-            }
-        };
+        let focus = deps
+            .focus
+            .clone()
+            .context("daemon dependencies must include a focus source")?;
         let screenshot = Screenshotter::new(&cfg, deps.clock.clone());
-        let mut jobs = JobScheduler::new(cfg.clone(), deps.clone(), store.clone())?;
+        let mut jobs = JobScheduler::new(cfg.clone(), deps.clone(), store.clone(), focus.clone())?;
         jobs.start();
         let (work_tx, work_rx) = mpsc::channel(8);
         let config_rx = config_tx.subscribe();
         let worker = tokio::spawn(Self::worker_loop(deps.clone(), store.clone(), work_rx));
         let (db_tx, db_rx) = mpsc::channel(32);
         let db_task = tokio::spawn(Self::db_loop(deps.clone(), store.clone(), db_rx, config_rx));
-        let (trigger_rx, trigger_task) = Self::spawn_trigger_listener(&cfg);
+        let (trigger_rx, trigger_task) = Self::spawn_trigger_listener(&focus);
         Ok(Self {
             cfg,
             deps,
@@ -204,23 +200,20 @@ impl Pipeline {
             trigger: "manual".to_string(),
             trigger_rx,
             trigger_task,
+            trigger_pending: false,
         })
     }
 
     fn spawn_trigger_listener(
-        cfg: &Config,
+        focus: &Arc<dyn FocusSource>,
     ) -> (
         Option<mpsc::Receiver<()>>,
         Option<tokio::task::JoinHandle<()>>,
     ) {
-        if cfg.capture.mode != "smart" {
-            return (None, None);
+        match focus.triggers() {
+            Some(stream) => (Some(stream.receiver), stream.task),
+            None => (None, None),
         }
-        let (tx, rx) = mpsc::channel(8);
-        let instance = cfg.daemon.instance.clone();
-        let env = SocketEnv::from_process();
-        let task = tokio::spawn(crate::daemon::hypr_events::listen(env, instance, tx));
-        (Some(rx), Some(task))
     }
 
     /// Command channel for custom summary triggers from IPC or the CLI.
@@ -229,11 +222,7 @@ impl Pipeline {
     }
 
     pub async fn update_config(&mut self, cfg: Config) -> Result<()> {
-        // A test-injected focus adapter keeps its original skip rules; only
-        // the built-in Hyprland adapter reloads them from the new config.
-        if self.deps.focus_override.is_none() {
-            self.focus.reload_config(&cfg)?;
-        }
+        self.focus.reload_config(&cfg)?;
         // No fallible step may run after the first mutation. The job
         // scheduler waits for its lock instead of failing a reload halfway.
         self.jobs.update_config(cfg.clone()).await;
@@ -242,7 +231,7 @@ impl Pipeline {
             task.abort();
         }
         self.trigger_rx = None;
-        let (rx, task) = Self::spawn_trigger_listener(&cfg);
+        let (rx, task) = Self::spawn_trigger_listener(&self.focus);
         self.trigger_rx = rx;
         self.trigger_task = task;
         self.cfg = cfg;
@@ -255,6 +244,50 @@ impl Pipeline {
     /// minimum cooldown and falls back to a maximum heartbeat.
     pub async fn tick(&mut self) -> Result<()> {
         self.wait_for_slot().await;
+        self.capture_tick().await
+    }
+
+    /// Wait until the next capture is due (or a smart-mode trigger arrives).
+    /// This phase is safe to cancel: it only observes the schedule, so a
+    /// config reload can interrupt it.
+    pub async fn wait_for_slot(&mut self) {
+        if self.cfg.capture.mode != "smart" {
+            tokio::time::sleep_until(self.next_tick).await;
+            return;
+        }
+        let Some(last) = self.last_capture else {
+            return;
+        };
+        let min_gap = Duration::from_secs(self.cfg.capture.smart_min_interval_secs.max(1));
+        let heartbeat_gap = smart_heartbeat_delay(
+            self.cfg.capture.smart_max_interval_secs,
+            self.cfg.capture.idle_debounce_secs,
+            self.last_idle,
+        );
+        let heartbeat_at = last + heartbeat_gap;
+        if tokio::time::Instant::now() >= heartbeat_at {
+            return;
+        }
+        if !self.trigger_pending {
+            tokio::select! {
+                _ = tokio::time::sleep_until(heartbeat_at) => return,
+                Some(()) = recv_trigger(&mut self.trigger_rx) => {
+                    // Keep the wakeup if this wait is cancelled by a reload.
+                    self.trigger_pending = true;
+                }
+            }
+        }
+        let cooldown_at = last + min_gap;
+        let ready_at = cooldown_at.max(tokio::time::Instant::now());
+        if ready_at < heartbeat_at {
+            tokio::time::sleep_until(ready_at).await;
+        }
+    }
+
+    /// Run one capture and advance the schedule. Once started it runs to
+    /// completion, so a config reload never drops a capture mid-flight.
+    pub async fn capture_tick(&mut self) -> Result<()> {
+        self.trigger_pending = false;
         self.trigger = if self.cfg.capture.mode == "smart" {
             "smart".to_string()
         } else {
@@ -275,35 +308,6 @@ impl Pipeline {
         result
     }
 
-    async fn wait_for_slot(&mut self) {
-        if self.cfg.capture.mode != "smart" {
-            tokio::time::sleep_until(self.next_tick).await;
-            return;
-        }
-        let Some(last) = self.last_capture else {
-            return;
-        };
-        let min_gap = Duration::from_secs(self.cfg.capture.smart_min_interval_secs.max(1));
-        let heartbeat_gap = smart_heartbeat_delay(
-            self.cfg.capture.smart_max_interval_secs,
-            self.cfg.capture.idle_debounce_secs,
-            self.last_idle,
-        );
-        let heartbeat_at = last + heartbeat_gap;
-        if tokio::time::Instant::now() >= heartbeat_at {
-            return;
-        }
-        let cooldown_at = last + min_gap;
-        tokio::select! {
-            _ = tokio::time::sleep_until(heartbeat_at) => return,
-            Some(()) = recv_trigger(&mut self.trigger_rx) => {}
-        }
-        let ready_at = cooldown_at.max(tokio::time::Instant::now());
-        if ready_at < heartbeat_at {
-            tokio::time::sleep_until(ready_at).await;
-        }
-    }
-
     fn drain_triggers(&mut self) {
         if let Some(rx) = self.trigger_rx.as_mut() {
             while rx.try_recv().is_ok() {}
@@ -317,7 +321,7 @@ impl Pipeline {
         self.last_idle = false;
         let (focus, focus_unavailable) =
             focus_state(self.deps.clock.as_ref(), self.focus.current().await);
-        let window = window_context(&focus);
+        let window = self.focus.window_context(&focus);
         // Without a focus signal, class/title/workspace skip rules cannot be
         // evaluated. Fail closed before evaluating any rule or recording a
         // decision against empty window data, unless the user opted out.
@@ -349,7 +353,7 @@ impl Pipeline {
                     "window": &window,
                     "skips": &skips,
                     "focus_unavailable": focus_unavailable,
-                    "process_name": process_name(focus.pid),
+                    "process_name": self.focus.process_name(focus.pid),
                 }),
             )
             .await?;
@@ -1178,37 +1182,5 @@ mod tests {
         let clock = crate::adapters::runtime::FixedClock(0);
         let (_, unavailable) = focus_state(&clock, Err(anyhow::anyhow!("socket missing")));
         assert!(unavailable.unwrap().contains("socket missing"));
-    }
-
-    #[test]
-    fn non_capture_skip_decisions_survive_when_capture_enforcement_is_off() {
-        let mut cfg = Config::default();
-        cfg.capture.enforce_skip_list = false;
-        cfg.privacy.extra_skip_rules = vec![crate::daemon::config::SkipRule {
-            id: "private".to_string(),
-            title_regex: Some("secret".to_string()),
-            skip_capture: true,
-            skip_ocr: true,
-            skip_embedding: true,
-            skip_llm: true,
-            reason: "private".to_string(),
-            ..Default::default()
-        }];
-        let inference =
-            FocusInference::new(&cfg, Arc::new(crate::adapters::runtime::FixedClock(0))).unwrap();
-        let focus = FocusInfo {
-            title: "secret notes".to_string(),
-            ..Default::default()
-        };
-        let skips = inference.evaluate(&focus);
-        // `enforce_skip_list` gates capture at the call site only; the OCR and
-        // embedding decisions must remain so private windows are never inferred.
-        assert!(skips.iter().any(|s| s.phase == SkipPhase::Ocr && s.skipped));
-        assert!(
-            skips
-                .iter()
-                .any(|s| s.phase == SkipPhase::Embedding && s.skipped)
-        );
-        assert!(skips.iter().any(|s| s.phase == SkipPhase::Llm && s.skipped));
     }
 }

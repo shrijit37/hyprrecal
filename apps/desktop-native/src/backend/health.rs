@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     io::{Read, Write},
-    os::unix::{fs::MetadataExt, net::UnixStream},
+    os::unix::net::UnixStream,
     path::Path,
     time::Duration,
 };
@@ -93,30 +93,13 @@ fn probe_daemon_running_at(data_dir: &Path, socket_path: &Path) -> Result<bool> 
         Err(error) => return Err(error).context("checking daemon IPC socket"),
     }
 
-    let pid_path = data_dir.join("daemon.pid");
-    let meta = match std::fs::symlink_metadata(&pid_path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).context("checking daemon pid file"),
+    // The pid file is untrusted input: the daemon process helper proves it is
+    // private and owned by this user before its value is used.
+    let pid = match crate::daemon::process::read_private_pid(data_dir) {
+        Ok(pid) => pid,
+        Err(_) if !crate::daemon::process::pid_file(data_dir).exists() => return Ok(false),
+        Err(error) => return Err(error).context("cannot determine daemon liveness"),
     };
-    if !meta.file_type().is_file() {
-        bail!("cannot determine daemon liveness: pid file is not a regular file");
-    }
-    if meta.mode() & 0o022 != 0 {
-        bail!("cannot determine daemon liveness: pid file is group/world writable");
-    }
-    // SAFETY: geteuid takes no pointers and has no preconditions.
-    if meta.uid() != unsafe { libc::geteuid() } {
-        bail!("cannot determine daemon liveness: pid file is owned by another user");
-    }
-    let raw = std::fs::read_to_string(&pid_path).context("reading daemon pid file")?;
-    let pid: i32 = raw
-        .trim()
-        .parse()
-        .context("cannot determine daemon liveness: invalid daemon pid")?;
-    if pid <= 0 {
-        bail!("cannot determine daemon liveness: invalid daemon pid");
-    }
     // SAFETY: kill(pid, 0) performs only an existence/permission check.
     let rc = unsafe { libc::kill(pid, 0) };
     if rc == 0 {

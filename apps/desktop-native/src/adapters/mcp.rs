@@ -51,16 +51,7 @@ impl McpTool {
     /// through. Bare `"mcp"` and `"*"` are not wildcards here; an empty list
     /// allows nothing.
     pub fn is_allowed_by(&self, allowed: &[String]) -> bool {
-        let qualified = self.qualified_name();
-        allowed.iter().any(|entry| {
-            let entry = entry.trim();
-            if entry == qualified {
-                return true;
-            }
-            entry
-                .strip_suffix('*')
-                .is_some_and(|prefix| !prefix.is_empty() && qualified.starts_with(prefix))
-        })
+        crate::daemon::config::tool_allowed(&self.qualified_name(), allowed)
     }
 }
 

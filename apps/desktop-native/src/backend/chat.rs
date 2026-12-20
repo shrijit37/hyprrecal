@@ -243,7 +243,7 @@ pub fn local_tool_specs(cfg: &Config) -> Vec<ToolSpec> {
             }),
         });
     }
-    tools.retain(|tool| local_tool_allowed(&tool.name, &cfg.chat.allowed_tools));
+    tools.retain(|tool| crate::daemon::config::tool_allowed(&tool.name, &cfg.chat.allowed_tools));
     tools
 }
 
@@ -336,21 +336,6 @@ fn core_tool_specs() -> Vec<ToolSpec> {
             }),
         },
     ]
-}
-
-/// Exact or trailing-wildcard match, mirroring `McpTool::is_allowed_by` for
-/// local tool names (`"read_*"` covers `read_note`). A bare `"*"` has an empty
-/// prefix and is not a wildcard.
-fn local_tool_allowed(name: &str, allowed: &[String]) -> bool {
-    allowed.iter().any(|entry| {
-        let entry = entry.trim();
-        if entry == name {
-            return true;
-        }
-        entry
-            .strip_suffix('*')
-            .is_some_and(|prefix| !prefix.is_empty() && name.starts_with(prefix))
-    })
 }
 
 /// Send the conversation plus local context and the available tools.
@@ -461,7 +446,7 @@ pub fn execute_local_tool(
     allowed: &[String],
     events: &[Value],
 ) -> Result<String> {
-    if !local_tool_allowed(name, allowed) {
+    if !crate::daemon::config::tool_allowed(name, allowed) {
         bail!("tool '{name}' is not in chat.allowed_tools");
     }
     let args: Value = if arguments.trim().is_empty() {
@@ -794,7 +779,10 @@ mod tests {
         cfg.chat.allowed_tools = vec!["*".into()];
         assert!(local_tool_specs(&cfg).is_empty());
         cfg.chat.allowed_tools = vec![" * ".into()];
-        assert!(!local_tool_allowed("read_note", &cfg.chat.allowed_tools));
+        assert!(!crate::daemon::config::tool_allowed(
+            "read_note",
+            &cfg.chat.allowed_tools
+        ));
         cfg.chat.allowed_tools = vec!["read_*".into()];
         let names: Vec<String> = local_tool_specs(&cfg)
             .into_iter()

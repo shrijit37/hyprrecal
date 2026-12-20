@@ -14,8 +14,16 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-use crate::daemon::ports::DaemonDeps;
-use crate::daemon::{config::Config, cron::CronSchedule, curation, insight, ports::SharedStore};
+use crate::daemon::ports::{DaemonDeps, FocusSource};
+use crate::daemon::{
+    config::Config,
+    cron::CronSchedule,
+    curation,
+    focus::{FocusInfo, SkipPhase},
+    insight,
+    ports::SharedStore,
+    records,
+};
 
 /// Tail length for job event reads: bounded in-memory cache size.
 const TAIL_CAP: usize = crate::daemon::ports::EVENT_TAIL_CAP;
@@ -34,6 +42,9 @@ pub struct JobScheduler {
     cfg: Arc<Mutex<Config>>,
     deps: DaemonDeps,
     store: SharedStore,
+    /// The pipeline's live focus handle. LLM jobs evaluate per-phase skip
+    /// rules through it, so a config reload changes their policy too.
+    focus: Arc<dyn FocusSource>,
     handles: Vec<JoinHandle<()>>,
     cancel: Arc<Notify>,
     command_tx: mpsc::Sender<JobCommand>,
@@ -41,13 +52,20 @@ pub struct JobScheduler {
 
 impl JobScheduler {
     /// Compose from config plus the injected daemon dependencies. Job tasks
-    /// never read the environment or the system clock directly.
-    pub fn new(cfg: Config, deps: DaemonDeps, store: SharedStore) -> Result<Self> {
+    /// never read the environment or the system clock directly. `focus` is
+    /// the same handle the capture loop uses, so both see one skip policy.
+    pub fn new(
+        cfg: Config,
+        deps: DaemonDeps,
+        store: SharedStore,
+        focus: Arc<dyn FocusSource>,
+    ) -> Result<Self> {
         let (command_tx, command_rx) = mpsc::channel(8);
         let mut scheduler = Self {
             cfg: Arc::new(Mutex::new(cfg)),
             deps,
             store,
+            focus,
             handles: Vec::new(),
             cancel: Arc::new(Notify::new()),
             command_tx,
@@ -69,6 +87,7 @@ impl JobScheduler {
         let cfg = self.cfg.clone();
         let deps = self.deps.clone();
         let store = self.store.clone();
+        let focus = self.focus.clone();
         self.handles.push(tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -83,8 +102,15 @@ impl JobScheduler {
                                     continue;
                                 }
                                 info!(reason, minutes, "custom summary triggered");
-                                if let Err(e) =
-                                    run_summary_range(&c, &deps, &store, "custom", minutes).await
+                                if let Err(e) = run_summary_range(
+                                    &c,
+                                    &deps,
+                                    &store,
+                                    focus.as_ref(),
+                                    "custom",
+                                    minutes,
+                                )
+                                .await
                                 {
                                     warn!(error = %e, "custom summary job failed");
                                     record_job_error(&deps, &store, "custom_summary", &e).await;
@@ -107,12 +133,14 @@ impl JobScheduler {
             cfg.clone(),
             deps.clone(),
             store.clone(),
+            self.focus.clone(),
         ));
         self.handles.push(spawn_summary_job(
             cancel.clone(),
             cfg.clone(),
             deps.clone(),
             store.clone(),
+            self.focus.clone(),
         ));
         self.handles.push(spawn_memory_job(
             cancel.clone(),
@@ -125,6 +153,7 @@ impl JobScheduler {
             cfg.clone(),
             deps.clone(),
             store.clone(),
+            self.focus.clone(),
         ));
         self.handles
             .push(spawn_retention_job(cancel, cfg, deps, store));
@@ -144,6 +173,7 @@ fn spawn_project_job(
     cfg: Arc<Mutex<Config>>,
     deps: DaemonDeps,
     store: SharedStore,
+    focus: Arc<dyn FocusSource>,
 ) -> JoinHandle<()> {
     // Project inference: rules run without an LLM, AI inference needs one.
     tokio::spawn(async move {
@@ -161,7 +191,7 @@ fn spawn_project_job(
                 _ = tokio::time::sleep(wait) => {
                     let c = cfg.lock().await.clone();
                     if !project_job_active(&c) { continue; }
-                    if let Err(e) = run_project_inference(&c, &deps, &store).await {
+                    if let Err(e) = run_project_inference(&c, &deps, &store, focus.as_ref()).await {
                         warn!(error = %e, "project inference job failed");
                         let _ = store
                             .append_now_json("inference_error", &json!({
@@ -182,6 +212,7 @@ fn spawn_summary_job(
     cfg: Arc<Mutex<Config>>,
     deps: DaemonDeps,
     store: SharedStore,
+    focus: Arc<dyn FocusSource>,
 ) -> JoinHandle<()> {
     // Summary cron sweep: hourly, daily and weekly schedules with custom
     // cron expressions and a fixed UTC offset.
@@ -212,7 +243,9 @@ fn spawn_summary_job(
                             continue;
                         }
                         last_fired.insert(kind, minute_key);
-                        if let Err(e) = run_summary_range(&c, &deps, &store, kind, minutes).await {
+                        if let Err(e) =
+                            run_summary_range(&c, &deps, &store, focus.as_ref(), kind, minutes).await
+                        {
                             warn!(error = %e, kind, "summary job failed");
                             record_job_error(&deps, &store, &format!("{kind}_summary"), &e)
                                 .await;
@@ -261,6 +294,7 @@ fn spawn_description_job(
     cfg: Arc<Mutex<Config>>,
     deps: DaemonDeps,
     store: SharedStore,
+    focus: Arc<dyn FocusSource>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -277,7 +311,9 @@ fn spawn_description_job(
                     if !c.capture_descriptions.enabled || c.llm.endpoint.is_empty() {
                         continue;
                     }
-                    if let Err(e) = run_capture_descriptions(&c, &deps, &store).await {
+                    if let Err(e) =
+                        run_capture_descriptions(&c, &deps, &store, focus.as_ref()).await
+                    {
                         warn!(error = %e, "capture description job failed");
                         record_job_error(&deps, &store, "capture_descriptions", &e).await;
                     }
@@ -569,7 +605,19 @@ fn extract_project_reply(parsed: &Value, raw: &Value) -> Option<(String, f32, St
     Some((name.to_string(), confidence, reason))
 }
 
-async fn run_project_inference(cfg: &Config, deps: &DaemonDeps, store: &SharedStore) -> Result<()> {
+/// Whether a window's rules allow its context to reach an LLM. Capture, OCR
+/// and embedding have separate phases, so a rule can skip only the LLM phase;
+/// every prompt path must consult this before including a run.
+fn llm_allowed(focus: &dyn FocusSource, info: &FocusInfo) -> bool {
+    !focus.evaluate_phase(info, SkipPhase::Llm).skipped
+}
+
+async fn run_project_inference(
+    cfg: &Config,
+    deps: &DaemonDeps,
+    store: &SharedStore,
+    focus: &dyn FocusSource,
+) -> Result<()> {
     let now_ms = deps.clock.now_ms();
     let window_secs = (cfg.project_tracking.inference_interval_secs.max(60) * 3).max(3_600);
     let start_ms = now_ms - (window_secs.min(86_400).min(i64::MAX as u64) as i64) * 1_000;
@@ -604,7 +652,9 @@ async fn run_project_inference(cfg: &Config, deps: &DaemonDeps, store: &SharedSt
     if !(cfg.project_tracking.ai_enabled && !cfg.llm.endpoint.trim().is_empty()) {
         return Ok(());
     }
-    let context = insight::project_prompt_context(&events, start_ms, now_ms);
+    let context = insight::project_prompt_context(&events, start_ms, now_ms, |run| {
+        llm_allowed(focus, &run.focus)
+    });
     if context.trim().is_empty() {
         return Ok(());
     }
@@ -758,6 +808,7 @@ pub async fn run_summary_range(
     cfg: &Config,
     deps: &DaemonDeps,
     store: &SharedStore,
+    focus: &dyn FocusSource,
     period: &str,
     minutes: u32,
 ) -> Result<()> {
@@ -765,7 +816,12 @@ pub async fn run_summary_range(
     let end_ms = deps.clock.now_ms();
     let start_ms = end_ms - i64::from(minutes) * 60_000;
     let events = store.recent_events(TAIL_CAP).await;
-    let runs = insight::summary_runs(&events, start_ms, end_ms, cfg.summaries.max_runs);
+    // Filter before the prompt, the run counts and curation: a run whose rules
+    // disable LLM context must never be summarized or curated.
+    let runs =
+        insight::summary_runs_allowed(&events, start_ms, end_ms, cfg.summaries.max_runs, |run| {
+            llm_allowed(focus, &run.focus)
+        });
     if runs.is_empty() {
         info!(
             period,
@@ -892,14 +948,39 @@ struct CaptionCandidate {
 
 /// Collect the recent changed runs that have OCR text and no caption yet.
 /// Captions may exist in LevelDB events (older runs) or in the shared
-/// `capture_descriptions.json` store (user and AI edits).
+/// `capture_descriptions.json` store (user and AI edits). `allow` receives the
+/// focused window from each run's capture manifest so LLM-phase skip rules are
+/// honored before any OCR text becomes a candidate.
 fn caption_candidates(
     events: &[Value],
     cfg: &Config,
     now_ms: i64,
     existing_descriptions: &std::collections::HashSet<String>,
+    allow: impl Fn(&FocusInfo) -> bool,
 ) -> Vec<CaptionCandidate> {
     let cutoff = now_ms - i64::from(cfg.capture_descriptions.lookback_hours) * 3_600_000;
+    // The manifest carries the focused window of each run. Join it by run id
+    // from the same event tail; a run without a manifest keeps the previous
+    // behavior (it is captioned).
+    let mut focus_by_run: HashMap<&str, FocusInfo> = HashMap::new();
+    for event in events {
+        if event.get("event_type").and_then(Value::as_str) != Some(records::MANIFEST_EVENT) {
+            continue;
+        }
+        let Some(payload) = event.get("payload") else {
+            continue;
+        };
+        let Some(id) = payload.get("run_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(focus) = payload
+            .get("focus")
+            .and_then(|value| serde_json::from_value::<FocusInfo>(value.clone()).ok())
+        else {
+            continue;
+        };
+        focus_by_run.insert(id, focus);
+    }
     let mut text_by_run: std::collections::HashMap<&str, String> = Default::default();
     let mut described: std::collections::HashSet<String> = existing_descriptions.clone();
     let mut runs: Vec<(&str, &str)> = Vec::new();
@@ -957,6 +1038,7 @@ fn caption_candidates(
     runs.into_iter()
         .rev()
         .filter(|(id, _)| !described.contains(*id))
+        .filter(|(id, _)| focus_by_run.get(id).is_none_or(&allow))
         .filter_map(|(id, at)| {
             let text = text_by_run.remove(id)?;
             if text.trim().is_empty() {
@@ -1010,10 +1092,13 @@ async fn run_capture_descriptions(
     cfg: &Config,
     deps: &DaemonDeps,
     store: &SharedStore,
+    focus: &dyn FocusSource,
 ) -> Result<()> {
     let events = store.recent_events(TAIL_CAP).await;
     let existing = deps.descriptions.known_run_ids().await?;
-    let candidates = caption_candidates(&events, cfg, deps.clock.now_ms(), &existing);
+    let candidates = caption_candidates(&events, cfg, deps.clock.now_ms(), &existing, |info| {
+        llm_allowed(focus, info)
+    });
     if candidates.is_empty() {
         return Ok(());
     }
@@ -1144,7 +1229,7 @@ mod tests {
                 vector: Arc::new(DisabledWorkers),
                 llm: Arc::new(DisabledWorkers),
             },
-            focus_override: None,
+            focus: None,
         }
     }
 
@@ -1190,7 +1275,7 @@ mod tests {
                 json!({"run_id": "b", "description": "done"}),
             ),
         ];
-        let candidates = caption_candidates(&events, &cfg, NOW_MS, &Default::default());
+        let candidates = caption_candidates(&events, &cfg, NOW_MS, &Default::default(), |_| true);
         let ids: Vec<_> = candidates.iter().map(|c| c.run_id.as_str()).collect();
         assert_eq!(ids, ["a"]);
         assert_eq!(candidates[0].ocr_text, "hello world");
@@ -1208,7 +1293,7 @@ mod tests {
             event("ocr_result", &now, json!({"run_id": "b", "text": "two"})),
         ];
         // Newest first: b comes before a.
-        let candidates = caption_candidates(&events, &cfg, NOW_MS, &Default::default());
+        let candidates = caption_candidates(&events, &cfg, NOW_MS, &Default::default(), |_| true);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].run_id, "b");
     }
@@ -1233,7 +1318,7 @@ mod tests {
             event("ocr_result", &now, json!({"run_id": "a", "text": "hello"})),
         ];
         let existing = ["a".to_string()].into_iter().collect();
-        assert!(caption_candidates(&events, &cfg, NOW_MS, &existing).is_empty());
+        assert!(caption_candidates(&events, &cfg, NOW_MS, &existing, |_| true).is_empty());
     }
 
     #[tokio::test]
@@ -1294,6 +1379,173 @@ mod tests {
             job_wait(true, Duration::from_secs(3600)),
             Duration::from_secs(3600)
         );
+    }
+
+    /// Focus source backed by the real skip policy, so a test rule can disable
+    /// only the LLM phase for one class exactly like a configured skip rule.
+    struct RuleFocusSource {
+        policy: crate::daemon::focus::SkipPolicy,
+    }
+
+    impl RuleFocusSource {
+        fn with_llm_skip(class_regex: &str) -> Self {
+            let mut cfg = Config::default();
+            cfg.privacy.extra_skip_rules = vec![crate::daemon::config::SkipRule {
+                id: "no-llm".to_string(),
+                class_regex: Some(class_regex.to_string()),
+                skip_llm: true,
+                reason: "llm context disabled".to_string(),
+                ..Default::default()
+            }];
+            Self {
+                policy: crate::daemon::focus::SkipPolicy::from_config(&cfg).unwrap(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FocusSource for RuleFocusSource {
+        async fn current(&self) -> Result<Option<FocusInfo>> {
+            Ok(None)
+        }
+
+        fn evaluate(&self, focus: &FocusInfo) -> Vec<crate::daemon::focus::SkipDecision> {
+            self.policy.evaluate_all(focus, "1970-01-01T00:00:00.000Z")
+        }
+
+        fn evaluate_phase(
+            &self,
+            focus: &FocusInfo,
+            phase: SkipPhase,
+        ) -> crate::daemon::focus::SkipDecision {
+            self.policy
+                .evaluate(focus, phase, "1970-01-01T00:00:00.000Z")
+        }
+    }
+
+    fn manifest_event(run_id: &str, at: &str, class: &str) -> Value {
+        use crate::daemon::diff::{DiffAlgorithm, DiffStats};
+        use crate::daemon::focus::WindowContext;
+        use crate::daemon::records::{CaptureManifest, OriginalImage};
+        event(
+            records::MANIFEST_EVENT,
+            at,
+            serde_json::to_value(CaptureManifest {
+                schema_version: records::MANIFEST_SCHEMA_VERSION,
+                run_id: run_id.to_string(),
+                captured_at: at.to_string(),
+                trigger: "interval".to_string(),
+                focus: FocusInfo {
+                    timestamp: at.to_string(),
+                    class: class.to_string(),
+                    title: format!("{class} title"),
+                    initial_title: format!("{class} title"),
+                    workspace_id: 1,
+                    pid: 1,
+                    ..Default::default()
+                },
+                window: WindowContext::default(),
+                original: OriginalImage {
+                    width: 10,
+                    height: 10,
+                    sha256: "sha".to_string(),
+                    bytes: 1,
+                    stored: false,
+                    path: None,
+                    retention_mode: "cropped_diff".to_string(),
+                },
+                crops: Vec::new(),
+                diff: DiffStats {
+                    algorithm: DiffAlgorithm::AbsDiff,
+                    width: 10,
+                    height: 10,
+                    threshold: 12,
+                    changed_pixels: 10,
+                    changed_ratio: 0.1,
+                    components: 1,
+                    is_idle: false,
+                    regions: Vec::new(),
+                    computed_at: at.to_string(),
+                },
+            })
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn llm_phase_skip_excludes_runs_from_summary_and_project_context() {
+        let now = now_iso();
+        let focus = RuleFocusSource::with_llm_skip("^blocked$");
+        let events = vec![
+            manifest_event("allowed", &now, "dev.zed.Zed"),
+            manifest_event("blocked", &now, "blocked"),
+            event(
+                "ocr_result",
+                &now,
+                json!({"run_id": "allowed", "text": "visible text"}),
+            ),
+            event(
+                "ocr_result",
+                &now,
+                json!({"run_id": "blocked", "text": "private text"}),
+            ),
+        ];
+        let start = NOW_MS - 3_600_000;
+        let end = NOW_MS + 1;
+
+        let runs = insight::summary_runs_allowed(&events, start, end, 10, |run| {
+            llm_allowed(&focus, &run.focus)
+        });
+        let ids: Vec<_> = runs.iter().map(|run| run.run_id.as_str()).collect();
+        assert_eq!(ids, ["allowed"]);
+        let context = insight::summary_prompt_context(&runs, 10_000, true, true);
+        assert_eq!(context.included_run_ids, ["allowed"]);
+        assert!(context.text.contains("visible text"));
+        assert!(!context.text.contains("private text"));
+
+        let project = insight::project_prompt_context(&events, start, end, |run| {
+            llm_allowed(&focus, &run.focus)
+        });
+        assert!(project.contains("dev.zed.Zed"));
+        assert!(!project.contains("blocked"));
+        assert!(!project.contains("private text"));
+    }
+
+    #[test]
+    fn llm_phase_skip_excludes_runs_from_caption_candidates() {
+        let cfg = Config::default();
+        let now = now_iso();
+        let focus = RuleFocusSource::with_llm_skip("^blocked$");
+        let events = vec![
+            manifest_event("allowed", &now, "dev.zed.Zed"),
+            manifest_event("blocked", &now, "blocked"),
+            event(
+                "capture_run",
+                &now,
+                json!({"id": "allowed", "status": "changed"}),
+            ),
+            event(
+                "capture_run",
+                &now,
+                json!({"id": "blocked", "status": "changed"}),
+            ),
+            event(
+                "ocr_result",
+                &now,
+                json!({"run_id": "allowed", "text": "visible"}),
+            ),
+            event(
+                "ocr_result",
+                &now,
+                json!({"run_id": "blocked", "text": "private"}),
+            ),
+        ];
+        let candidates = caption_candidates(&events, &cfg, NOW_MS, &Default::default(), |info| {
+            llm_allowed(&focus, info)
+        });
+        let ids: Vec<_> = candidates.iter().map(|c| c.run_id.as_str()).collect();
+        assert_eq!(ids, ["allowed"]);
+        assert_eq!(candidates[0].ocr_text, "visible");
     }
 
     #[tokio::test]

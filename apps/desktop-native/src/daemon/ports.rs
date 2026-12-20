@@ -50,11 +50,11 @@ pub struct DaemonDeps {
     pub artifacts: std::sync::Arc<dyn ArtifactStore>,
     pub descriptions: std::sync::Arc<dyn DescriptionStore>,
     pub workers: WorkerAdapters,
-    /// Optional replacement for the default Hyprland focus adapter. The
-    /// composition root leaves this `None` in production; tests inject a
-    /// deterministic source (for example a dead socket) without touching the
-    /// process environment.
-    pub focus_override: Option<std::sync::Arc<dyn FocusSource>>,
+    /// Focus source for the capture loop. The composition root supplies the
+    /// Hyprland adapter in production; tests inject a deterministic source
+    /// (for example a dead socket) without touching the process environment.
+    /// Components that never capture (the job scheduler) may leave it `None`.
+    pub focus: Option<std::sync::Arc<dyn FocusSource>>,
 }
 
 /// Outbound inference handles the capture worker and the job scheduler call.
@@ -65,6 +65,23 @@ pub struct WorkerAdapters {
     pub embeddings: std::sync::Arc<dyn EmbeddingClient>,
     pub vector: std::sync::Arc<dyn VectorSink>,
     pub llm: std::sync::Arc<dyn LlmClient>,
+}
+
+/// Read-only scan over the persisted event log, oldest first.
+///
+/// The storage adapter owns the database engine and the key layout. The core
+/// only decides which scanned records matter (event selection, activity
+/// folding, snapshot assembly), so those rules stay independent of LevelDB.
+pub trait EventLogReader: Send + Sync {
+    /// Visit log records in `[from_ms, to_ms]`. `visit` receives the event
+    /// type from the stored key and the stored JSON bytes. It returns `false`
+    /// to stop the scan early.
+    fn scan_log(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        visit: &mut dyn FnMut(&str, &[u8]) -> bool,
+    ) -> Result<()>;
 }
 
 /// Append-only event log. This is the only persistence port for events.
@@ -145,11 +162,36 @@ pub trait FocusSource: Send + Sync {
         focus: &crate::daemon::focus::FocusInfo,
         phase: crate::daemon::focus::SkipPhase,
     ) -> crate::daemon::focus::SkipDecision;
+    /// Extra context for the focused window. The default is empty, so a test
+    /// adapter needs no process inspection.
+    fn window_context(
+        &self,
+        _focus: &crate::daemon::focus::FocusInfo,
+    ) -> crate::daemon::focus::WindowContext {
+        crate::daemon::focus::WindowContext::default()
+    }
+    /// Best-effort process name for one pid.
+    fn process_name(&self, _pid: i64) -> Option<String> {
+        None
+    }
+    /// Wake-up stream for smart capture plus the listener task that feeds it.
+    /// The default has no event source, so capture falls back to the
+    /// heartbeat.
+    fn triggers(&self) -> Option<TriggerStream> {
+        None
+    }
     /// Reload config-derived skip rules. The default is a no-op so a test
     /// adapter can ignore reloads.
     fn reload_config(&self, _cfg: &crate::daemon::config::Config) -> Result<()> {
         Ok(())
     }
+}
+
+/// A compositor event stream that wakes smart capture. The pipeline owns the
+/// task and aborts it on reload or shutdown.
+pub struct TriggerStream {
+    pub receiver: tokio::sync::mpsc::Receiver<()>,
+    pub task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Filesystem persistence for capture crops, full frames, and local vector

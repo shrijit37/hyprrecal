@@ -93,8 +93,10 @@ Build the daemon alone with
 
 ## Data flow
 
-1. Focus inference: `apps/desktop-native/src/daemon/focus.rs` reads `activewindow` from the
-   Hyprland IPC socket. It parses the app class, title, workspace, monitor, pid,
+1. Focus inference: `apps/desktop-native/src/adapters/hyprland.rs` reads
+   `activewindow` from the Hyprland IPC socket. The pure parser and skip policy
+   live in `apps/desktop-native/src/daemon/focus.rs`. The adapter
+   parses the app class, title, workspace, monitor, pid,
    fullscreen state, and geometry (`at`, `size`). It enriches context with the
    process name, browser tab, and terminal child process and working directory.
    If no window is focused, the daemon records an empty focus observation and
@@ -107,7 +109,7 @@ Build the daemon alone with
 3. Capture: `apps/desktop-native/src/daemon/capture.rs` runs the set screenshot command (default
    `grim -t png -`). `capture.mode = "interval"` captures every
    `capture.interval_secs` (default 90 s). `capture.mode = "smart"` listens to
-   Hyprland events through `hypr_events.rs`, enforces
+   Hyprland events through `adapters/hypr_events.rs`, enforces
    `capture.smart_min_interval_secs`, and uses `capture.smart_max_interval_secs`
    as a heartbeat. If `capture.capture_focused_window` is true and the
    compositor reports usable geometry, `grim` gets `-g "x,y wxh"`. If geometry is

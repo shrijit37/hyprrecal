@@ -36,10 +36,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 /// a custom setup can override the default data-dir location on both sides.
 /// The data directory comes from the composition root's resolved paths.
 pub fn socket_path(cfg: &Config, data_dir: &Path) -> PathBuf {
-    cfg.daemon
-        .sock_path
-        .clone()
-        .unwrap_or_else(|| data_dir.join(SOCKET_NAME))
+    crate::daemon::config::resolve_path(cfg.daemon.sock_path.as_deref(), data_dir, SOCKET_NAME)
 }
 
 /// Bind the socket, clearing a stale one from a crashed daemon. Must be called

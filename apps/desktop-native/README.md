@@ -9,9 +9,9 @@ This is the single Rust crate for HyprRecal. It builds two entry points:
   dependencies.
 
 The daemon core is the `src/daemon/` module tree. Port implementations
-(LevelDB, filesystem, HTTP, MCP) are in `src/adapters/`. The GUI backend is in
-`src/backend/`, and NSH pages are in `src/ui/`. The `daemon` module never
-imports `backend` or `ui`.
+(LevelDB, filesystem, HTTP, MCP, Hyprland focus and events) are in
+`src/adapters/`. The GUI backend is in `src/backend/`, and NSH pages are in
+`src/ui/`. The `daemon` module never imports `backend` or `ui`.
 
 ## Run
 

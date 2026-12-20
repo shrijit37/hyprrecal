@@ -1,8 +1,12 @@
 pub mod api;
 pub mod artifacts;
 pub mod descriptions;
+pub mod hypr_events;
+pub mod hyprland;
+pub mod ipc_client;
 pub mod mcp;
 pub mod mcp_server;
+pub mod query;
 pub mod runtime;
 pub mod store;
 pub mod vector;

@@ -12,10 +12,13 @@ use crate::adapters::{
     api::ApiAdapters,
     artifacts::FsArtifacts,
     descriptions::FsDescriptions,
+    query,
     store::{Store, TAIL_CAP},
 };
 use crate::daemon::ports::{DaemonDeps, WorkerAdapters};
-use crate::daemon::{config::Config, ipc, lock::EventLogLock, pipeline, ports::SharedStore, query};
+use crate::daemon::{
+    config::Config, ipc, lock::EventLogLock, pipeline, ports::SharedStore, process,
+};
 
 pub fn init_tracing(cfg: &Config) -> Result<()> {
     let filter =
@@ -136,7 +139,9 @@ pub fn run_with(
                 vector: api.clone(),
                 llm: api.clone(),
             },
-            focus_override: None,
+            focus: Some(Arc::new(
+                crate::adapters::hyprland::FocusInference::new(&cfg, clock.clone())?,
+            )),
         };
         let mut engine = pipeline::Pipeline::new(cfg.clone(), deps, store.clone(), config_tx)?;
         let job_commands = engine.job_commands();
@@ -153,27 +158,36 @@ pub fn run_with(
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
+        // Two-phase loop: only the wait for a capture slot is cancellable.
+        // Once a slot is claimed, the capture runs to completion so a config
+        // reload never drops it mid-flight; a reload that arrives meanwhile
+        // stays queued and applies at the next boundary.
+        let mut reload_requested = false;
         loop {
             tokio::select! {
                 _ = sigterm.recv() => { info!("SIGTERM received"); break; }
                 _ = sigint.recv() => { info!("SIGINT received"); break; }
-                _ = reload_rx.recv() => {
-                    match Config::load(&config_path).and_then(|new_cfg| {
-                        new_cfg.validate()?;
-                        Ok(new_cfg)
-                    }) {
-                        Ok(new_cfg) => match engine.update_config(new_cfg).await {
-                            Ok(()) => info!("config reloaded"),
-                            Err(e) => warn!(error = %e, "config reload failed, keeping previous"),
-                        },
-                        Err(e) => warn!(error = %e, "config reload failed, keeping previous"),
-                    }
+                Some(()) = reload_rx.recv(), if !reload_requested => {
+                    reload_requested = true;
                 }
-                result = engine.tick() => {
-                    if let Err(e) = result {
+                _ = engine.wait_for_slot(), if !reload_requested => {
+                    if let Err(e) = engine.capture_tick().await {
                         error!(error = %e, "capture tick failed");
                         store.append_now_json("daemon_error", &serde_json::json!({"error": e.to_string()})).await?;
                     }
+                }
+            }
+            if reload_requested {
+                reload_requested = false;
+                match Config::load(&config_path).and_then(|new_cfg| {
+                    new_cfg.validate()?;
+                    Ok(new_cfg)
+                }) {
+                    Ok(new_cfg) => match engine.update_config(new_cfg).await {
+                        Ok(()) => info!("config reloaded"),
+                        Err(e) => warn!(error = %e, "config reload failed, keeping previous"),
+                    },
+                    Err(e) => warn!(error = %e, "config reload failed, keeping previous"),
                 }
             }
         }
@@ -184,7 +198,7 @@ pub fn run_with(
         store.append_now_json("daemon_stop", &serde_json::json!({"pid": std::process::id()})).await?;
         store.flush().await?;
         store.close().await?;
-        let _ = std::fs::remove_file(data_dir.join("daemon.pid"));
+        let _ = std::fs::remove_file(process::pid_file(&data_dir));
         Ok(())
     });
     if result.is_ok() {
@@ -204,7 +218,7 @@ struct PidFileGuard {
 impl PidFileGuard {
     fn new(data_dir: PathBuf) -> Self {
         Self {
-            path: data_dir.join("daemon.pid"),
+            path: process::pid_file(&data_dir),
             armed: true,
         }
     }
@@ -223,7 +237,7 @@ impl Drop for PidFileGuard {
 }
 
 fn write_pid_file(data_dir: &Path) -> Result<()> {
-    let path = data_dir.join("daemon.pid");
+    let path = process::pid_file(data_dir);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -249,29 +263,8 @@ pub fn signal_reload(data_dir: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::MetadataExt;
 
-        let pid_path = data_dir.join("daemon.pid");
-        let meta = std::fs::symlink_metadata(&pid_path)
-            .with_context(|| format!("reading {}", pid_path.display()))?;
-        if !meta.file_type().is_file() {
-            bail!("unsafe daemon pid file: not a regular file");
-        }
-        if meta.mode() & 0o022 != 0 {
-            bail!("unsafe daemon pid file: group/world writable");
-        }
-        // SAFETY: geteuid takes no pointers and has no preconditions.
-        if meta.uid() != unsafe { libc::geteuid() } {
-            bail!("unsafe daemon pid file: owned by another user");
-        }
-        let pid: i32 = std::fs::read_to_string(&pid_path)
-            .with_context(|| format!("reading {}", pid_path.display()))?
-            .trim()
-            .parse()
-            .context("invalid daemon pid")?;
-        if pid <= 0 {
-            bail!("invalid daemon pid");
-        }
+        let pid = process::read_private_pid(data_dir)?;
 
         // SAFETY: pidfd_open returns a new fd or -1; no memory is written.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
