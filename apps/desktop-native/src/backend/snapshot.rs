@@ -345,7 +345,12 @@ fn build_dashboard(
             "pid": pid,
             "captureIntervalSecs": config.capture.interval_secs,
             "captureTimeoutMs": config.capture.timeout_ms,
-            "databaseConfigured": config.database.configured_uri().is_some(),
+            // An environment-provided URI still means the database is
+            // configured; use the same precedence as the daemon.
+            "databaseConfigured": config
+                .database
+                .resolved_uri(&crate::adapters::runtime::EnvSecrets)
+                .is_some(),
             "ocrEnabled": config.ocr.enabled,
             "embeddingsEnabled": config.embeddings.enabled,
             "skipRulesEnabled": config.capture.enforce_skip_list,

@@ -80,7 +80,7 @@ fn main() -> Result<()> {
             paths,
             std::sync::Arc::new(hyprrecal_desktop_native::adapters::runtime::SystemClock),
         ),
-        Commands::Check => check(&cfg, &config_path),
+        Commands::Check => check(&cfg, &config_path, resolved_uri.as_deref()),
         Commands::ReloadConfig => reload_config(&config_path),
         Commands::MigrateDb => {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -129,7 +129,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn check(cfg: &Config, path: &std::path::Path) -> Result<()> {
+fn check(cfg: &Config, path: &std::path::Path, resolved_uri: Option<&str>) -> Result<()> {
     cfg.validate()?;
     println!("config: {}", path.display());
     println!("status: ok");
@@ -138,10 +138,7 @@ fn check(cfg: &Config, path: &std::path::Path) -> Result<()> {
     println!("diff algorithm: {}", cfg.diff.algorithm);
     println!("skip builtins: {}", cfg.privacy.use_builtin_skip_rules);
     println!("skip fullscreen: {}", cfg.privacy.skip_fullscreen);
-    println!(
-        "database configured: {}",
-        cfg.database.configured_uri().is_some()
-    );
+    println!("database configured: {}", resolved_uri.is_some());
     println!("ocr enabled: {}", cfg.ocr.enabled);
     println!("embeddings enabled: {}", cfg.embeddings.enabled);
     println!("vector store enabled: {}", cfg.vector_store.enabled);

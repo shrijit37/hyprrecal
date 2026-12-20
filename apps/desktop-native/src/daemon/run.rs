@@ -96,11 +96,9 @@ pub fn run_with(
         // migrations before writes start. Failure is not fatal: the LevelDB
         // log stays the source of truth.
         let secrets: Arc<dyn crate::daemon::ports::SecretSource> = Arc::new(EnvSecrets);
-        let resolved_uri = if cfg.database.uri_env.is_empty() {
-            cfg.database.configured_uri()
-        } else {
-            secrets.get(&cfg.database.uri_env)
-        };
+        // One precedence rule for the whole daemon: env override, then the
+        // configured URI.
+        let resolved_uri = cfg.database.resolved_uri(secrets.as_ref());
         let sink = crate::adapters::api::PostgresSink::new(&cfg, resolved_uri.clone());
         if sink.enabled() {
             match sink.migrate().await {
