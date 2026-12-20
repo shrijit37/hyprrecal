@@ -282,9 +282,7 @@ impl ModelManager {
                                 let message =
                                     format!("{error_text}; rollback failed: {cleanup_error:#}");
                                 inner.failures.insert(id_string.clone(), message.clone());
-                                if !cancelled {
-                                    event_error = Some(message);
-                                }
+                                event_error = Some(message);
                             }
                         }
                     }

@@ -147,8 +147,8 @@ pub fn install_runtime_from_tarball(
         let dest_dir = model_dir(data_dir, entry.id);
         std::fs::create_dir_all(&dest_dir)?;
         let dest = dest_dir.join(crate::daemon::models::RUNTIME_FILE);
-        let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
-        std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
+        let tmp = unique_tmp_path(&dest);
+        write_private_file(&tmp, &bytes)?;
         if let Err(error) = std::fs::rename(&tmp, &dest) {
             let _ = std::fs::remove_file(&tmp);
             return Err(error).with_context(|| format!("installing {}", dest.display()));
@@ -271,13 +271,7 @@ pub fn write_manifest(data_dir: &Path, entry: &ModelEntry, installed_at: &str) -
     // Atomic: write a unique private sibling with owner-only permissions when
     // created, then rename over the manifest. A failed write never leaves the
     // temp file behind.
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-    let tmp = path.with_file_name(format!(
-        ".install.json.tmp-{}-{}",
-        std::process::id(),
-        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp = unique_tmp_path(&path);
     let result = (|| -> Result<()> {
         write_private_file(&tmp, &json)?;
         std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
@@ -287,6 +281,24 @@ pub fn write_manifest(data_dir: &Path, entry: &ModelEntry, installed_at: &str) -
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp_name = format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    );
+    match path.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    }
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {

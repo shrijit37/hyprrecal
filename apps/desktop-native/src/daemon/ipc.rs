@@ -177,7 +177,14 @@ async fn handle_client(
     job_commands: Option<&mpsc::Sender<JobCommand>>,
     model_manager: Option<&Arc<ModelManager>>,
 ) -> Result<()> {
-    let request = read_request(stream).await?;
+    let request = match read_request(stream).await {
+        Ok(request) => request,
+        Err(error) => {
+            let body = json!({ "error": error.to_string() }).to_string();
+            write_response(stream, 400, "Bad Request", &body).await?;
+            return Ok(());
+        }
+    };
     // Split the request line from an optional POST body. The terminator is
     // "\r\n\r\n" from HTTP clients; accept "\n\n" for hand-rolled callers.
     let (head, body) = if let Some(at) = request.find("\r\n\r\n") {
