@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 
 use crate::daemon::config::Config;
-use crate::daemon::ports::{EmbeddingClient, OcrClient, OcrResponse};
+use crate::daemon::ports::{EmbeddingClient, EmbeddingResponse, OcrClient, OcrResponse};
 
 use super::api::ApiAdapters;
 use super::local_embeddings::LocalEmbeddingClient;
@@ -115,7 +115,7 @@ impl EmbeddingClient for RoutingEmbeddingClient {
         }
     }
 
-    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    async fn embed(&self, texts: &[String]) -> Result<EmbeddingResponse> {
         if self.use_local() {
             self.local.embed(texts).await
         } else {

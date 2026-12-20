@@ -957,25 +957,27 @@ async fn collect_ocr_texts(
     for crop in &item.crops {
         report.ocr_attempted += 1;
         let current_model = deps.workers.ocr.model_id();
-        let (response, cached, model_id) =
-            if let Some(entry) = ocr_cache.get(&current_model, &crop.sha256) {
-                report.ocr_cached += 1;
-                (Ok(entry.response.clone()), true, entry.model_id.clone())
-            } else {
-                let bytes = match deps.artifacts.read_crop(&crop.path).await {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        report.ocr_failed += 1;
-                        warn!(run_id = %item.run_id, error = %e, "reading crop failed");
-                        continue;
-                    }
-                };
-                let response = deps.workers.ocr.ocr(&bytes, "eng").await;
-                if let Ok(resp) = &response {
-                    ocr_cache.insert(current_model.clone(), crop.sha256.clone(), resp.clone());
+        let (response, cached) = if let Some(entry) = ocr_cache.get(&current_model, &crop.sha256) {
+            report.ocr_cached += 1;
+            (Ok(entry.response.clone()), true)
+        } else {
+            let bytes = match deps.artifacts.read_crop(&crop.path).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    report.ocr_failed += 1;
+                    warn!(run_id = %item.run_id, error = %e, "reading crop failed");
+                    continue;
                 }
-                (response, false, current_model)
             };
+            let response = deps.workers.ocr.ocr(&bytes, "eng").await;
+            if let Ok(resp) = &response {
+                // The adapter reports the model that actually produced
+                // the text, so a reload during the call cannot mislabel
+                // the cache entry or event.
+                ocr_cache.insert(resp.model_id.clone(), crop.sha256.clone(), resp.clone());
+            }
+            (response, false)
+        };
         match response {
             Ok(resp) => {
                 report.ocr_succeeded += 1;
@@ -989,7 +991,7 @@ async fn collect_ocr_texts(
                             "text": resp.text,
                             "confidence": resp.confidence,
                             "language": resp.language,
-                            "model": model_id,
+                            "model": resp.model_id,
                             "crop_sha256": crop.sha256,
                             "crop_path": crop.path.display().to_string(),
                             "region": crop.region,
@@ -1022,8 +1024,9 @@ async fn embed_and_record(
 ) {
     report.embed_requests = 1;
     match deps.workers.embeddings.embed(texts).await {
-        Ok(vectors) => {
-            for (i, vector) in vectors.into_iter().enumerate() {
+        Ok(response) => {
+            let model_id = response.model_id;
+            for (i, vector) in response.vectors.into_iter().enumerate() {
                 let id = format!("{}:{i}", item.run_id);
                 if !deps.workers.vector.vector_store_enabled() {
                     // Embeddings are only persisted through the vector
@@ -1053,7 +1056,7 @@ async fn embed_and_record(
                                 &json!({
                                     "run_id": item.run_id,
                                     "id": id,
-                                    "model": deps.workers.embeddings.model_id(),
+                                    "model": model_id,
                                     "dimensions": vector.len(),
                                 }),
                             )
@@ -1167,6 +1170,190 @@ fn focus_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::artifacts::FsArtifacts;
+    use crate::adapters::descriptions::FsDescriptions;
+    use crate::adapters::runtime::FixedClock;
+    use crate::adapters::store::Store;
+    use crate::daemon::ports::{EmbeddingResponse, WorkerAdapters};
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    struct TestOcr {
+        current_model: Arc<Mutex<String>>,
+        produced_model: &'static str,
+    }
+
+    #[async_trait]
+    impl crate::daemon::ports::OcrClient for TestOcr {
+        fn ocr_enabled(&self) -> bool {
+            true
+        }
+
+        fn model_id(&self) -> String {
+            self.current_model.lock().unwrap().clone()
+        }
+
+        async fn ocr(&self, _: &[u8], _: &str) -> Result<OcrResponse> {
+            // A reload lands while the crop read/call is in flight: the
+            // producer is the new model, while model_id() before the call
+            // returned the old one.
+            *self.current_model.lock().unwrap() = self.produced_model.to_string();
+            Ok(OcrResponse {
+                model_id: self.produced_model.to_string(),
+                text: "hello".to_string(),
+                confidence: 0.9,
+                language: "en".to_string(),
+            })
+        }
+    }
+
+    struct TestEmbeddings {
+        current_model: Arc<Mutex<String>>,
+        produced_model: &'static str,
+    }
+
+    #[async_trait]
+    impl crate::daemon::ports::EmbeddingClient for TestEmbeddings {
+        fn embeddings_enabled(&self) -> bool {
+            true
+        }
+
+        fn model_id(&self) -> String {
+            self.current_model.lock().unwrap().clone()
+        }
+
+        async fn embed(&self, _: &[String]) -> Result<EmbeddingResponse> {
+            Ok(EmbeddingResponse {
+                model_id: self.produced_model.to_string(),
+                vectors: vec![vec![0.1, 0.2]],
+            })
+        }
+    }
+
+    struct TestVector;
+
+    #[async_trait]
+    impl crate::daemon::ports::VectorSink for TestVector {
+        fn vector_store_enabled(&self) -> bool {
+            true
+        }
+
+        async fn upsert(&self, _: &str, _: &[f32], _: &Value) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct TestLlm;
+
+    #[async_trait]
+    impl crate::daemon::ports::LlmClient for TestLlm {
+        async fn llm(&self, _: Vec<Value>, _: Vec<Value>) -> Result<Value> {
+            anyhow::bail!("disabled")
+        }
+    }
+
+    fn test_deps(
+        dir: &std::path::Path,
+        ocr: Arc<TestOcr>,
+        embeddings: Arc<TestEmbeddings>,
+    ) -> DaemonDeps {
+        DaemonDeps {
+            clock: Arc::new(FixedClock(1_700_000_000_000)),
+            secrets: Arc::new(crate::adapters::runtime::MapSecrets::default()),
+            artifacts: Arc::new(FsArtifacts::new(dir.to_path_buf())),
+            descriptions: Arc::new(FsDescriptions::new(dir)),
+            workers: WorkerAdapters {
+                ocr,
+                embeddings,
+                vector: Arc::new(TestVector),
+                llm: Arc::new(TestLlm),
+            },
+            focus: None,
+        }
+    }
+
+    fn test_item(dir: &std::path::Path) -> WorkItem {
+        let crop_path = dir.join("crop.png");
+        std::fs::write(&crop_path, b"png").unwrap();
+        WorkItem {
+            run_id: "run-1".to_string(),
+            started_at: "2026-01-01T00:00:00.000Z".to_string(),
+            focus: FocusInfo::default(),
+            skips: Vec::new(),
+            crops: vec![CropRecord {
+                region: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+                path: crop_path,
+                sha256: "crop-sha".to_string(),
+                bytes: 3,
+            }],
+            frame_sha256: "frame-sha".to_string(),
+            frame_path: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn ocr_provenance_uses_the_returned_producing_model() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store: SharedStore = Arc::new(Store::open(&dir.path().join("ldb")).unwrap());
+        let current = Arc::new(Mutex::new("old-model".to_string()));
+        let deps = test_deps(
+            dir.path(),
+            Arc::new(TestOcr {
+                current_model: current.clone(),
+                produced_model: "new-model",
+            }),
+            Arc::new(TestEmbeddings {
+                current_model: current.clone(),
+                produced_model: "new-model",
+            }),
+        );
+        let item = test_item(dir.path());
+        let mut cache = OcrCache::default();
+        let mut report = ProcessingReport::default();
+        let texts = collect_ocr_texts(&deps, &store, &item, &mut cache, &mut report).await;
+        assert_eq!(texts, vec!["hello".to_string()]);
+        assert!(cache.get("new-model", "crop-sha").is_some());
+        assert!(cache.get("old-model", "crop-sha").is_none());
+        let events = store.recent_events(10).await;
+        let ocr = events
+            .iter()
+            .find(|event| event["event_type"] == "ocr_result")
+            .expect("ocr_result event");
+        assert_eq!(ocr["payload"]["model"], "new-model");
+    }
+
+    #[tokio::test]
+    async fn embedding_event_uses_the_returned_producing_model() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store: SharedStore = Arc::new(Store::open(&dir.path().join("ldb")).unwrap());
+        let current = Arc::new(Mutex::new("new-model".to_string()));
+        let deps = test_deps(
+            dir.path(),
+            Arc::new(TestOcr {
+                current_model: current.clone(),
+                produced_model: "new-model",
+            }),
+            Arc::new(TestEmbeddings {
+                current_model: current.clone(),
+                produced_model: "old-model",
+            }),
+        );
+        let item = test_item(dir.path());
+        let mut report = ProcessingReport::default();
+        embed_and_record(&deps, &store, &item, &["hello".to_string()], &mut report).await;
+        assert_eq!(report.vectors_succeeded, 1);
+        let events = store.recent_events(10).await;
+        let embedding = events
+            .iter()
+            .find(|event| event["event_type"] == "embedding")
+            .expect("embedding event");
+        assert_eq!(embedding["payload"]["model"], "old-model");
+    }
 
     #[test]
     fn no_focused_window_is_not_unavailable() {
@@ -1204,17 +1391,26 @@ mod tests {
 
     #[test]
     fn ocr_cache_replaces_entries_after_model_change() {
-        let response = |text: &str| OcrResponse {
+        let response = |model: &str, text: &str| OcrResponse {
+            model_id: model.to_string(),
             text: text.to_string(),
             confidence: 0.9,
             language: "en".to_string(),
         };
         let mut cache = OcrCache::default();
-        cache.insert("old-model".to_string(), "sha".to_string(), response("old"));
+        cache.insert(
+            "old-model".to_string(),
+            "sha".to_string(),
+            response("old-model", "old"),
+        );
         assert!(cache.get("old-model", "sha").is_some());
         // A different model must miss and then re-cache over the old entry.
         assert!(cache.get("new-model", "sha").is_none());
-        cache.insert("new-model".to_string(), "sha".to_string(), response("new"));
+        cache.insert(
+            "new-model".to_string(),
+            "sha".to_string(),
+            response("new-model", "new"),
+        );
         let hit = cache.get("new-model", "sha").expect("new model cached");
         assert_eq!(hit.response.text, "new");
         assert!(cache.get("old-model", "sha").is_none());

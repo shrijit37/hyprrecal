@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::daemon::config::Config;
-use crate::daemon::ports::EmbeddingClient;
+use crate::daemon::ports::{EmbeddingClient, EmbeddingResponse};
 use crate::daemon::{models, models::ModelKind};
 
 /// Which config section feeds one readiness check.
@@ -106,12 +106,17 @@ impl LocalModelReadiness {
 
     /// The configured intra-op thread count for the local sessions.
     pub fn threads(&self) -> usize {
+        self.session_key().1
+    }
+
+    /// Model id and thread count from one config snapshot, so a reload cannot
+    /// mix the two values for a single session load.
+    pub fn session_key(&self) -> (String, usize) {
         let cfg = self.cfg();
-        let threads = match self.section {
-            ConfigSection::Ocr => cfg.ocr.threads,
-            ConfigSection::Embeddings => cfg.embeddings.threads,
-        };
-        threads.max(1)
+        match self.section {
+            ConfigSection::Ocr => (cfg.ocr.model_id, cfg.ocr.threads.max(1)),
+            ConfigSection::Embeddings => (cfg.embeddings.model_id, cfg.embeddings.threads.max(1)),
+        }
     }
 
     /// The configured catalog entry, when it exists and matches `kind`.
@@ -174,13 +179,14 @@ impl LocalEmbeddingClient {
 
     /// The config key the current settings imply.
     fn session_key(&self) -> (String, usize) {
-        (self.readiness.model_id(), self.readiness.threads())
+        self.readiness.session_key()
     }
 
-    /// Build the session from installed files. Runs on a blocking thread.
-    async fn load_session(&self) -> Result<Arc<TextEmbedding>> {
+    /// Build the session from installed files for the exact model key.
+    /// Runs on a blocking thread.
+    async fn load_session(&self, model_id: String, threads: usize) -> Result<Arc<TextEmbedding>> {
         let readiness = self.readiness.clone();
-        tokio::task::spawn_blocking(move || build_session(&readiness))
+        tokio::task::spawn_blocking(move || build_session(&readiness, &model_id, threads))
             .await
             .context("embedding model load task panicked")?
     }
@@ -188,14 +194,17 @@ impl LocalEmbeddingClient {
 
 /// Build one fastembed session from files in the model directory. Pure file
 /// reads plus ONNX session creation. No network access anywhere in this path.
-fn build_session(readiness: &LocalModelReadiness) -> Result<Arc<TextEmbedding>> {
-    let Some(entry) = readiness.entry(ModelKind::Embeddings) else {
-        bail!(
-            "configured embedding model '{}' is not in the catalog",
-            readiness.model_id()
-        );
+fn build_session(
+    readiness: &LocalModelReadiness,
+    model_id: &str,
+    threads: usize,
+) -> Result<Arc<TextEmbedding>> {
+    let Some(entry) =
+        crate::daemon::models::entry(model_id).filter(|entry| entry.kind == ModelKind::Embeddings)
+    else {
+        bail!("configured embedding model '{model_id}' is not in the catalog");
     };
-    let dir = readiness.model_dir();
+    let dir = crate::adapters::model_store::model_dir(readiness.data_dir(), model_id);
     let read = |name: &str| -> Result<Vec<u8>> {
         std::fs::read(dir.join(name))
             .with_context(|| format!("reading {name} from {}", dir.display()))
@@ -209,10 +218,10 @@ fn build_session(readiness: &LocalModelReadiness) -> Result<Arc<TextEmbedding>> 
     let user_model = UserDefinedEmbeddingModel::new(read("model.onnx")?, tokenizer_files)
         .with_pooling(pooling_for(entry.id))
         .with_quantization(quantization_for(entry.id));
-    let environment = ort_environment(&readiness.data_dir)?;
+    let environment = ort_environment(readiness.data_dir())?;
     let options = InitOptionsUserDefined::default()
         .with_environment(environment)
-        .with_intra_threads(readiness.threads());
+        .with_intra_threads(threads.max(1));
     let session = TextEmbedding::try_new_from_user_defined(user_model, options)
         .map_err(|e| anyhow::anyhow!("loading embedding model '{}': {e}", entry.id))?;
     Ok(Arc::new(session))
@@ -249,9 +258,13 @@ impl EmbeddingClient for LocalEmbeddingClient {
         self.readiness.model_id()
     }
 
-    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    async fn embed(&self, texts: &[String]) -> Result<EmbeddingResponse> {
+        let key = self.session_key();
         if texts.is_empty() {
-            return Ok(Vec::new());
+            return Ok(EmbeddingResponse {
+                model_id: key.0,
+                vectors: Vec::new(),
+            });
         }
         if !self.readiness.ready(ModelKind::Embeddings) {
             bail!(
@@ -261,7 +274,6 @@ impl EmbeddingClient for LocalEmbeddingClient {
         }
         // Load on first use (or rebuild after a config reload changed the
         // model id or thread count), then take the session for exclusive use.
-        let key = self.session_key();
         let taken = {
             let mut guard = self.session.lock().await;
             if guard
@@ -269,7 +281,7 @@ impl EmbeddingClient for LocalEmbeddingClient {
                 .map(|loaded| loaded.key != key)
                 .unwrap_or(true)
             {
-                let session = self.load_session().await?;
+                let session = self.load_session(key.0.clone(), key.1).await?;
                 *guard = Some(LoadedEmbedding {
                     key: key.clone(),
                     session,
@@ -283,6 +295,7 @@ impl EmbeddingClient for LocalEmbeddingClient {
             key: loaded_key,
             session,
         } = taken;
+        let model_id = loaded_key.0.clone();
         let owned = texts.to_vec();
         let (result, loaded) =
             tokio::task::spawn_blocking(move || match Arc::try_unwrap(session) {
@@ -310,7 +323,10 @@ impl EmbeddingClient for LocalEmbeddingClient {
             .context("embedding task panicked")?;
         // Put the session back for the next call.
         *self.session.lock().await = Some(loaded);
-        result
+        Ok(EmbeddingResponse {
+            model_id,
+            vectors: result?,
+        })
     }
 }
 

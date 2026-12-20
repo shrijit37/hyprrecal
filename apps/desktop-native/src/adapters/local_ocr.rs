@@ -67,26 +67,30 @@ impl LocalOcrClient {
 
     /// The config key the current settings imply.
     fn session_key(&self) -> (String, usize) {
-        (self.readiness.model_id(), self.readiness.threads())
+        self.readiness.session_key()
     }
 
-    async fn load_sessions(&self) -> Result<Arc<OcrSessions>> {
+    async fn load_sessions(&self, model_id: String, threads: usize) -> Result<Arc<OcrSessions>> {
         let readiness = self.readiness.clone();
-        tokio::task::spawn_blocking(move || build_sessions(&readiness))
+        tokio::task::spawn_blocking(move || build_sessions(&readiness, &model_id, threads))
             .await
             .context("OCR model load task panicked")?
     }
 }
 
 /// Build both sessions from installed files. No network access.
-fn build_sessions(readiness: &LocalModelReadiness) -> Result<Arc<OcrSessions>> {
-    if readiness.entry(ModelKind::Ocr).is_none() {
-        bail!(
-            "configured OCR model '{}' is not in the catalog",
-            readiness.model_id()
-        );
+fn build_sessions(
+    readiness: &LocalModelReadiness,
+    model_id: &str,
+    threads: usize,
+) -> Result<Arc<OcrSessions>> {
+    if !matches!(
+        crate::daemon::models::entry(model_id),
+        Some(entry) if entry.kind == ModelKind::Ocr
+    ) {
+        bail!("configured OCR model '{model_id}' is not in the catalog");
     }
-    let dir = readiness.model_dir();
+    let dir = crate::adapters::model_store::model_dir(readiness.data_dir(), model_id);
     let read = |name: &str| -> Result<Vec<u8>> {
         std::fs::read(dir.join(name))
             .with_context(|| format!("reading {name} from {}", dir.display()))
@@ -104,7 +108,7 @@ fn build_sessions(readiness: &LocalModelReadiness) -> Result<Arc<OcrSessions>> {
     }
 
     let environment = crate::adapters::local_embeddings::ort_environment(readiness.data_dir())?;
-    let threads = readiness.threads();
+    let threads = threads.max(1);
     let det = Session::builder(&environment)
         .context("building det session builder")?
         .with_intra_threads(threads)
@@ -329,7 +333,7 @@ impl OcrClient for LocalOcrClient {
                 .map(|loaded| loaded.key != key)
                 .unwrap_or(true)
             {
-                let sessions = self.load_sessions().await?;
+                let sessions = self.load_sessions(key.0.clone(), key.1).await?;
                 *guard = Some(LoadedOcr {
                     key: key.clone(),
                     sessions,
@@ -341,6 +345,7 @@ impl OcrClient for LocalOcrClient {
             key: loaded_key,
             sessions,
         } = taken;
+        let model_id = loaded_key.0.clone();
         let png = png_crop.to_vec();
         let language = language.to_string();
         let (result, loaded) =
@@ -369,6 +374,7 @@ impl OcrClient for LocalOcrClient {
         *self.sessions.lock().await = Some(loaded);
         let (text, confidence) = result?;
         Ok(OcrResponse {
+            model_id,
             text,
             confidence,
             language,

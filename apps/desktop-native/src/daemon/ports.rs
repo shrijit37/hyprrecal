@@ -125,7 +125,8 @@ pub trait EmbeddingClient: Send + Sync {
     fn embeddings_enabled(&self) -> bool;
     /// The model that produced vectors, recorded on `embedding` events.
     fn model_id(&self) -> String;
-    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+    /// Embed texts and report the model id that produced the vectors.
+    async fn embed(&self, texts: &[String]) -> Result<EmbeddingResponse>;
 }
 
 /// Vector-store upsert for one embedding.
@@ -144,9 +145,19 @@ pub trait RunSink: Send + Sync {
 /// OCR result DTO shared by the core and the OCR adapter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrResponse {
+    /// The model id that actually produced this extraction.
+    pub model_id: String,
     pub text: String,
     pub confidence: f32,
     pub language: String,
+}
+
+/// Embedding result DTO shared by the core and the embedding adapter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddingResponse {
+    /// The model id that actually produced these vectors.
+    pub model_id: String,
+    pub vectors: Vec<Vec<f32>>,
 }
 
 /// Focus source plus skip policy (Hyprland today). The capture loop depends

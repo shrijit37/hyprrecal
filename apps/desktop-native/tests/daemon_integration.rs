@@ -39,7 +39,10 @@ fn test_deps(data_dir: &std::path::Path) -> DaemonDeps {
         fn model_id(&self) -> String {
             "disabled".to_string()
         }
-        async fn embed(&self, _: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        async fn embed(
+            &self,
+            _: &[String],
+        ) -> anyhow::Result<hyprrecal_desktop_native::daemon::ports::EmbeddingResponse> {
             anyhow::bail!("disabled")
         }
     }

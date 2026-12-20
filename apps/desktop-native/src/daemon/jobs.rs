@@ -1198,7 +1198,7 @@ mod tests {
             fn model_id(&self) -> String {
                 "disabled".to_string()
             }
-            async fn embed(&self, _: &[String]) -> Result<Vec<Vec<f32>>> {
+            async fn embed(&self, _: &[String]) -> Result<crate::daemon::ports::EmbeddingResponse> {
                 anyhow::bail!("disabled")
             }
         }

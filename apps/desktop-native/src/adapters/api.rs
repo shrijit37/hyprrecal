@@ -18,8 +18,8 @@ use uuid::Uuid;
 use crate::adapters::runtime::SystemClock;
 use crate::daemon::config::Config;
 use crate::daemon::ports::{
-    Clock, EmbeddingClient, LlmClient, OcrClient, OcrResponse, RunSink, SecretSource, SharedStore,
-    VectorSink,
+    Clock, EmbeddingClient, EmbeddingResponse, LlmClient, OcrClient, OcrResponse, RunSink,
+    SecretSource, SharedStore, VectorSink,
 };
 
 /// Hard cap for every HTTP response body. Keeps a hostile endpoint from
@@ -371,6 +371,7 @@ impl ApiAdapters {
             language,
         } = ocr_response_from_body(&body)?;
         Ok(OcrResponse {
+            model_id: cfg.ocr.model.clone(),
             text,
             confidence,
             language,
@@ -400,7 +401,7 @@ impl ApiAdapters {
         Ok(value)
     }
 
-    pub async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    pub async fn embed(&self, texts: &[String]) -> Result<EmbeddingResponse> {
         let cfg = self.cfg();
         if !cfg.embeddings.enabled {
             bail!("embeddings adapter disabled");
@@ -417,7 +418,10 @@ impl ApiAdapters {
                 &payload,
             )
             .await?;
-        parse_embeddings_response(&resp)
+        Ok(EmbeddingResponse {
+            model_id: cfg.embeddings.model.clone(),
+            vectors: parse_embeddings_response(&resp)?,
+        })
     }
 
     pub async fn vector_upsert(&self, id: &str, vector: &[f32], metadata: &Value) -> Result<()> {
@@ -502,7 +506,7 @@ impl EmbeddingClient for ApiAdapters {
         self.cfg().embeddings.model.clone()
     }
 
-    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    async fn embed(&self, texts: &[String]) -> Result<EmbeddingResponse> {
         ApiAdapters::embed(self, texts).await
     }
 }
