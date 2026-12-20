@@ -265,8 +265,9 @@ Important settings:
 - `capture.mode`: `interval` or `smart`.
 - `capture.smart_min_interval_secs` and `capture.smart_max_interval_secs`.
 - `ocr.provider` and `embeddings.provider`: `local` (default) or `http`.
-- `ocr.model_id` and `embeddings.model_id`: the local catalog id or the
-  remote model name. `ocr.threads` and `embeddings.threads` set local
+- `ocr.model_id` and `embeddings.model_id`: the catalog id used by the local
+  provider. For the http provider, set `ocr.model` or `embeddings.model` to
+  the remote model name. `ocr.threads` and `embeddings.threads` set local
   inference threads (default 2).
 - `privacy.retention_mode`: `off`, `hash_only`, `cropped_diff`, `curated`, or
   `full_frame`.

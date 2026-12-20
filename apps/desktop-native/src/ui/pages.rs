@@ -1919,9 +1919,11 @@ fn model_card(state: &AppState, model: &UiModelStatus) -> AnyElement {
         ("Download", download)
     };
     let mut actions = view().flex_row().gap(px(8.0)).items_center();
-    actions = actions.child(primary_button(primary_label, primary_action));
     if installed {
+        // An installed model cannot download again; Delete is the only action.
         actions = actions.child(danger_button("Delete", delete));
+    } else {
+        actions = actions.child(primary_button(primary_label, primary_action));
     }
 
     let mut card = view()

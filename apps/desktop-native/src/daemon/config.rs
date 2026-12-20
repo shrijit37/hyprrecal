@@ -812,18 +812,21 @@ impl Config {
     }
 
     /// Provider and local-model validation for OCR/embeddings. Only used ids
-    /// must exist in the catalog, so an entry can be pre-configured before its
-    /// model is downloaded.
+    /// must exist in the catalog with the section's model kind, so an entry
+    /// can be pre-configured before its model is downloaded.
     fn validate_local_models(&self) -> Result<()> {
-        for (section, provider, model_id, threads) in [
+        use crate::daemon::models::ModelKind;
+        for (section, kind, provider, model_id, threads) in [
             (
                 "ocr",
+                ModelKind::Ocr,
                 self.ocr.provider.as_str(),
                 self.ocr.model_id.as_str(),
                 self.ocr.threads,
             ),
             (
                 "embeddings",
+                ModelKind::Embeddings,
                 self.embeddings.provider.as_str(),
                 self.embeddings.model_id.as_str(),
                 self.embeddings.threads,
@@ -835,8 +838,18 @@ impl Config {
             if threads == 0 {
                 bail!("{section}.threads must be >= 1");
             }
-            if provider == "local" && crate::daemon::models::entry(model_id).is_none() {
-                bail!("{section}.model_id '{model_id}' is not in the model catalog");
+            if provider == "local" {
+                let Some(entry) = crate::daemon::models::entry(model_id) else {
+                    bail!("{section}.model_id '{model_id}' is not in the model catalog");
+                };
+                if entry.kind != kind {
+                    let expected = match kind {
+                        ModelKind::Ocr => "an OCR model",
+                        ModelKind::Embeddings => "an embeddings model",
+                        ModelKind::Runtime => "the runtime",
+                    };
+                    bail!("{section}.model_id '{model_id}' is not {expected}");
+                }
             }
         }
         Ok(())
@@ -1080,5 +1093,25 @@ mod tests {
             Some("postgresql://cfg/db".to_string())
         );
         assert_eq!(db("", "DATABASE_URL").resolved_uri(&secrets), None);
+    }
+
+    #[test]
+    fn local_model_ids_must_match_the_section_kind() {
+        let mut cfg = Config::default();
+        cfg.ocr.provider = "local".to_string();
+        cfg.ocr.model_id = crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ocr.model_id"), "{err}");
+        assert!(err.contains("an OCR model"), "{err}");
+
+        cfg.ocr.model_id = crate::daemon::models::DEFAULT_OCR_MODEL.to_string();
+        cfg.embeddings.provider = "local".to_string();
+        cfg.embeddings.model_id = crate::daemon::models::DEFAULT_OCR_MODEL.to_string();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("embeddings.model_id"), "{err}");
+        assert!(err.contains("an embeddings model"), "{err}");
+
+        cfg.embeddings.model_id = crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string();
+        assert!(cfg.validate().is_ok());
     }
 }
