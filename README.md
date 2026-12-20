@@ -348,10 +348,10 @@ Artifacts go to `dist/`:
   window.
 - OCR and embeddings run fully on this device with the default `local`
   provider. Their HTTP variants, LLM, web search, and MCP stay off until you
-  set their endpoints and enable flags. Model downloads come only from
-  allowlisted HTTPS hosts and are sha256-verified. Network calls are explicit
-  and bounded: timeouts, retries, and payload limits. Capture never waits for
-  network or database work.
+  set their endpoints and enable flags. The daemon downloads models only from
+  allowlisted HTTPS hosts and verifies their sha256 hashes. Network calls are
+  explicit and bounded: timeouts, retries, and payload limits. Capture never
+  waits for network or database work.
 - Web search sends only a bounded query text. It never forwards capture text or
   notes automatically.
 - Secrets are never written to source files, config snapshots, or exports. The
