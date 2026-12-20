@@ -382,10 +382,34 @@ fn parse_request_line(line: &str) -> Result<IpcRequest> {
     }
 }
 
+/// Read `Content-Length` from the complete header block. Parsing only after
+/// the blank-line terminator avoids missing a header split across reads.
+fn parse_content_length(headers: &[u8]) -> Result<Option<usize>> {
+    let text = String::from_utf8_lossy(headers);
+    let mut content_length: Option<usize> = None;
+    for line in text.lines() {
+        let Some((name, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        if content_length.is_some() {
+            bail!("duplicate Content-Length header");
+        }
+        let value = raw_value.trim();
+        content_length = Some(
+            value
+                .parse::<usize>()
+                .with_context(|| format!("invalid Content-Length header: {value}"))?,
+        );
+    }
+    Ok(content_length)
+}
+
 async fn read_request(stream: &mut UnixStream) -> Result<String> {
     let mut reader = BufReader::new(&mut *stream);
     let mut buf = Vec::new();
-    let mut content_length: Option<usize> = None;
     loop {
         let mut chunk = Vec::new();
         let read = tokio::time::timeout(REQUEST_TIMEOUT, reader.read_until(b'\n', &mut chunk))
@@ -398,15 +422,10 @@ async fn read_request(stream: &mut UnixStream) -> Result<String> {
             bail!("IPC request too large");
         }
         buf.extend_from_slice(&chunk);
-        let trimmed = String::from_utf8_lossy(&chunk);
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("content-length:") {
-            content_length = rest.trim().trim_end_matches('\r').parse::<usize>().ok();
-        }
         if buf.ends_with(b"\r\n\r\n") || buf.ends_with(b"\n\n") {
             // POST /models carries a JSON body after the blank line. Read
             // exactly content-length more bytes when a body is declared.
-            let want = content_length.unwrap_or(0);
+            let want = parse_content_length(&buf)?.unwrap_or(0);
             if want > 0 {
                 if want > MAX_REQUEST_BYTES {
                     bail!("IPC request too large");
@@ -522,6 +541,35 @@ mod tests {
         assert_eq!(decoded, raw);
         assert_eq!(decode_query_component("bad%2"), "bad%2");
         assert_eq!(decode_query_component("a+b"), "a b");
+    }
+
+    #[test]
+    fn parses_content_length_from_complete_headers() {
+        let headers = b"POST /models HTTP/1.1\r\nHost: hyprrecal\r\ncontent-length: 12\r\n\r\n";
+        assert_eq!(parse_content_length(headers).unwrap(), Some(12));
+        let none = b"GET /snapshot HTTP/1.1\r\n\r\n";
+        assert_eq!(parse_content_length(none).unwrap(), None);
+        let duplicate = b"POST /models HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n";
+        assert!(parse_content_length(duplicate).is_err());
+        let invalid = b"POST /models HTTP/1.1\r\nContent-Length: nope\r\n\r\n";
+        assert!(parse_content_length(invalid).is_err());
+    }
+
+    #[tokio::test]
+    async fn reads_post_body_after_headers() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        client
+            .write_all(
+                b"POST /models HTTP/1.1\r\nContent-Length: 31\r\n\r\n{\"action\":\"delete\",\"model\":\"x\"}",
+            )
+            .await
+            .unwrap();
+        let raw = read_request(&mut server).await.unwrap();
+        assert!(
+            raw.ends_with("{\"action\":\"delete\",\"model\":\"x\"}"),
+            "{raw}"
+        );
     }
 
     #[tokio::test]

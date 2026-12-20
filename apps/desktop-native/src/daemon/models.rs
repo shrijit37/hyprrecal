@@ -64,6 +64,18 @@ pub struct ResourceInfo {
     pub intelligence: &'static str,
 }
 
+/// The dylib extracted from a runtime release tarball. The tarball itself is
+/// pinned by `ModelFile`; this pins the exact regular-file member inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeDylib {
+    /// Exact archive member path (no leading `/`, no `..` components).
+    pub archive_member: &'static str,
+    /// SHA-256 of the extracted dylib contents.
+    pub sha256: &'static str,
+    /// Extracted dylib size in bytes.
+    pub bytes: u64,
+}
+
 /// One downloadable model.
 #[derive(Debug, Clone)]
 pub struct ModelEntry {
@@ -77,9 +89,12 @@ pub struct ModelEntry {
     pub dimensions: usize,
     /// Language note shown in the UI.
     pub languages: &'static str,
-    /// Sum of `files[].bytes`; the pre-install storage estimate.
+    /// Installed storage estimate: sum of `files[].bytes` for regular models,
+    /// or the extracted dylib size for runtime entries.
     pub disk_bytes: u64,
     pub files: &'static [ModelFile],
+    /// Runtime entries download a `.tgz` and install this extracted member.
+    pub runtime_dylib: Option<RuntimeDylib>,
     pub resources: ResourceInfo,
 }
 
@@ -111,10 +126,16 @@ pub const MODELS: &[ModelEntry] = &[
         files: &[ModelFile {
             name: "onnxruntime-linux-x64-1.31.0.tgz",
             url: "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-1.31.0.tgz",
-            // SHA-256 of the tarball itself (verified by download here).
+            // SHA-256 and size of the downloaded tarball. `disk_bytes` and
+            // `runtime_dylib` pin the extracted library instead.
             sha256: "cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57",
             bytes: 11_408_003,
         }],
+        runtime_dylib: Some(RuntimeDylib {
+            archive_member: "onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0",
+            sha256: "469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e",
+            bytes: 29_345_384,
+        }),
         resources: ResourceInfo {
             ram_bytes: 60 * 1024 * 1024,
             cpu_threads: 0,
@@ -130,14 +151,21 @@ pub const MODELS: &[ModelEntry] = &[
         license: "MIT",
         dimensions: 0,
         languages: "-",
-        disk_bytes: 10_331_104,
+        // Extracted dylib size; the downloaded tarball is 10_331_104 bytes.
+        disk_bytes: 25_266_408,
         files: &[ModelFile {
             name: "onnxruntime-linux-aarch64-1.31.0.tgz",
             url: "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-aarch64-1.31.0.tgz",
-            // SHA-256 of the tarball itself; the dylib is extracted at install.
+            // SHA-256 and size of the downloaded tarball; `runtime_dylib`
+            // pins the extracted library.
             sha256: "c5b8b3cca31f3d643a3b313b8f42e2d0f16a4fcefd02cda343d97bd5306afaab",
             bytes: 10_331_104,
         }],
+        runtime_dylib: Some(RuntimeDylib {
+            archive_member: "onnxruntime-linux-aarch64-1.31.0/lib/libonnxruntime.so.1.31.0",
+            sha256: "595c7f7a6775f5c7b3d567c3ed94c04f722092575abcc092560f5208a54daf99",
+            bytes: 25_266_408,
+        }),
         resources: ResourceInfo {
             ram_bytes: 60 * 1024 * 1024,
             cpu_threads: 0,
@@ -174,6 +202,7 @@ pub const MODELS: &[ModelEntry] = &[
                 bytes: 190,
             },
         ],
+        runtime_dylib: None,
         resources: ResourceInfo {
             ram_bytes: 250 * 1024 * 1024,
             cpu_threads: 2,
@@ -222,6 +251,7 @@ pub const MODELS: &[ModelEntry] = &[
                 bytes: 366,
             },
         ],
+        runtime_dylib: None,
         resources: ResourceInfo {
             ram_bytes: 350 * 1024 * 1024,
             cpu_threads: 2,
@@ -270,6 +300,7 @@ pub const MODELS: &[ModelEntry] = &[
                 bytes: 1_242,
             },
         ],
+        runtime_dylib: None,
         resources: ResourceInfo {
             ram_bytes: 120 * 1024 * 1024,
             cpu_threads: 2,
@@ -318,6 +349,7 @@ pub const MODELS: &[ModelEntry] = &[
                 bytes: 496,
             },
         ],
+        runtime_dylib: None,
         resources: ResourceInfo {
             ram_bytes: 600 * 1024 * 1024,
             cpu_threads: 2,
@@ -412,9 +444,31 @@ mod tests {
                 // The runtime downloads a release tarball that is deleted
                 // after the dylib is extracted. The card shows the installed
                 // dylib size, so the download total intentionally differs.
-                assert!(model.disk_bytes > 0, "{}", model.id);
-                assert!(total > 0, "{}", model.id);
+                assert_eq!(model.files.len(), 1, "{}", model.id);
+                let artifact = model
+                    .runtime_dylib
+                    .unwrap_or_else(|| panic!("{}: missing extracted dylib", model.id));
+                assert_eq!(model.disk_bytes, artifact.bytes, "{}", model.id);
+                assert_eq!(total, model.files[0].bytes, "{}", model.id);
+                assert!(artifact.bytes > 0, "{}", model.id);
+                assert!(is_sha256(artifact.sha256), "{}", model.id);
+                assert_ne!(
+                    artifact.sha256, model.files[0].sha256,
+                    "{}: tarball and dylib hashes must be pinned separately",
+                    model.id
+                );
+                let member = std::path::Path::new(artifact.archive_member);
+                assert!(member.is_relative(), "{}", model.id);
+                assert!(
+                    member
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                    "{}: unsafe archive member {}",
+                    model.id,
+                    artifact.archive_member
+                );
             } else {
+                assert!(model.runtime_dylib.is_none(), "{}", model.id);
                 assert_eq!(total, model.disk_bytes, "{}", model.id);
             }
             for file in model.files {

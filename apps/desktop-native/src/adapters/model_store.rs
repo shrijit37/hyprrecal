@@ -34,70 +34,132 @@ pub fn staging_dir(data_dir: &Path, id: &str) -> PathBuf {
 /// Path of the ONNX Runtime shared library once installed.
 pub fn runtime_dylib_path(data_dir: &Path) -> Option<PathBuf> {
     let entry = crate::daemon::models::runtime_entry()?;
+    let artifact = entry.runtime_dylib?;
     let path = model_dir(data_dir, entry.id).join(crate::daemon::models::RUNTIME_FILE);
-    path.is_file().then_some(path)
+    let meta = std::fs::metadata(&path).ok()?;
+    (meta.is_file() && meta.len() == artifact.bytes).then_some(path)
+}
+
+/// Reject absolute paths, `..` components, and empty paths in archive
+/// members before any entry type or name check.
+fn validate_archive_member_path(path: &Path) -> Result<()> {
+    use std::path::Component;
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("unsafe path in runtime tarball: {}", path.display());
+            }
+        }
+    }
+    if !has_normal {
+        bail!("empty path in runtime tarball");
+    }
+    Ok(())
 }
 
 /// Extract the ONNX Runtime dylib from a downloaded release tarball into the
-/// model install directory. Runtime entries download a `.tgz`; every other
-/// kind installs its files as-is.
+/// model install directory. Only the catalog's pinned regular-file member is
+/// accepted, under its exact archive path, and its own size and SHA-256 are
+/// verified before it is installed. Symlinks in the release layout are never
+/// extracted; hard links and other special entries are rejected.
 pub fn install_runtime_from_tarball(
     data_dir: &Path,
     entry: &ModelEntry,
     staging: &Path,
 ) -> Result<()> {
     use std::io::Read;
-    let tarball_name = entry.files.first().map(|f| f.name).unwrap_or_default();
-    let tarball_path = staging.join(tarball_name);
-    let file = std::fs::File::open(&tarball_path)
+    let artifact = entry
+        .runtime_dylib
+        .context("runtime entry has no pinned dylib metadata")?;
+    let file = entry
+        .files
+        .first()
+        .context("runtime entry has no tarball file")?;
+    let tarball_path = staging.join(file.name);
+    let handle = std::fs::File::open(&tarball_path)
         .with_context(|| format!("opening {}", tarball_path.display()))?;
-    let gz = flate2::read::GzDecoder::new(file);
+    let gz = flate2::read::GzDecoder::new(handle);
     let mut archive = tar::Archive::new(gz);
-    let dylib_name = crate::daemon::models::RUNTIME_FILE;
-    let mut installed = false;
+    let expected_member = Path::new(artifact.archive_member);
+    validate_archive_member_path(expected_member)?;
     for file_entry in archive
         .entries()
         .with_context(|| "reading tarball entries")?
     {
         let mut file_entry = file_entry.with_context(|| "reading tarball entry")?;
-        // Symlinks in the release layout (libonnxruntime.so ->
-        // libonnxruntime.so.1.31.0) read as empty; only take real files.
-        if file_entry.header().entry_type().is_symlink() {
-            continue;
-        }
-        let name = file_entry
+        let path = file_entry
             .path()
             .with_context(|| "reading tarball entry path")?
-            .to_string_lossy()
-            .to_string();
-        let base = name.rsplit('/').next().unwrap_or(&name).to_string();
-        // Match the versioned runtime dylib inside the release layout:
-        // lib/libonnxruntime.so.1.31.0 (Linux), libonnxruntime.1.dylib
-        // (macOS), onnxruntime.dll (Windows). The unversioned name is a
-        // symlink and was skipped above.
-        let matches = base.starts_with("libonnxruntime.so.")
-            || (base.starts_with("libonnxruntime.") && base.ends_with(".dylib"))
-            || base.starts_with("onnxruntime.dll");
-        if !matches || file_entry.header().entry_type().is_dir() {
+            .into_owned();
+        validate_archive_member_path(&path)?;
+        let entry_type = file_entry.header().entry_type();
+        if entry_type.is_symlink() {
+            // The official release layout links libonnxruntime.so to the
+            // versioned file; never follow or extract links.
             continue;
         }
-        let mut bytes = Vec::new();
+        if entry_type.is_dir() {
+            continue;
+        }
+        if !entry_type.is_file() {
+            bail!(
+                "unsupported entry type in runtime tarball: {}",
+                path.display()
+            );
+        }
+        if path != expected_member {
+            continue;
+        }
+        let size = file_entry.header().size()?;
+        if size != artifact.bytes {
+            bail!(
+                "runtime dylib member {} is {size} bytes, expected {}",
+                path.display(),
+                artifact.bytes
+            );
+        }
+        let mut bytes = Vec::with_capacity(artifact.bytes as usize);
         file_entry
             .read_to_end(&mut bytes)
-            .with_context(|| format!("reading {name} from tarball"))?;
-        if bytes.is_empty() {
-            continue;
+            .with_context(|| format!("reading {} from tarball", path.display()))?;
+        if bytes.len() as u64 != artifact.bytes {
+            bail!(
+                "runtime dylib member {} read {} bytes, expected {}",
+                path.display(),
+                bytes.len(),
+                artifact.bytes
+            );
         }
-        let dest = model_dir(data_dir, entry.id);
-        std::fs::create_dir_all(&dest)?;
-        std::fs::write(dest.join(dylib_name), &bytes)?;
-        installed = true;
-        break;
+        let digest = {
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            hex_digest(&hasher.finalize())
+        };
+        if digest != artifact.sha256 {
+            bail!(
+                "runtime dylib member {} sha256 mismatch (got {digest})",
+                path.display()
+            );
+        }
+        let dest_dir = model_dir(data_dir, entry.id);
+        std::fs::create_dir_all(&dest_dir)?;
+        let dest = dest_dir.join(crate::daemon::models::RUNTIME_FILE);
+        let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
+        if let Err(error) = std::fs::rename(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error).with_context(|| format!("installing {}", dest.display()));
+        }
+        return Ok(());
     }
-    if !installed {
-        bail!("runtime dylib not found inside {tarball_name}");
-    }
-    Ok(())
+    bail!(
+        "runtime dylib member '{}' not found in {}",
+        artifact.archive_member,
+        file.name
+    );
 }
 
 /// Installed-model manifest written after every file verified.
@@ -113,16 +175,6 @@ pub struct ManifestFile {
     pub name: String,
     pub sha256: String,
     pub bytes: u64,
-}
-
-/// A catalog id is a safe single path segment.
-fn safe_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id != ".staging"
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Measure the real on-disk size of one installed model (its directory only).
@@ -185,7 +237,12 @@ pub fn is_installed(data_dir: &Path, entry: &ModelEntry) -> bool {
         return false;
     }
     if entry.kind == crate::daemon::models::ModelKind::Runtime {
-        return dir.join(crate::daemon::models::RUNTIME_FILE).is_file();
+        let Some(artifact) = entry.runtime_dylib else {
+            return false;
+        };
+        return std::fs::metadata(dir.join(crate::daemon::models::RUNTIME_FILE))
+            .map(|meta| meta.is_file() && meta.len() == artifact.bytes)
+            .unwrap_or(false);
     }
     entry.files.iter().all(|file| {
         std::fs::metadata(dir.join(file.name))
@@ -211,11 +268,43 @@ pub fn write_manifest(data_dir: &Path, entry: &ModelEntry, installed_at: &str) -
     };
     let path = model_dir(data_dir, entry.id).join("install.json");
     let json = serde_json::to_vec_pretty(&manifest)?;
-    // Atomic: write beside the target then rename over it.
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    // Atomic: write a unique private sibling with owner-only permissions when
+    // created, then rename over the manifest. A failed write never leaves the
+    // temp file behind.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_file_name(format!(
+        ".install.json.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> Result<()> {
+        write_private_file(&tmp, &json)?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("writing {}", path.display()))?;
+    file.flush()
+        .with_context(|| format!("flushing {}", path.display()))
 }
 
 /// Read the install manifest, if present.
@@ -225,10 +314,10 @@ pub fn read_manifest(data_dir: &Path, id: &str) -> Option<InstallManifest> {
     serde_json::from_slice(&raw).ok()
 }
 
-/// Remove one installed model and its staging directory. Catalog entries and
-/// safe ids only; returns whether anything was removed.
+/// Remove one installed model and its staging directory. Catalog entries
+/// only; returns whether anything was removed.
 pub fn remove_model(data_dir: &Path, id: &str) -> Result<bool> {
-    if crate::daemon::models::entry(id).is_none() && !safe_id(id) {
+    if crate::daemon::models::entry(id).is_none() {
         bail!("unknown model id");
     }
     let dir = model_dir(data_dir, id);
@@ -262,9 +351,7 @@ pub fn reset_staging(data_dir: &Path, id: &str) -> Result<PathBuf> {
 /// Remove one model's staging directory, if present. Failed and cancelled
 /// downloads call this so partial bytes do not linger on disk.
 pub fn remove_staging(data_dir: &Path, id: &str) -> Result<()> {
-    // Same rule as remove_model: catalog ids are allowed (they can contain
-    // dots), anything else must be a safe single path segment.
-    if crate::daemon::models::entry(id).is_none() && !safe_id(id) {
+    if crate::daemon::models::entry(id).is_none() {
         bail!("unknown model id");
     }
     let staging = staging_dir(data_dir, id);
@@ -315,6 +402,13 @@ mod tests {
         assert_eq!(manifest.id, entry.id);
         assert_eq!(manifest.files.len(), entry.files.len());
         assert!(read_manifest(dir.path(), "never-installed").is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = model_dir(dir.path(), entry.id).join("install.json");
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]
@@ -323,8 +417,8 @@ mod tests {
         std::fs::create_dir_all(models_dir(dir.path())).unwrap();
         // Unknown id with an unsafe name.
         assert!(remove_model(dir.path(), "../escape").is_err());
-        // Unknown but safe id: nothing to remove, still fine.
-        assert!(remove_model(dir.path(), "unknown-model").is_ok());
+        // Unknown but otherwise safe id is still not a catalog model.
+        assert!(remove_model(dir.path(), "unknown-model").is_err());
         // The models root itself must never be removed.
         assert!(remove_model(dir.path(), "").is_err());
     }
@@ -349,6 +443,7 @@ mod tests {
         // Removing an absent staging dir is a no-op.
         remove_staging(dir.path(), "bge-small-en-v1.5").unwrap();
         assert!(remove_staging(dir.path(), "../escape").is_err());
+        assert!(remove_staging(dir.path(), "unknown-model").is_err());
     }
 
     #[test]
@@ -361,5 +456,108 @@ mod tests {
         assert!(verify_file(&path, good, 5).is_ok());
         assert!(verify_file(&path, good, 4).is_err());
         assert!(verify_file(&path, &"0".repeat(64), 5).is_err());
+    }
+
+    fn test_runtime_entry(archive_member: &'static str, dylib: &[u8]) -> ModelEntry {
+        let mut hasher = Sha256::new();
+        hasher.update(dylib);
+        let sha: &'static str = Box::leak(hex_digest(&hasher.finalize()).into_boxed_str());
+        ModelEntry {
+            id: "test-runtime",
+            kind: crate::daemon::models::ModelKind::Runtime,
+            name: "Test runtime",
+            license: "MIT",
+            dimensions: 0,
+            languages: "-",
+            disk_bytes: dylib.len() as u64,
+            files: Box::leak(
+                vec![crate::daemon::models::ModelFile {
+                    name: "runtime.tgz",
+                    url: "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/test.tgz",
+                    sha256: sha,
+                    bytes: 1,
+                }]
+                .into_boxed_slice(),
+            ),
+            runtime_dylib: Some(crate::daemon::models::RuntimeDylib {
+                archive_member,
+                sha256: sha,
+                bytes: dylib.len() as u64,
+            }),
+            resources: crate::daemon::models::ResourceInfo {
+                ram_bytes: 0,
+                cpu_threads: 0,
+                gpu_note: "CPU",
+                intelligence: "Inference engine",
+            },
+        }
+    }
+
+    fn write_tgz(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let file = std::fs::File::create(path).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for (name, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, *name, *data).unwrap();
+        }
+        builder.finish().unwrap();
+        let mut encoder = builder.into_inner().unwrap();
+        encoder.flush().unwrap();
+        encoder.finish().unwrap();
+    }
+
+    #[test]
+    fn archive_paths_reject_traversal_and_absolute_paths() {
+        assert!(validate_archive_member_path(Path::new("../evil")).is_err());
+        assert!(validate_archive_member_path(Path::new("a/../../b")).is_err());
+        assert!(validate_archive_member_path(Path::new("/lib/libonnxruntime.so")).is_err());
+        assert!(validate_archive_member_path(Path::new("")).is_err());
+        assert!(
+            validate_archive_member_path(Path::new("dist/lib/libonnxruntime.so.1.31.0")).is_ok()
+        );
+    }
+
+    #[test]
+    fn runtime_tarball_extracts_only_the_pinned_member_and_hash() {
+        let dir = tmp_dir();
+        let bytes = b"pinned runtime dylib bytes";
+        let member = "dist/lib/libonnxruntime.so.1.31.0";
+        let entry = test_runtime_entry(member, bytes);
+        let staging = reset_staging(dir.path(), entry.id).unwrap();
+        write_tgz(
+            &staging.join("runtime.tgz"),
+            &[
+                ("dist/lib/libonnxruntime.so", b"link target"),
+                (member, bytes),
+            ],
+        );
+        install_runtime_from_tarball(dir.path(), &entry, &staging).unwrap();
+        let installed = model_dir(dir.path(), entry.id).join(crate::daemon::models::RUNTIME_FILE);
+        assert_eq!(std::fs::read(&installed).unwrap(), bytes);
+
+        // A member with the right path but wrong bytes fails the pinned hash.
+        let dir = tmp_dir();
+        let staging = reset_staging(dir.path(), entry.id).unwrap();
+        write_tgz(
+            &staging.join("runtime.tgz"),
+            &[(member, b"tampered runtime bytes!!")],
+        );
+        assert!(install_runtime_from_tarball(dir.path(), &entry, &staging).is_err());
+        assert!(!model_dir(dir.path(), entry.id).exists());
+
+        // A matching basename under another path is not accepted.
+        let dir = tmp_dir();
+        let staging = reset_staging(dir.path(), entry.id).unwrap();
+        write_tgz(
+            &staging.join("runtime.tgz"),
+            &[("other/lib/libonnxruntime.so.1.31.0", bytes)],
+        );
+        assert!(install_runtime_from_tarball(dir.path(), &entry, &staging).is_err());
+        assert!(!model_dir(dir.path(), entry.id).exists());
     }
 }

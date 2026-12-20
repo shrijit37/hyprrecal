@@ -172,10 +172,12 @@ impl ModelManager {
                 let installed = model_store::is_installed(&data_dir, entry);
                 let (state, progress) = if Some(entry.id) == active_id.as_deref() {
                     (DownloadState::Downloading, active_progress.unwrap_or(0.0))
+                } else if failures.contains_key(entry.id) {
+                    // A failed or cancelled rollback must never read as
+                    // installed, even if stale files survived cleanup.
+                    (DownloadState::Failed, 0.0)
                 } else if installed {
                     (DownloadState::Installed, 100.0)
-                } else if failures.contains_key(entry.id) {
-                    (DownloadState::Failed, 0.0)
                 } else {
                     (DownloadState::NotInstalled, 0.0)
                 };
@@ -247,43 +249,52 @@ impl ModelManager {
         tokio::spawn(async move {
             let result = manager.run_download(&id_string, token).await;
             if let Err(error) = result {
-                warn!(model = %id_string, error = %format!("{error:#}"), "model download failed");
+                let error_text = format!("{error:#}");
+                warn!(model = %id_string, error = %error_text, "model download failed");
                 // Record the failure only while this worker still owns the
                 // active slot (same id and generation token). A cancelled or
                 // superseded worker must not clear a newer download's state
                 // or duplicate its events.
-                let record_failure = {
+                let mut event_error: Option<String> = None;
+                {
                     let mut inner = manager.inner.lock().await;
-                    let cancelled = inner.active_cancelled(&id_string, token);
                     let owns = inner.owns_active(&id_string, token);
+                    let cancelled = inner.active_cancelled(&id_string, token);
                     if owns {
+                        // Remove both partial staging and any files an
+                        // interrupted install left behind while the slot is
+                        // still held, so a retry cannot race cleanup.
+                        let cleanup = model_store::remove_model(&inner.data_dir, &id_string);
                         inner.active = None;
-                        // Remove partial bytes while the slot is still held
-                        // so a new download of the same id cannot create
-                        // staging underneath this cleanup.
-                        if let Err(cleanup) =
-                            model_store::remove_staging(&inner.data_dir, &id_string)
-                        {
-                            warn!(
-                                model = %id_string,
-                                error = %cleanup,
-                                "removing partial download failed"
-                            );
-                        }
-                        if !cancelled {
-                            inner
-                                .failures
-                                .insert(id_string.clone(), format!("{error:#}"));
+                        match cleanup {
+                            Ok(_) => {
+                                if !cancelled {
+                                    inner.failures.insert(id_string.clone(), error_text.clone());
+                                    event_error = Some(error_text);
+                                }
+                            }
+                            Err(cleanup_error) => {
+                                warn!(
+                                    model = %id_string,
+                                    error = %cleanup_error,
+                                    "rolling back failed download failed"
+                                );
+                                let message =
+                                    format!("{error_text}; rollback failed: {cleanup_error:#}");
+                                inner.failures.insert(id_string.clone(), message.clone());
+                                if !cancelled {
+                                    event_error = Some(message);
+                                }
+                            }
                         }
                     }
-                    owns && !cancelled
-                };
-                if record_failure {
+                }
+                if let Some(message) = event_error {
                     manager
                         .record_event(
                             "model_download_failed",
                             &id_string,
-                            json!({ "model": id_string, "error": error.to_string() }),
+                            json!({ "model": id_string, "error": message }),
                         )
                         .await;
                     manager.persist_state_current().await;
@@ -366,72 +377,77 @@ impl ModelManager {
             self.add_progress(id, token, file.bytes).await;
         }
 
-        // Re-check after the last file: a cancel may have landed while the
-        // final bytes were verified. Never install what the user cancelled.
-        if !self.is_active(id, token).await {
-            bail!("download cancelled");
+        // Every file is verified in staging. Re-check ownership, cancellation,
+        // install, and manifest under one manager lock: cancel() takes the
+        // same lock, so it either wins before install starts (no files are
+        // installed) or sees no active download (install already completed).
+        let installed = self.install_verified(id, token, entry, &staging).await?;
+        if !installed {
+            return Ok(());
         }
-
-        // Every file verified in staging: move them into the install dir.
-        let install_dir = model_store::model_dir(&data_dir, id);
-        std::fs::create_dir_all(&install_dir)?;
-        if entry.kind == models::ModelKind::Runtime {
-            // The runtime downloads as a release tarball; extract the dylib.
-            model_store::install_runtime_from_tarball(&data_dir, entry, &staging)?;
-        } else {
-            for file in entry.files {
-                let from = staging.join(file.name);
-                let to = install_dir.join(file.name);
-                tokio::fs::rename(&from, &to)
-                    .await
-                    .with_context(|| format!("installing {}", file.name))?;
-            }
-        }
-        model_store::write_manifest(&data_dir, entry, &self.clock.now_iso())?;
-        std::fs::remove_dir_all(&staging).ok();
-
-        // Finish only while this worker still owns the active slot. A cancel
-        // during the install step already recorded its own outcome, so a
-        // `completed` milestone after it would contradict `failed`.
-        let finish = self.finish_active(id, token).await;
-        match finish {
-            Some(false) => {
-                info!(model = %id, "model installed");
-                self.record_event(
-                    "model_download_completed",
-                    id,
-                    json!({ "model": id, "bytes": entry.disk_bytes }),
-                )
-                .await;
-                self.persist_state_current().await;
-            }
-            // Cancel already recorded the failed outcome and rolled back.
-            Some(true) => {}
-            None => {
-                warn!(model = %id, "model installed without owning the active slot");
-            }
-        }
+        info!(model = %id, "model installed");
+        self.record_event(
+            "model_download_completed",
+            id,
+            json!({ "model": id, "bytes": entry.disk_bytes }),
+        )
+        .await;
+        self.persist_state_current().await;
         Ok(())
     }
 
-    /// Release the active slot if this worker owns it. Returns
-    /// `Some(cancelled)` when it did. A cancelled worker rolls back files
-    /// installed during the cancel race before releasing the slot, so a new
-    /// download cannot start in the directory being removed.
-    async fn finish_active(&self, id: &str, token: u64) -> Option<bool> {
+    /// Commit verified staging files into the install directory while
+    /// holding the manager lock. Returns `true` only when this worker
+    /// installed the model and released its slot; returns `false` for a
+    /// pre-install cancellation. An install error leaves the active slot
+    /// owned so the caller's failure handler rolls back and reports it.
+    async fn install_verified(
+        &self,
+        id: &str,
+        token: u64,
+        entry: &models::ModelEntry,
+        staging: &std::path::Path,
+    ) -> Result<bool> {
         let mut inner = self.inner.lock().await;
         if !inner.owns_active(id, token) {
-            return None;
+            return Ok(false);
         }
-        let cancelled = inner.active_cancelled(id, token);
-        if cancelled {
-            warn!(model = %id, "cancelled during install; rolling back");
-            if let Err(cleanup) = model_store::remove_model(&inner.data_dir, id) {
-                warn!(model = %id, error = %cleanup, "rollback after cancel failed");
+        if inner.active_cancelled(id, token) {
+            if let Err(cleanup) = model_store::remove_staging(&inner.data_dir, id) {
+                warn!(model = %id, error = %cleanup, "removing cancelled staging failed");
             }
+            inner.active = None;
+            return Ok(false);
         }
-        inner.active = None;
-        Some(cancelled)
+        let install_dir = model_store::model_dir(&inner.data_dir, id);
+        let result = (|| -> Result<()> {
+            std::fs::create_dir_all(&install_dir)
+                .with_context(|| format!("creating {}", install_dir.display()))?;
+            if entry.kind == ModelKind::Runtime {
+                // The runtime downloads as a release tarball; extract only
+                // the pinned regular-file dylib member.
+                model_store::install_runtime_from_tarball(&inner.data_dir, entry, staging)?;
+            } else {
+                for file in entry.files {
+                    let from = staging.join(file.name);
+                    let to = install_dir.join(file.name);
+                    std::fs::rename(&from, &to)
+                        .with_context(|| format!("installing {}", file.name))?;
+                }
+            }
+            model_store::write_manifest(&inner.data_dir, entry, &self.clock.now_iso())?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                if let Err(cleanup) = std::fs::remove_dir_all(staging) {
+                    warn!(model = %id, error = %cleanup, "removing staging after install failed");
+                }
+                inner.active = None;
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether this exact worker (id + token) still owns the slot and has
@@ -714,32 +730,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_during_install_rolls_back_installed_files() {
+    async fn cancel_before_commit_does_not_install_and_releases_slot() {
         let dir = tempfile::TempDir::new().unwrap();
         let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
         let store: SharedStore =
             Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
         let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
-        // Pretend install finished and then a cancel arrived before finish.
-        let install_dir = model_store::model_dir(dir.path(), "bge-small-en-v1.5");
-        std::fs::create_dir_all(&install_dir).unwrap();
-        std::fs::write(install_dir.join("model.onnx"), b"bytes").unwrap();
+        let id = models::DEFAULT_EMBEDDING_MODEL;
+        let entry = models::entry(id).unwrap();
+        let staging = model_store::reset_staging(dir.path(), id).unwrap();
+        std::fs::write(staging.join("model.onnx"), b"partial").unwrap();
         {
             let mut inner = manager.inner.lock().await;
             inner.generation = 1;
             inner.active = Some(ActiveDownload {
-                id: "bge-small-en-v1.5".to_string(),
+                id: id.to_string(),
                 token: 1,
                 bytes_done: 0,
                 bytes_total: 100,
                 cancelled: true,
             });
         }
-        assert_eq!(
-            manager.finish_active("bge-small-en-v1.5", 1).await,
-            Some(true)
+        assert!(
+            !manager
+                .install_verified(id, 1, entry, &staging)
+                .await
+                .unwrap()
         );
-        assert!(!install_dir.exists());
+        assert!(!model_store::model_dir(dir.path(), id).exists());
+        assert!(!staging.exists());
         assert!(!manager.is_downloading().await);
+    }
+
+    #[tokio::test]
+    async fn stale_failure_marker_wins_over_stale_installed_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        let id = models::DEFAULT_EMBEDDING_MODEL;
+        let entry = models::entry(id).unwrap();
+        let install_dir = model_store::model_dir(dir.path(), id);
+        std::fs::create_dir_all(&install_dir).unwrap();
+        model_store::write_manifest(dir.path(), entry, "2026-01-01T00:00:00Z").unwrap();
+        manager
+            .inner
+            .lock()
+            .await
+            .failures
+            .insert(id.to_string(), "rollback failed".to_string());
+        let status = manager.status().await;
+        let model = status.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(model.state, DownloadState::Failed);
     }
 }

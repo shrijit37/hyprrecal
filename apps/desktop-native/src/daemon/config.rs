@@ -701,7 +701,7 @@ impl Default for GuiSettings {
 
 /// Configs from before the provider field used the HTTP endpoint whenever one
 /// was configured. Keep that behavior instead of switching them to local.
-fn preserve_legacy_providers(root: &mut serde_json::Value) {
+pub(crate) fn preserve_legacy_providers(root: &mut serde_json::Value) {
     let Some(object) = root.as_object_mut() else {
         return;
     };

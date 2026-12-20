@@ -37,19 +37,33 @@ pub enum ConfigSection {
 /// Only a successful build is cached. An early call can fail before the user
 /// downloads the dylib, and that failure must stay retryable afterwards.
 pub fn ort_environment(data_dir: &Path) -> Result<ort::environment::Environment> {
-    static ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
-    let mut guard = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(environment) = guard.as_ref() {
-        return Ok(environment.clone());
-    }
+    static ENV: Mutex<Option<(PathBuf, ort::environment::Environment)>> = Mutex::new(None);
     let dylib = crate::adapters::model_store::runtime_dylib_path(data_dir)
         .ok_or_else(|| anyhow::anyhow!("ONNX Runtime dylib is not installed yet"))?;
+    let mut guard = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((loaded_from, environment)) = guard.as_ref() {
+        ensure_same_dylib_source(loaded_from, &dylib)?;
+        return Ok(environment.clone());
+    }
     let environment = ort::init_from(&dylib)
         .map_err(|e| anyhow::anyhow!("loading ONNX Runtime from {}: {e}", dylib.display()))?
         .build()
         .map_err(|e| anyhow::anyhow!("initializing ONNX Runtime: {e}"))?;
-    *guard = Some(environment.clone());
+    *guard = Some((dylib, environment.clone()));
     Ok(environment)
+}
+
+/// ONNX Runtime permits one environment per process. Refuse to silently reuse
+/// an environment loaded from a different data directory.
+fn ensure_same_dylib_source(loaded_from: &Path, requested: &Path) -> Result<()> {
+    if loaded_from != requested {
+        bail!(
+            "ONNX Runtime is already loaded from {}; cannot also load {}",
+            loaded_from.display(),
+            requested.display()
+        );
+    }
+    Ok(())
 }
 
 /// Readiness check shared by the adapter and the IPC snapshot.
@@ -297,5 +311,22 @@ impl EmbeddingClient for LocalEmbeddingClient {
         // Put the session back for the next call.
         *self.session.lock().await = Some(loaded);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_ort_environment_rejects_a_different_dylib_path() {
+        let first = Path::new("/tmp/hyprrecal-a/models/runtime/libonnxruntime.so");
+        let second = Path::new("/tmp/hyprrecal-b/models/runtime/libonnxruntime.so");
+        assert!(ensure_same_dylib_source(first, first).is_ok());
+        let err = ensure_same_dylib_source(first, second)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already loaded"), "{err}");
+        assert!(err.contains("hyprrecal-b"), "{err}");
     }
 }

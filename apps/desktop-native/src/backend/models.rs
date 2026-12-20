@@ -101,7 +101,7 @@ pub fn send_model_action_cfg(model_id: &str, action: &str) -> Result<()> {
         anyhow::bail!("unknown model action '{action}'");
     }
     let paths = crate::adapters::runtime::paths_from_env();
-    let config = Config::load(&paths.config_path).unwrap_or_default();
+    let config = Config::load(&paths.config_path).context("loading config for model action")?;
     let socket = crate::daemon::ipc::socket_path(&config, &paths.data_dir);
     post_model_action(&socket, action, model_id)
 }
