@@ -385,8 +385,6 @@ fn parse_request_line(line: &str) -> Result<IpcRequest> {
 async fn read_request(stream: &mut UnixStream) -> Result<String> {
     let mut reader = BufReader::new(&mut *stream);
     let mut buf = Vec::new();
-    // Header terminator position, tracked so a POST body after it is read.
-    let mut headers_done = 0usize;
     let mut content_length: Option<usize> = None;
     loop {
         let mut chunk = Vec::new();
@@ -406,7 +404,6 @@ async fn read_request(stream: &mut UnixStream) -> Result<String> {
             content_length = rest.trim().trim_end_matches('\r').parse::<usize>().ok();
         }
         if buf.ends_with(b"\r\n\r\n") || buf.ends_with(b"\n\n") {
-            headers_done = buf.len();
             // POST /models carries a JSON body after the blank line. Read
             // exactly content-length more bytes when a body is declared.
             let want = content_length.unwrap_or(0);
@@ -425,12 +422,10 @@ async fn read_request(stream: &mut UnixStream) -> Result<String> {
                     .await
                     .context("IPC body timed out")??;
                 buf.extend_from_slice(&body);
-                headers_done = buf.len() - want;
             }
             break;
         }
     }
-    let _ = headers_done;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 

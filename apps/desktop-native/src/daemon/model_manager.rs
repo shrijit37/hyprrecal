@@ -159,11 +159,10 @@ impl ModelManager {
         // model directories without blocking downloads or cancellation.
         let (data_dir, active_id, active_progress, failures) = {
             let inner = self.inner.lock().await;
-            let running = inner.active.as_ref().filter(|a| !a.cancelled);
             (
                 inner.data_dir.clone(),
-                running.map(|a| a.id.clone()),
-                running.map(|a| a.progress()),
+                inner.active.as_ref().map(|a| a.id.clone()),
+                inner.active.as_ref().map(|a| a.progress()),
                 inner.failures.clone(),
             )
         };
@@ -295,28 +294,33 @@ impl ModelManager {
     }
 
     /// Cancel an active download. The slot stays occupied until the worker
-    /// observes the flag and exits; `cancel` records the outcome once.
+    /// observes the flag and exits; `cancel` records the outcome once, and a
+    /// second cancel while the worker stops is a no-op.
     pub async fn cancel(&self, id: &str) -> Result<()> {
-        {
+        let newly_cancelled = {
             let mut inner = self.inner.lock().await;
             match inner.active.as_mut() {
                 Some(active) if active.id == id => {
                     if active.cancelled {
-                        bail!("download of '{id}' is already cancelled");
+                        false
+                    } else {
+                        active.cancelled = true;
+                        true
                     }
-                    active.cancelled = true;
                 }
                 Some(active) => bail!("a different model ('{}') is downloading", active.id),
                 None => bail!("no download running"),
             }
+        };
+        if newly_cancelled {
+            self.record_event(
+                "model_download_failed",
+                id,
+                json!({ "model": id, "error": "cancelled" }),
+            )
+            .await;
+            self.persist_state_current().await;
         }
-        self.record_event(
-            "model_download_failed",
-            id,
-            json!({ "model": id, "error": "cancelled" }),
-        )
-        .await;
-        self.persist_state_current().await;
         Ok(())
     }
 
@@ -389,16 +393,7 @@ impl ModelManager {
         // Finish only while this worker still owns the active slot. A cancel
         // during the install step already recorded its own outcome, so a
         // `completed` milestone after it would contradict `failed`.
-        let finish = {
-            let mut inner = self.inner.lock().await;
-            if inner.owns_active(id, token) {
-                let cancelled = inner.active_cancelled(id, token);
-                inner.active = None;
-                Some(cancelled)
-            } else {
-                None
-            }
-        };
+        let finish = self.finish_active(id, token).await;
         match finish {
             Some(false) => {
                 info!(model = %id, "model installed");
@@ -410,14 +405,33 @@ impl ModelManager {
                 .await;
                 self.persist_state_current().await;
             }
-            Some(true) => {
-                warn!(model = %id, "model files installed after cancel; download state already recorded");
-            }
+            // Cancel already recorded the failed outcome and rolled back.
+            Some(true) => {}
             None => {
                 warn!(model = %id, "model installed without owning the active slot");
             }
         }
         Ok(())
+    }
+
+    /// Release the active slot if this worker owns it. Returns
+    /// `Some(cancelled)` when it did. A cancelled worker rolls back files
+    /// installed during the cancel race before releasing the slot, so a new
+    /// download cannot start in the directory being removed.
+    async fn finish_active(&self, id: &str, token: u64) -> Option<bool> {
+        let mut inner = self.inner.lock().await;
+        if !inner.owns_active(id, token) {
+            return None;
+        }
+        let cancelled = inner.active_cancelled(id, token);
+        if cancelled {
+            warn!(model = %id, "cancelled during install; rolling back");
+            if let Err(cleanup) = model_store::remove_model(&inner.data_dir, id) {
+                warn!(model = %id, error = %cleanup, "rollback after cancel failed");
+            }
+        }
+        inner.active = None;
+        Some(cancelled)
     }
 
     /// Whether this exact worker (id + token) still owns the slot and has
@@ -678,6 +692,8 @@ mod tests {
             });
         }
         manager.cancel("bge-small-en-v1.5").await.unwrap();
+        // A second cancel while the worker stops is a harmless no-op.
+        manager.cancel("bge-small-en-v1.5").await.unwrap();
         {
             let inner = manager.inner.lock().await;
             assert!(inner.active_cancelled("bge-small-en-v1.5", 1));
@@ -686,9 +702,44 @@ mod tests {
         // A replacement download is refused until the worker exits.
         let err = manager.download("bge-small-en-v1.5").await.unwrap_err();
         assert!(err.to_string().contains("still stopping"));
-        // Status stops reporting the cancelling download as active.
+        // The slot stays visible as downloading while the worker stops.
         let status = manager.status().await;
         let entry = status.iter().find(|s| s.id == "bge-small-en-v1.5").unwrap();
-        assert_ne!(entry.state, DownloadState::Downloading);
+        assert_eq!(entry.state, DownloadState::Downloading);
+        // Once the worker clears the slot, the model is available again.
+        manager.inner.lock().await.active = None;
+        let status = manager.status().await;
+        let entry = status.iter().find(|s| s.id == "bge-small-en-v1.5").unwrap();
+        assert_eq!(entry.state, DownloadState::NotInstalled);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_install_rolls_back_installed_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        // Pretend install finished and then a cancel arrived before finish.
+        let install_dir = model_store::model_dir(dir.path(), "bge-small-en-v1.5");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(install_dir.join("model.onnx"), b"bytes").unwrap();
+        {
+            let mut inner = manager.inner.lock().await;
+            inner.generation = 1;
+            inner.active = Some(ActiveDownload {
+                id: "bge-small-en-v1.5".to_string(),
+                token: 1,
+                bytes_done: 0,
+                bytes_total: 100,
+                cancelled: true,
+            });
+        }
+        assert_eq!(
+            manager.finish_active("bge-small-en-v1.5", 1).await,
+            Some(true)
+        );
+        assert!(!install_dir.exists());
+        assert!(!manager.is_downloading().await);
     }
 }
