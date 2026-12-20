@@ -119,9 +119,13 @@ SIGUSR2 (`hyprrecal-daemon reload-config`).
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets
-cargo clippy --no-default-features --lib --bin hyprrecal-daemon -- -D warnings
-cargo test --no-default-features --lib
-cargo build --no-default-features --bin hyprrecal-daemon
+cargo test --tests
+CARGO_TARGET_DIR=target/headless cargo clippy --no-default-features --lib --bin hyprrecal-daemon -- -D warnings
+CARGO_TARGET_DIR=target/headless cargo test --no-default-features --lib
+CARGO_TARGET_DIR=target/headless cargo build --no-default-features --bin hyprrecal-daemon
 nsh check .
 ```
+
+Run `cargo check --all-targets` while you edit. It reports type and borrow
+errors without linking. The headless commands use their own target dir so they
+do not invalidate the GUI build cache.

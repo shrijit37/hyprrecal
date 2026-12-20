@@ -3,6 +3,11 @@
 # The GUI profile is checked by default; the headless daemon is checked with
 # `--no-default-features`.
 
+# Keep rust-analyzer's checks out of target/: they would take the Cargo lock
+# from builds and tests running in the same checkout (agents, editors).
+[cargo]
+targetDir = true
+
 [check]
 command = "clippy"
 extraArgs = ["--all-targets", "--all-features"]

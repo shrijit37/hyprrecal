@@ -67,6 +67,15 @@ nsh-engine = "0.10"
 nsh-testing = "0.10"
 tempfile = "3"
 
+# Build speed. A debug link here pulls in hundreds of dependencies and wrote
+# roughly 1 GB executables. Dependencies keep their symbols but no debuginfo.
+# Our own code keeps line tables, so backtraces still name file and line.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
