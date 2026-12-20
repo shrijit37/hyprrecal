@@ -17,7 +17,7 @@ use tokio::{
 };
 use tracing::debug;
 
-use crate::daemon::focus;
+use crate::adapters::hyprland;
 
 const TRIGGER_EVENTS: &[&str] = &[
     "activewindow",
@@ -56,27 +56,21 @@ fn event_socket_for(command_socket: &Path) -> PathBuf {
     command_socket.with_file_name(".socket2.sock")
 }
 
-fn is_socket(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    std::fs::metadata(path)
-        .map(|meta| meta.file_type().is_socket())
-        .unwrap_or(false)
-}
-
-/// Live event-socket candidates in priority order.
-fn event_socket_candidates(instance: &str) -> Vec<PathBuf> {
+/// Live event-socket candidates in priority order, resolved from the
+/// composition root's environment snapshot.
+fn event_socket_candidates(env: &hyprland::SocketEnv, instance: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Ok(override_path) = std::env::var("HYPRRECAL_HYPR_SOCKET") {
-        let candidate = event_socket_for(Path::new(&override_path));
-        if is_socket(&candidate) {
+    if let Some(override_path) = &env.socket_override {
+        let candidate = event_socket_for(Path::new(override_path));
+        if hyprland::socket::is_live_socket(&candidate) {
             out.push(candidate);
         }
         return out;
     }
-    if let Ok(command_sockets) = focus::socket_candidates(instance) {
+    if let Ok(command_sockets) = hyprland::socket::candidates(env, instance) {
         for command_socket in command_sockets {
             let candidate = event_socket_for(&command_socket);
-            if is_socket(&candidate) {
+            if hyprland::socket::is_live_socket(&candidate) {
                 out.push(candidate);
             }
         }
@@ -87,9 +81,9 @@ fn event_socket_candidates(instance: &str) -> Vec<PathBuf> {
 }
 
 /// Listen for Hyprland events and forward wakeups. Runs until aborted.
-pub async fn listen(instance: String, tx: mpsc::Sender<()>) {
+pub async fn listen(env: hyprland::SocketEnv, instance: String, tx: mpsc::Sender<()>) {
     loop {
-        let candidates = event_socket_candidates(&instance);
+        let candidates = event_socket_candidates(&env, &instance);
         if candidates.is_empty() {
             debug!("no live Hyprland event socket; using smart heartbeat");
             tokio::time::sleep(Duration::from_secs(5)).await;

@@ -32,6 +32,7 @@ path = "src/bin/hyprrecal-daemon.rs"
 
 [dependencies]
 anyhow = "1"
+async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
@@ -74,3 +75,10 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

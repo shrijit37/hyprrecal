@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     io::{Read, Write},
-    os::unix::{fs::MetadataExt, net::UnixStream},
+    os::unix::net::UnixStream,
     path::Path,
     time::Duration,
 };
@@ -45,9 +45,10 @@ pub struct DaemonHealth {
 /// determined, so an unknown or stale state can never authorize removing a
 /// live daemon's LevelDB directory.
 pub fn probe_daemon_running_with(config: &Config) -> Result<bool> {
+    let paths = crate::adapters::runtime::paths_from_env();
     probe_daemon_running_at(
-        &Config::data_dir(),
-        &crate::daemon::ipc::socket_path(config),
+        &paths.data_dir,
+        &crate::daemon::ipc::socket_path(config, &paths.data_dir),
     )
 }
 
@@ -92,30 +93,13 @@ fn probe_daemon_running_at(data_dir: &Path, socket_path: &Path) -> Result<bool> 
         Err(error) => return Err(error).context("checking daemon IPC socket"),
     }
 
-    let pid_path = data_dir.join("daemon.pid");
-    let meta = match std::fs::symlink_metadata(&pid_path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).context("checking daemon pid file"),
+    // The pid file is untrusted input: the daemon process helper proves it is
+    // private and owned by this user before its value is used.
+    let pid = match crate::daemon::process::read_private_pid(data_dir) {
+        Ok(pid) => pid,
+        Err(_) if !crate::daemon::process::pid_file(data_dir).exists() => return Ok(false),
+        Err(error) => return Err(error).context("cannot determine daemon liveness"),
     };
-    if !meta.file_type().is_file() {
-        bail!("cannot determine daemon liveness: pid file is not a regular file");
-    }
-    if meta.mode() & 0o022 != 0 {
-        bail!("cannot determine daemon liveness: pid file is group/world writable");
-    }
-    // SAFETY: geteuid takes no pointers and has no preconditions.
-    if meta.uid() != unsafe { libc::geteuid() } {
-        bail!("cannot determine daemon liveness: pid file is owned by another user");
-    }
-    let raw = std::fs::read_to_string(&pid_path).context("reading daemon pid file")?;
-    let pid: i32 = raw
-        .trim()
-        .parse()
-        .context("cannot determine daemon liveness: invalid daemon pid")?;
-    if pid <= 0 {
-        bail!("cannot determine daemon liveness: invalid daemon pid");
-    }
     // SAFETY: kill(pid, 0) performs only an existence/permission check.
     let rc = unsafe { libc::kill(pid, 0) };
     if rc == 0 {
@@ -131,7 +115,7 @@ fn probe_daemon_running_at(data_dir: &Path, socket_path: &Path) -> Result<bool> 
     }
 }
 
-pub fn load_health() -> Result<DaemonHealth> {
+pub fn load_health() -> DaemonHealth {
     let pid = daemon_pid();
     let running = pid.is_some();
     // When the daemon is live, its IPC snapshot is the only safe way to read
@@ -139,17 +123,18 @@ pub fn load_health() -> Result<DaemonHealth> {
     // new events and compute_health ignores the list in that branch, so skip
     // the disk read instead of contending with the snapshot's LevelDB pass.
     let events = if running {
-        crate::backend::snapshot::load_snapshot()
-            .map(|snapshot| snapshot.events)
-            .unwrap_or_default()
+        crate::backend::snapshot::load_snapshot().events
     } else {
         Vec::new()
     };
-    Ok(compute_health(running, pid, &events))
+    compute_health(running, pid, &events)
 }
 
 fn daemon_pid() -> Option<i32> {
-    let raw = std::fs::read_to_string(Config::data_dir().join("daemon.pid")).ok()?;
+    let pid_path = crate::adapters::runtime::paths_from_env()
+        .data_dir
+        .join("daemon.pid");
+    let raw = std::fs::read_to_string(pid_path).ok()?;
     let pid: i32 = raw.trim().parse().ok()?;
     if pid <= 0 {
         return None;
@@ -165,48 +150,38 @@ fn event_kind(event: &Value) -> &str {
         .unwrap_or("")
 }
 
-fn compute_health(running: bool, pid: Option<i32>, events: &[Value]) -> DaemonHealth {
-    let checked_at = Utc::now().to_rfc3339();
-    let mut components = Vec::new();
-    if !running {
-        components.push(ComponentHealth {
-            id: "daemon".into(),
-            label: "Daemon process".into(),
-            level: HealthLevel::Error,
-            detail: Some("Daemon is not running".into()),
-        });
-        for (id, label) in [
-            ("capture", "Capture"),
-            ("focus", "Focus inference"),
-            ("ocr", "OCR"),
-            ("embedding", "Embeddings"),
-            ("database", "Database"),
-            ("work_queue", "Work queue"),
-        ] {
-            components.push(ComponentHealth {
-                id: id.into(),
-                label: label.into(),
-                level: HealthLevel::Unknown,
-                detail: Some("Daemon is not running".into()),
-            });
-        }
-        return DaemonHealth {
-            daemon_running: false,
-            pid,
-            components,
-            checked_at,
-        };
-    }
-    components.push(ComponentHealth {
+fn stopped_health(pid: Option<i32>, checked_at: String) -> DaemonHealth {
+    let mut components = vec![ComponentHealth {
         id: "daemon".into(),
         label: "Daemon process".into(),
-        level: HealthLevel::Ok,
-        detail: pid.map(|p| format!("pid {p}")),
-    });
+        level: HealthLevel::Error,
+        detail: Some("Daemon is not running".into()),
+    }];
+    for (id, label) in [
+        ("capture", "Capture"),
+        ("focus", "Focus inference"),
+        ("ocr", "OCR"),
+        ("embedding", "Embeddings"),
+        ("database", "Database"),
+        ("work_queue", "Work queue"),
+    ] {
+        components.push(ComponentHealth {
+            id: id.into(),
+            label: label.into(),
+            level: HealthLevel::Unknown,
+            detail: Some("Daemon is not running".into()),
+        });
+    }
+    DaemonHealth {
+        daemon_running: false,
+        pid,
+        components,
+        checked_at,
+    }
+}
 
-    let now = Utc::now().timestamp_millis();
-    let window_ms = RECENT_WINDOW_SEC * 1000;
-    let recent: Vec<&Value> = events
+fn recent_events(events: &[Value], now: i64, window_ms: i64) -> Vec<&Value> {
+    events
         .iter()
         .filter(|e| {
             e.get("timestamp")
@@ -217,10 +192,10 @@ fn compute_health(running: bool, pid: Option<i32>, events: &[Value]) -> DaemonHe
                     age >= 0 && age <= window_ms
                 })
         })
-        .collect();
-    let has = |k: &str| recent.iter().any(|e| event_kind(e) == k);
-    let count = |k: &str| recent.iter().filter(|e| event_kind(e) == k).count();
+        .collect()
+}
 
+fn capture_health(recent: &[&Value], daemon_error: bool) -> ComponentHealth {
     let capture_ok = recent.iter().any(|e| {
         event_kind(e) == "capture_run"
             && e.get("payload")
@@ -228,14 +203,14 @@ fn compute_health(running: bool, pid: Option<i32>, events: &[Value]) -> DaemonHe
                 .and_then(Value::as_str)
                 == Some("changed")
     });
-    components.push(if capture_ok {
+    if capture_ok {
         ComponentHealth {
             id: "capture".into(),
             label: "Capture".into(),
             level: HealthLevel::Ok,
             detail: None,
         }
-    } else if has("daemon_error") {
+    } else if daemon_error {
         ComponentHealth {
             id: "capture".into(),
             label: "Capture".into(),
@@ -249,11 +224,11 @@ fn compute_health(running: bool, pid: Option<i32>, events: &[Value]) -> DaemonHe
             level: HealthLevel::Unknown,
             detail: Some("No recent capture runs".into()),
         }
-    });
+    }
+}
 
-    let focus_unavail = count("focus_unavailable");
-    let focus_obs = count("focus_observation");
-    components.push(if focus_obs > 0 && focus_unavail == 0 {
+fn focus_health(focus_obs: usize, focus_unavail: usize) -> ComponentHealth {
+    if focus_obs > 0 && focus_unavail == 0 {
         ComponentHealth {
             id: "focus".into(),
             label: "Focus inference".into(),
@@ -274,29 +249,43 @@ fn compute_health(running: bool, pid: Option<i32>, events: &[Value]) -> DaemonHe
             level: HealthLevel::Unknown,
             detail: Some("No recent focus observations".into()),
         }
-    });
+    }
+}
 
-    components.push(simple_signal(
-        &recent,
-        "ocr",
-        "OCR",
-        "ocr_result",
-        "ocr_error",
-    ));
-    components.push(simple_signal(
-        &recent,
-        "embedding",
-        "Embeddings",
-        "embedding",
-        "embedding_error",
-    ));
-    components.push(simple_signal(
-        &recent,
-        "database",
-        "Database",
-        "postgres_write",
-        "postgres_error",
-    ));
+fn compute_health(running: bool, pid: Option<i32>, events: &[Value]) -> DaemonHealth {
+    let checked_at = Utc::now().to_rfc3339();
+    if !running {
+        return stopped_health(pid, checked_at);
+    }
+    let now = Utc::now().timestamp_millis();
+    let recent = recent_events(events, now, RECENT_WINDOW_SEC * 1000);
+    let has = |k: &str| recent.iter().any(|e| event_kind(e) == k);
+    let count = |k: &str| recent.iter().filter(|e| event_kind(e) == k).count();
+    let mut components = vec![
+        ComponentHealth {
+            id: "daemon".into(),
+            label: "Daemon process".into(),
+            level: HealthLevel::Ok,
+            detail: pid.map(|p| format!("pid {p}")),
+        },
+        capture_health(&recent, has("daemon_error")),
+        focus_health(count("focus_observation"), count("focus_unavailable")),
+        simple_signal(&recent, "ocr", "OCR", "ocr_result", "ocr_error"),
+        simple_signal(
+            &recent,
+            "embedding",
+            "Embeddings",
+            "embedding",
+            "embedding_error",
+        ),
+        simple_signal(
+            &recent,
+            "database",
+            "Database",
+            "postgres_write",
+            "postgres_error",
+        ),
+    ];
     let dropped = count("work_dropped");
     components.push(if dropped > 0 {
         ComponentHealth {
@@ -313,7 +302,6 @@ fn compute_health(running: bool, pid: Option<i32>, events: &[Value]) -> DaemonHe
             detail: None,
         }
     });
-
     DaemonHealth {
         daemon_running: running,
         pid,

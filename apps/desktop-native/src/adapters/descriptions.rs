@@ -1,4 +1,5 @@
-//! Shared atomic store for `capture_descriptions.json`.
+//! Shared atomic store for `capture_descriptions.json`, behind the
+//! `DescriptionStore` port.
 //!
 //! The GUI edits captions and the daemon's caption job writes AI captions to
 //! the same file, possibly from different processes. Every mutation takes an
@@ -6,42 +7,33 @@
 //! read-modify-write cannot silently drop a concurrent edit.
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::daemon::config::Config;
+use crate::daemon::ports::{Clock, DescriptionStore};
 
 pub const CAPTURE_DESCRIPTIONS_FILE: &str = "capture_descriptions.json";
 
-/// Path of the shared descriptions file in the daemon's data directory.
-pub fn path() -> PathBuf {
-    Config::data_dir().join(CAPTURE_DESCRIPTIONS_FILE)
+/// Path of the shared descriptions file under `data_dir`.
+pub fn path_in(data_dir: &Path) -> PathBuf {
+    data_dir.join(CAPTURE_DESCRIPTIONS_FILE)
 }
 
-/// Tolerant read used by readers; missing or unreadable/invalid files are empty.
-pub fn load<T: DeserializeOwned + Default>() -> T {
-    load_at(&path())
-}
-
-/// Tolerant read at an explicit path.
+/// Tolerant read at an explicit path; missing or unreadable/invalid files are
+/// empty.
 pub fn load_at<T: DeserializeOwned + Default>(path: &Path) -> T {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
-}
-
-/// Atomically read-modify-write the shared descriptions store.
-pub fn update<T, R>(update: impl FnOnce(&mut T) -> Result<R>) -> Result<R>
-where
-    T: Serialize + DeserializeOwned + Default,
-{
-    update_at(&path(), update)
 }
 
 /// Atomically read-modify-write an explicit store path. The callback runs
@@ -50,6 +42,7 @@ pub fn update_at<T, R>(path: &Path, update: impl FnOnce(&mut T) -> Result<R>) ->
 where
     T: Serialize + DeserializeOwned + Default,
 {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let _guard = lock_at(path)?;
     let mut data = match std::fs::read_to_string(path) {
         Ok(raw) => serde_json::from_str::<T>(&raw)
@@ -64,7 +57,6 @@ where
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let tmp = path.with_extension(format!(
         "tmp-{}-{}",
         std::process::id(),
@@ -132,11 +124,63 @@ fn lock_at(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// File-backed `DescriptionStore` rooted at the daemon data directory.
+pub struct FsDescriptions {
+    path: PathBuf,
+}
+
+impl FsDescriptions {
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            path: path_in(data_dir),
+        }
+    }
+}
+
+#[async_trait]
+impl DescriptionStore for FsDescriptions {
+    async fn known_run_ids(&self) -> Result<HashSet<String>> {
+        // Blocking file IO runs on the blocking pool; callers are job or
+        // backend tasks, never the capture loop.
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            Ok(load_at::<std::collections::HashMap<String, Value>>(&path)
+                .into_keys()
+                .collect())
+        })
+        .await
+        .context("descriptions read task failed")?
+    }
+
+    async fn save_ai_caption(&self, run_id: &str, description: &str) -> Result<bool> {
+        let path = self.path.clone();
+        let run_id = run_id.to_string();
+        let description = description.to_string();
+        tokio::task::spawn_blocking(move || {
+            update_at::<serde_json::Map<String, Value>, _>(&path, |data| {
+                if data.contains_key(&run_id) {
+                    return Ok(false);
+                }
+                data.insert(
+                    run_id.clone(),
+                    json!({
+                        "runId": run_id,
+                        "description": description,
+                        "source": "ai",
+                        "updatedAt": super::runtime::SystemClock.now_iso(),
+                    }),
+                );
+                Ok(true)
+            })
+        })
+        .await
+        .context("descriptions write task failed")?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
-    use std::collections::HashMap;
 
     #[test]
     fn update_at_serializes_and_preserves_existing_entries() {
@@ -157,7 +201,7 @@ mod tests {
         })
         .unwrap();
         assert!(inserted);
-        let data = load_at::<HashMap<String, Value>>(&path);
+        let data = load_at::<std::collections::HashMap<String, Value>>(&path);
         assert_eq!(data["a"]["description"], "mine");
         assert_eq!(data["b"]["description"], "model text");
         assert!(dir.path().join("capture_descriptions.lock").exists());
@@ -175,10 +219,10 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("callback failed"));
         assert_eq!(
-            load_at::<HashMap<String, Value>>(&path)["a"]["description"],
+            load_at::<std::collections::HashMap<String, Value>>(&path)["a"]["description"],
             "old"
         );
-        assert!(!load_at::<HashMap<String, Value>>(&path).contains_key("b"));
+        assert!(!load_at::<std::collections::HashMap<String, Value>>(&path).contains_key("b"));
     }
 
     #[test]
@@ -194,5 +238,24 @@ mod tests {
             .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+    }
+
+    #[tokio::test]
+    async fn store_keeps_user_captions_and_reports_known_ids() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = FsDescriptions::new(dir.path());
+        std::fs::write(
+            store.path.clone(),
+            r#"{"a":{"runId":"a","description":"mine","source":"user","updatedAt":"now"}}"#,
+        )
+        .unwrap();
+        assert!(!store.save_ai_caption("a", "model text").await.unwrap());
+        assert!(store.save_ai_caption("b", "model text").await.unwrap());
+        let data = load_at::<serde_json::Map<String, Value>>(&store.path);
+        assert_eq!(data["a"]["description"], "mine");
+        assert_eq!(data["b"]["description"], "model text");
+        assert_eq!(data["b"]["source"], "ai");
+        let known = store.known_run_ids().await.unwrap();
+        assert!(known.contains("a") && known.contains("b"));
     }
 }

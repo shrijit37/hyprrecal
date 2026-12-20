@@ -1,4 +1,3 @@
-use crate::daemon::config::Config;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,7 +32,9 @@ fn lock() -> MutexGuard<'static, ()> {
 }
 
 fn notes_path() -> PathBuf {
-    Config::data_dir().join("notes.json")
+    crate::adapters::runtime::paths_from_env()
+        .data_dir
+        .join("notes.json")
 }
 
 fn load_notes_unlocked() -> Result<Vec<Note>> {
@@ -63,20 +64,20 @@ pub fn upsert_note(mut note: Note) -> Result<Note> {
     let now = chrono::Utc::now().to_rfc3339();
     if note.id.trim().is_empty() {
         note.id = format!("note_{}", chrono::Utc::now().timestamp_millis());
-        note.created_at = now.clone();
+        note.created_at.clone_from(&now);
         note.version = 1;
         if note.source.is_empty() {
             note.source = "gui".into();
         }
     } else if let Some(existing) = notes.iter().find(|n| n.id == note.id) {
-        note.created_at = existing.created_at.clone();
+        note.created_at.clone_from(&existing.created_at);
         note.version = existing.version + 1;
         if note.source.is_empty() {
-            note.source = existing.source.clone();
+            note.source.clone_from(&existing.source);
         }
     } else {
         if note.created_at.is_empty() {
-            note.created_at = now.clone();
+            note.created_at.clone_from(&now);
         }
         if note.version == 0 {
             note.version = 1;

@@ -8,9 +8,10 @@ This is the single Rust crate for HyprRecal. It builds two entry points:
   `--no-default-features --bin hyprrecal-daemon`. It has no NSH or GUI
   dependencies.
 
-The daemon core is the `src/daemon/` module tree. The GUI backend is in
-`src/backend/`, and NSH pages are in `src/ui/`. The `daemon` module never imports
-`backend` or `ui`.
+The daemon core is the `src/daemon/` module tree. Port implementations
+(LevelDB, filesystem, HTTP, MCP, Hyprland focus and events) are in
+`src/adapters/`. The GUI backend is in `src/backend/`, and NSH pages are in
+`src/ui/`. The `daemon` module never imports `backend` or `ui`.
 
 ## Run
 
@@ -59,9 +60,16 @@ or JSON dumps.
 
 - Dashboard: live snapshot, health badges, today's timeline, idle ratio, and
   skip counts.
-- Timeline: rolling 24-hour activity bar with colored status blocks and hover or
-  focus tooltips. The page also has capture runs, a crop gallery and lightbox,
-  editable descriptions, and an event table.
+- Timeline: selectable 24-hour activity bar with colored status blocks,
+  keyboard selection, and hover or focus tooltips. The screenshot stage shows
+  the selected run's full screenshot and draws changed regions as overlay
+  blocks. Hover or focus a region block to blur the background and show that
+  region's extracted OCR text and capture details. If the full screenshot was
+  not retained, the stage maps retained regions on the original frame geometry
+  and shows a retention notice. It does not show a crop as a separate fallback
+  image. An Enlarge full screenshot control opens a retained full frame. One
+  expandable activity section shows block status, run details, editable
+  descriptions, and bounded events.
 - Projects: inferred projects with confidence and thresholds, and tracking
   rules.
 - Summaries: hourly, daily, weekly, and custom summary cards with model, token,
@@ -75,6 +83,11 @@ or JSON dumps.
   days, summaries, memory patterns, endpoints, web search, and MCP servers.
 - Privacy / Data: retention and privacy settings, skip audit grouped by reason,
   rule cards, export, and delete.
+
+Below 760 px window width, the sidebar hides and navigation moves to a compact
+header strip. Secondary status copy hides. Pages reflow, and tables and
+navigation scroll horizontally. The Timeline stage refits after each resize. In
+short windows the Timeline keeps its time bar pinned and scrolls the stage.
 
 `cargo run -- --print-default-config` prints a default config document for
 scripts. The packaged binary is a GUI host. Use the script or `cargo run` to

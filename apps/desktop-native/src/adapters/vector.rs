@@ -10,13 +10,12 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     fs::File,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
 };
 use tokio::io::AsyncWriteExt;
-
-use crate::daemon::config::Config;
 
 /// Hard bound for one stored record line (a 1536-dim vector plus context).
 const MAX_LINE_BYTES: usize = 512 * 1024;
@@ -59,12 +58,12 @@ pub fn collection_file_name(collection: &str) -> String {
     out
 }
 
-/// Path of the local JSONL store for the configured collection.
-pub fn store_path(cfg: &Config) -> PathBuf {
-    Config::data_dir().join("vectors").join(format!(
-        "{}.jsonl",
-        collection_file_name(&cfg.vector_store.collection)
-    ))
+/// Path of the local JSONL store for a collection under a resolved data
+/// directory. The data directory comes from the composition root.
+pub fn path_in(data_dir: &Path, collection: &str) -> PathBuf {
+    data_dir
+        .join("vectors")
+        .join(format!("{}.jsonl", collection_file_name(collection)))
 }
 
 pub fn metadata_text(metadata: &Value) -> Option<&str> {
@@ -72,16 +71,34 @@ pub fn metadata_text(metadata: &Value) -> Option<&str> {
 }
 
 /// Bound metadata before writing so one record cannot bloat the vector file.
-fn bounded_metadata(mut metadata: Value) -> Value {
-    if let Some(object) = metadata.as_object_mut()
-        && let Some(text) = object.get_mut("text")
-        && let Some(raw) = text.as_str()
-        && raw.chars().count() > MAX_METADATA_TEXT_CHARS
-    {
-        let truncated: String = raw.chars().take(MAX_METADATA_TEXT_CHARS).collect();
-        *text = Value::String(truncated);
+/// Returns the input unchanged when no truncation is needed.
+fn bounded_metadata(metadata: &Value) -> Cow<'_, Value> {
+    let Some(raw) = metadata
+        .as_object()
+        .and_then(|object| object.get("text"))
+        .and_then(Value::as_str)
+    else {
+        return Cow::Borrowed(metadata);
+    };
+    if raw.chars().count() <= MAX_METADATA_TEXT_CHARS {
+        return Cow::Borrowed(metadata);
     }
-    metadata
+    let truncated: String = raw.chars().take(MAX_METADATA_TEXT_CHARS).collect();
+    let mut owned = metadata.clone();
+    if let Some(object) = owned.as_object_mut() {
+        object.insert("text".to_string(), Value::String(truncated));
+    }
+    Cow::Owned(owned)
+}
+
+/// Borrowed view of a record so a large embedding vector is not cloned on
+/// every upsert, while the serialized JSON shape stays identical.
+#[derive(Serialize)]
+struct BorrowedVectorRecord<'a> {
+    id: &'a str,
+    vector: &'a [f32],
+    metadata: &'a Value,
+    created_at_ms: i64,
 }
 
 /// Append one vector record to a local JSONL store.
@@ -95,13 +112,14 @@ pub async fn upsert_local(path: &Path, record: &VectorRecord) -> Result<()> {
     if let Some(bad) = record.vector.iter().find(|v| !v.is_finite()) {
         bail!("vector contains non-finite value {bad}");
     }
-    let record = VectorRecord {
-        id: record.id.clone(),
-        vector: record.vector.clone(),
-        metadata: bounded_metadata(record.metadata.clone()),
+    let metadata = bounded_metadata(&record.metadata);
+    let borrowed = BorrowedVectorRecord {
+        id: &record.id,
+        vector: &record.vector,
+        metadata: metadata.as_ref(),
         created_at_ms: record.created_at_ms,
     };
-    let mut line = serde_json::to_vec(&record)?;
+    let mut line = serde_json::to_vec(&borrowed)?;
     if line.len() > MAX_LINE_BYTES {
         bail!("vector record exceeds {MAX_LINE_BYTES} bytes");
     }
@@ -226,8 +244,7 @@ pub async fn prune_local(path: &Path, cutoff_ms: i64) -> Result<usize> {
                 kept.extend_from_slice(line);
                 kept.push(b'\n');
             }
-            Ok(_) => dropped += 1,
-            Err(_) => dropped += 1,
+            Ok(_) | Err(_) => dropped += 1,
         }
     }
     if dropped == 0 {

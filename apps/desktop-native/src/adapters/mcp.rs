@@ -6,6 +6,7 @@
 //! the environment variable each server names, never from config or logs.
 
 use crate::daemon::config::{McpConfig, McpServer};
+use crate::daemon::ports::SecretSource;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,7 +23,7 @@ pub const MAX_TOOL_RESULT_BYTES: usize = 32 * 1024;
 /// Hard cap on a raw JSON-RPC response body before parsing.
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpTool {
     pub server: String,
     pub name: String,
@@ -50,26 +51,18 @@ impl McpTool {
     /// through. Bare `"mcp"` and `"*"` are not wildcards here; an empty list
     /// allows nothing.
     pub fn is_allowed_by(&self, allowed: &[String]) -> bool {
-        let qualified = self.qualified_name();
-        allowed.iter().any(|entry| {
-            let entry = entry.trim();
-            if entry == qualified {
-                return true;
-            }
-            entry
-                .strip_suffix('*')
-                .is_some_and(|prefix| !prefix.is_empty() && qualified.starts_with(prefix))
-        })
+        crate::daemon::config::tool_allowed(&self.qualified_name(), allowed)
     }
 }
 
 pub struct McpClient {
     cfg: McpConfig,
     http: reqwest::Client,
+    secrets: std::sync::Arc<dyn SecretSource>,
 }
 
 impl McpClient {
-    pub fn new(cfg: &McpConfig) -> Result<Self> {
+    pub fn new(cfg: &McpConfig, secrets: std::sync::Arc<dyn SecretSource>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_millis(cfg.timeout_ms.max(1_000)))
             // A redirect could leave https for another host; refuse them.
@@ -79,6 +72,7 @@ impl McpClient {
         Ok(Self {
             cfg: cfg.clone(),
             http,
+            secrets,
         })
     }
 
@@ -277,8 +271,10 @@ impl McpClient {
             builder = builder.header("MCP-Session-Id", session);
         }
         if !server.api_key_env.is_empty()
-            && let Ok(key) = std::env::var(&server.api_key_env)
-            && !key.is_empty()
+            && let Some(key) = self
+                .secrets
+                .get(&server.api_key_env)
+                .filter(|k| !k.is_empty())
         {
             builder = builder.bearer_auth(key);
         }
@@ -407,6 +403,10 @@ fn render_tool_result(result: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_secrets() -> std::sync::Arc<dyn SecretSource> {
+        std::sync::Arc::new(crate::adapters::runtime::MapSecrets::default())
+    }
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -518,7 +518,7 @@ mod tests {
         let url = mock_mcp_server().await;
         let mut config = cfg(vec![server("mock", &url)]);
         config.allow_https_only = false;
-        let client = McpClient::new(&config).unwrap();
+        let client = McpClient::new(&config, test_secrets()).unwrap();
 
         let tools = client
             .list_tools(&["mcp__mock__*".into()])
@@ -555,7 +555,7 @@ mod tests {
         .await;
         let mut config = cfg(vec![server("a", &a), server("b", &b)]);
         config.allow_https_only = false;
-        let client = McpClient::new(&config).unwrap();
+        let client = McpClient::new(&config, test_secrets()).unwrap();
 
         let tools = client
             .list_tools(&["mcp__b__allowed".into()])
@@ -588,7 +588,7 @@ mod tests {
         let url = format!("http://{addr}/mcp");
         let mut config = cfg(vec![server("big", &url)]);
         config.allow_https_only = false;
-        let client = McpClient::new(&config).unwrap();
+        let client = McpClient::new(&config, test_secrets()).unwrap();
         let error = client.initialize(&server("big", &url)).await.unwrap_err();
         assert!(format!("{error:#}").contains("too large"), "{error:#}");
     }
@@ -622,7 +622,7 @@ mod tests {
 
     #[test]
     fn urls_are_https_without_credentials() {
-        let client = McpClient::new(&cfg(vec![])).unwrap();
+        let client = McpClient::new(&cfg(vec![]), test_secrets()).unwrap();
         assert!(
             client
                 .validate_server(&server("a", "https://example.com/mcp"))
@@ -650,7 +650,7 @@ mod tests {
     fn plain_http_is_allowed_only_when_configured() {
         let mut config = cfg(vec![]);
         config.allow_https_only = false;
-        let client = McpClient::new(&config).unwrap();
+        let client = McpClient::new(&config, test_secrets()).unwrap();
         assert!(
             client
                 .validate_server(&server("a", "http://127.0.0.1:8080/mcp"))

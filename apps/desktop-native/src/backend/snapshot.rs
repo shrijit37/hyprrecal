@@ -1,7 +1,7 @@
+use crate::adapters::query::query_snapshot_state;
 use crate::daemon::{
     activity::{self, ActivityTracker, ActivityWindow},
     config::Config,
-    query::query_snapshot_state,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{Local, Utc};
@@ -12,7 +12,7 @@ use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -20,7 +20,7 @@ const MAX_EVENTS: usize = 2_000;
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_millis(1_500);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSnapshot {
     pub generated_at: String,
@@ -44,11 +44,11 @@ struct LiveSnapshot {
     activity: Option<ActivityWindow>,
 }
 
-pub fn load_snapshot() -> Result<UiSnapshot> {
-    let config_path = Config::default_path();
-    let local_config = Config::load(&config_path).ok();
-    let config = local_config.clone().unwrap_or_default();
-    let socket = crate::daemon::ipc::socket_path(&config);
+pub fn load_snapshot() -> UiSnapshot {
+    let paths = crate::adapters::runtime::paths_from_env();
+    let local_config = Config::load(&paths.config_path).ok();
+    let config = local_config.unwrap_or_default();
+    let socket = crate::daemon::ipc::socket_path(&config, &paths.data_dir);
     let limit = MAX_EVENTS;
 
     if socket.exists() {
@@ -60,7 +60,7 @@ pub fn load_snapshot() -> Result<UiSnapshot> {
                     .activity
                     .unwrap_or_else(|| activity::from_events(&live.events, now_ms, true));
                 let dashboard = build_dashboard(&live.config, pid, &live.events, true);
-                return Ok(UiSnapshot {
+                return UiSnapshot {
                     generated_at: Local::now().to_rfc3339(),
                     source: "daemon-socket".into(),
                     pid,
@@ -69,24 +69,24 @@ pub fn load_snapshot() -> Result<UiSnapshot> {
                     notice: None,
                     activity,
                     dashboard,
-                });
+                };
             }
             Err(_) => {
                 let pid = daemon_pid();
                 let (raw, activity, available, source) = disk_data(&config, limit, pid.is_some());
                 let dashboard = build_dashboard(&config, pid, &raw, available);
-                return Ok(UiSnapshot {
+                return UiSnapshot {
                     generated_at: Local::now().to_rfc3339(),
                     source: source.into(),
                     pid,
                     config: redact_config(&config),
-                    events: raw,
+                    events: raw.as_ref().clone(),
                     notice: Some(
                         "The daemon socket is unavailable; showing the on-disk log tail.".into(),
                     ),
                     activity,
                     dashboard,
-                });
+                };
             }
         }
     }
@@ -94,16 +94,16 @@ pub fn load_snapshot() -> Result<UiSnapshot> {
     let pid = daemon_pid();
     let (raw, activity, available, source) = disk_data(&config, limit, pid.is_some());
     let dashboard = build_dashboard(&config, pid, &raw, available);
-    Ok(UiSnapshot {
+    UiSnapshot {
         generated_at: Local::now().to_rfc3339(),
         source: source.into(),
         pid,
         config: redact_config(&config),
-        events: raw,
+        events: raw.as_ref().clone(),
         notice: None,
         activity,
         dashboard,
-    })
+    }
 }
 
 fn fetch_live(path: &Path, limit: usize) -> Result<LiveSnapshot> {
@@ -140,7 +140,7 @@ struct DiskSnapshotCache {
     path: PathBuf,
     limit: usize,
     fingerprint: Vec<FileStamp>,
-    events: Vec<Value>,
+    events: Arc<Vec<Value>>,
     tracker: ActivityTracker,
 }
 
@@ -176,12 +176,13 @@ fn disk_data(
     config: &Config,
     limit: usize,
     running_now: bool,
-) -> (Vec<Value>, ActivityWindow, bool, &'static str) {
-    let path = config.event_log_dir();
+) -> (Arc<Vec<Value>>, ActivityWindow, bool, &'static str) {
+    let data_dir = crate::adapters::runtime::paths_from_env().data_dir;
+    let path = config.event_log_dir_in(&data_dir);
     let now_ms = Utc::now().timestamp_millis();
     if !path.join("CURRENT").exists() {
         return (
-            Vec::new(),
+            Arc::new(Vec::new()),
             activity::from_events(&[], now_ms, running_now),
             false,
             "log-file",
@@ -191,7 +192,7 @@ fn disk_data(
     // protects the one-entry disk cache below.
     let mut cache = DISK_CACHE
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if cache
         .as_ref()
         .is_some_and(|entry| entry.path != path || entry.limit != limit)
@@ -204,7 +205,7 @@ fn disk_data(
     {
         let mut tracker = entry.tracker.clone();
         let activity = tracker.blocks(now_ms, running_now);
-        return (entry.events.clone(), activity, true, "log-file");
+        return (Arc::clone(&entry.events), activity, true, "log-file");
     }
     // A transient lock is normal while the daemon (or another reader)
     // releases the database; retry briefly before giving up.
@@ -216,11 +217,12 @@ fn disk_data(
                 // Capture the post-open fingerprint: opening LevelDB may
                 // recover or rotate metadata before the cache is reused.
                 let fingerprint = log_fingerprint(&path).unwrap_or_default();
+                let events = Arc::new(events);
                 *cache = Some(DiskSnapshotCache {
                     path: path.clone(),
                     limit,
                     fingerprint,
-                    events: events.clone(),
+                    events: Arc::clone(&events),
                     tracker,
                 });
                 return (events, activity, true, "log-file");
@@ -229,7 +231,7 @@ fn disk_data(
         }
     }
     (
-        Vec::new(),
+        Arc::new(Vec::new()),
         activity::from_events(&[], now_ms, running_now),
         false,
         "log-file",
@@ -237,7 +239,10 @@ fn disk_data(
 }
 
 fn daemon_pid() -> Option<i32> {
-    let raw = std::fs::read_to_string(Config::data_dir().join("daemon.pid")).ok()?;
+    let pid_path = crate::adapters::runtime::paths_from_env()
+        .data_dir
+        .join("daemon.pid");
+    let raw = std::fs::read_to_string(pid_path).ok()?;
     let pid: i32 = raw.trim().parse().ok()?;
     if pid <= 0 {
         return None;
@@ -340,7 +345,12 @@ fn build_dashboard(
             "pid": pid,
             "captureIntervalSecs": config.capture.interval_secs,
             "captureTimeoutMs": config.capture.timeout_ms,
-            "databaseConfigured": config.database.resolved_uri().is_some(),
+            // An environment-provided URI still means the database is
+            // configured; use the same precedence as the daemon.
+            "databaseConfigured": config
+                .database
+                .resolved_uri(&crate::adapters::runtime::EnvSecrets)
+                .is_some(),
             "ocrEnabled": config.ocr.enabled,
             "embeddingsEnabled": config.embeddings.enabled,
             "skipRulesEnabled": config.capture.enforce_skip_list,
@@ -398,7 +408,7 @@ mod tests {
         let now = Utc::now().timestamp_millis();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let store = crate::daemon::store::Store::open(&dir).unwrap();
+            let store = crate::adapters::store::Store::open(&dir).unwrap();
             store.init().await.unwrap();
             store
                 .append("daemon_start", now - 60_000, &serde_json::json!({"pid": 1}))
@@ -451,7 +461,7 @@ mod tests {
         );
 
         rt.block_on(async {
-            let store = crate::daemon::store::Store::open(&dir).unwrap();
+            let store = crate::adapters::store::Store::open(&dir).unwrap();
             store.init().await.unwrap();
             store
                 .append(

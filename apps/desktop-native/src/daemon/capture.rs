@@ -7,10 +7,11 @@
 use anyhow::{Context, Result, bail};
 use png::Decoder;
 use serde::Serialize;
-use std::{io::Cursor, process::Stdio, time::Duration};
+use std::{io::Cursor, process::Stdio, sync::Arc, time::Duration};
 use tokio::{process::Command, time::timeout};
 
 use crate::daemon::config::Config;
+use crate::daemon::ports::Clock;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CaptureResult {
@@ -42,19 +43,22 @@ impl CaptureRegion {
 pub struct Screenshotter {
     command: String,
     timeout: Duration,
+    clock: Arc<dyn Clock>,
 }
 
 impl Screenshotter {
-    pub fn new(cfg: &Config) -> Self {
+    pub fn new(cfg: &Config, clock: Arc<dyn Clock>) -> Self {
         Self {
             command: cfg.capture.screenshot_command.clone(),
             timeout: Duration::from_millis(cfg.capture.timeout_ms.max(100)),
+            clock,
         }
     }
 
     /// Run the configured screenshot command. When `region` is present and
     /// the command is `grim`, add `-g` so only the focused window is grabbed.
     pub async fn capture(&self, region: Option<CaptureRegion>) -> Result<CaptureResult> {
+        let timestamp = self.clock.now_iso();
         let (program, args) = build_capture_command(&self.command, region)?;
         let result = timeout(self.timeout, async {
             Command::new(&program)
@@ -78,7 +82,7 @@ impl Screenshotter {
         if result.stdout.len() > 128 * 1024 * 1024 {
             bail!("screenshot too large ({} bytes)", result.stdout.len());
         }
-        decode_png(&result.stdout, &program)
+        decode_png(&result.stdout, &program, timestamp)
     }
 }
 
@@ -106,7 +110,7 @@ fn build_capture_command(
     Ok((program, parts))
 }
 
-pub fn decode_png(bytes: &[u8], backend: &str) -> Result<CaptureResult> {
+pub fn decode_png(bytes: &[u8], backend: &str, timestamp: String) -> Result<CaptureResult> {
     use sha2::{Digest, Sha256};
     let decoder = Decoder::new(Cursor::new(bytes));
     let mut reader = decoder
@@ -131,7 +135,7 @@ pub fn decode_png(bytes: &[u8], backend: &str) -> Result<CaptureResult> {
     hasher.update(bytes);
     let hash = hex_encode(hasher.finalize().as_slice());
     Ok(CaptureResult {
-        timestamp: crate::daemon::config::now_iso(),
+        timestamp,
         width,
         height,
         rgba,
@@ -149,14 +153,13 @@ pub fn shell_words(s: &str) -> Vec<String> {
     for c in s.chars() {
         match quote {
             Some(q) if c == q => quote = None,
-            Some(_) => current.push(c),
             None if c == '\'' || c == '"' => quote = Some(c),
             None if c.is_whitespace() => {
                 if !current.is_empty() {
                     out.push(std::mem::take(&mut current));
                 }
             }
-            None => current.push(c),
+            Some(_) | None => current.push(c),
         }
     }
     if !current.is_empty() {
@@ -165,7 +168,7 @@ pub fn shell_words(s: &str) -> Vec<String> {
     out
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {

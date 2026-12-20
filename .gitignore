@@ -21,5 +21,8 @@ config.json
 
 # Agent tooling and local config
 .agents/
+.opencode/
+.litopencode/
 opencode.json
 skills-lock.json
+internal/

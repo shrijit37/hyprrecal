@@ -20,7 +20,11 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::daemon::{config::Config, jobs::JobCommand, store::SharedStore};
+use crate::daemon::{
+    config::Config,
+    jobs::JobCommand,
+    ports::{Clock, SharedStore},
+};
 
 pub const SOCKET_NAME: &str = "ipc.sock";
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
@@ -30,11 +34,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Where the GUI expects to find the daemon. `config.daemon.sock_path` wins so
 /// a custom setup can override the default data-dir location on both sides.
-pub fn socket_path(cfg: &Config) -> PathBuf {
-    cfg.daemon
-        .sock_path
-        .clone()
-        .unwrap_or_else(|| Config::data_dir().join(SOCKET_NAME))
+/// The data directory comes from the composition root's resolved paths.
+pub fn socket_path(cfg: &Config, data_dir: &Path) -> PathBuf {
+    crate::daemon::config::resolve_path(cfg.daemon.sock_path.as_deref(), data_dir, SOCKET_NAME)
 }
 
 /// Bind the socket, clearing a stale one from a crashed daemon. Must be called
@@ -65,16 +67,24 @@ pub async fn serve(
     listener: UnixListener,
     store: SharedStore,
     cfg: Arc<Config>,
+    clock: Arc<dyn Clock>,
     job_commands: Option<mpsc::Sender<JobCommand>>,
 ) -> Result<()> {
     loop {
         let (mut stream, _) = listener.accept().await?;
         let store = store.clone();
         let cfg = cfg.clone();
+        let clock = clock.clone();
         let job_commands = job_commands.clone();
         tokio::spawn(async move {
-            if let Err(error) =
-                handle_client(&mut stream, &store, &cfg, job_commands.as_ref()).await
+            if let Err(error) = handle_client(
+                &mut stream,
+                &store,
+                &cfg,
+                clock.as_ref(),
+                job_commands.as_ref(),
+            )
+            .await
             {
                 tracing::warn!(error = %error, "IPC request failed");
             }
@@ -100,6 +110,7 @@ async fn handle_client(
     stream: &mut UnixStream,
     store: &SharedStore,
     cfg: &Config,
+    clock: &dyn Clock,
     job_commands: Option<&mpsc::Sender<JobCommand>>,
 ) -> Result<()> {
     let request = read_request(stream).await?;
@@ -118,9 +129,7 @@ async fn handle_client(
                 pid: std::process::id(),
                 config: cfg,
                 events: store.recent_events(limit).await,
-                activity: store
-                    .activity(chrono::Utc::now().timestamp_millis(), true)
-                    .await,
+                activity: store.activity(clock.now_ms(), true).await,
             };
             let body = serde_json::to_string(&snapshot)?;
             write_response(stream, 200, "OK", &body).await

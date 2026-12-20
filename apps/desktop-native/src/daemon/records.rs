@@ -113,11 +113,18 @@ impl CaptureRecord {
     }
 }
 
-/// Build a deletion tombstone payload for `capture_deleted`.
-pub fn tombstone_payload(run_id: &str, scope: &str, reason: &str, source: &str) -> Value {
+/// Build a deletion tombstone payload for `capture_deleted`. The timestamp is
+/// injected so tombstones stay deterministic under a test clock.
+pub fn tombstone_payload_with(
+    clock: &dyn crate::daemon::ports::Clock,
+    run_id: &str,
+    scope: &str,
+    reason: &str,
+    source: &str,
+) -> Value {
     serde_json::json!({
         "run_id": run_id,
-        "deleted_at": crate::daemon::config::now_iso(),
+        "deleted_at": clock.now_iso(),
         "scope": scope,
         "reason": reason,
         "source": source,
@@ -130,7 +137,6 @@ pub fn tombstone_payload(run_id: &str, scope: &str, reason: &str, source: &str) 
 pub fn join_capture_records(events: &[Value]) -> Vec<CaptureRecord> {
     let mut records: Vec<CaptureRecord> = Vec::new();
     let mut by_run: HashMap<String, usize> = HashMap::new();
-
     for event in events {
         let kind = event
             .get("event_type")
@@ -138,130 +144,153 @@ pub fn join_capture_records(events: &[Value]) -> Vec<CaptureRecord> {
             .unwrap_or("");
         let payload = event.get("payload").unwrap_or(&Value::Null);
         match kind {
-            MANIFEST_EVENT => {
-                let Ok(manifest) = serde_json::from_value::<CaptureManifest>(payload.clone())
-                else {
-                    continue;
-                };
-                if let Some(&index) = by_run.get(&manifest.run_id) {
-                    // Keep the newest manifest for duplicate run ids, but
-                    // never resurrect content a tombstone already removed.
-                    let record = &mut records[index];
-                    record.manifest = manifest;
-                    if record.deleted {
-                        record.manifest.crops.clear();
-                        record.ocr.clear();
-                        record.embeddings.clear();
-                    }
-                    if record.deleted || record.original_deleted {
-                        record.manifest.original.stored = false;
-                        record.manifest.original.path = None;
-                    }
-                    continue;
-                }
-                let index = records.len();
-                by_run.insert(manifest.run_id.clone(), index);
-                records.push(CaptureRecord {
-                    manifest,
-                    ocr: Vec::new(),
-                    embeddings: Vec::new(),
-                    deleted: false,
-                    original_deleted: false,
-                    deletion: None,
-                });
-            }
-            "ocr_result" => {
-                let Some(run_id) = payload.get("run_id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(&index) = by_run.get(run_id) else {
-                    continue;
-                };
-                let link = OcrLink {
-                    text: payload
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    confidence: payload
-                        .get("confidence")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0) as f32,
-                    language: payload
-                        .get("language")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    crop_sha256: payload
-                        .get("crop_sha256")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    crop_path: payload
-                        .get("crop_path")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    region: payload
-                        .get("region")
-                        .cloned()
-                        .and_then(|value| serde_json::from_value(value).ok()),
-                    cached: payload
-                        .get("cached")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                };
-                records[index].ocr.push(link);
-            }
-            "embedding" => {
-                let Some(run_id) = payload.get("run_id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(&index) = by_run.get(run_id) else {
-                    continue;
-                };
-                let Some(id) = payload.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                records[index].embeddings.push(EmbeddingRef {
-                    id: id.to_string(),
-                    model: payload
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    dimensions: payload
-                        .get("dimensions")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize,
-                });
-            }
-            TOMBSTONE_EVENT => {
-                let Ok(tombstone) = serde_json::from_value::<DeletionTombstone>(payload.clone())
-                else {
-                    continue;
-                };
-                let Some(&index) = by_run.get(&tombstone.run_id) else {
-                    continue;
-                };
-                let record = &mut records[index];
-                if tombstone.scope == "original" {
-                    record.original_deleted = true;
-                    record.manifest.original.stored = false;
-                    record.manifest.original.path = None;
-                } else if tombstone.scope == "all" {
-                    record.deleted = true;
-                    record.original_deleted = true;
-                    record.manifest.original.stored = false;
-                    record.manifest.original.path = None;
-                    record.manifest.crops.clear();
-                    record.ocr.clear();
-                    record.embeddings.clear();
-                }
-                record.deletion = Some(tombstone);
-            }
+            MANIFEST_EVENT => apply_manifest(&mut records, &mut by_run, payload),
+            "ocr_result" => apply_ocr_result(&mut records, &by_run, payload),
+            "embedding" => apply_embedding(&mut records, &by_run, payload),
+            TOMBSTONE_EVENT => apply_tombstone(&mut records, &by_run, payload),
             _ => {}
         }
     }
     records
+}
+
+fn apply_manifest(
+    records: &mut Vec<CaptureRecord>,
+    by_run: &mut HashMap<String, usize>,
+    payload: &Value,
+) {
+    let Ok(manifest) = CaptureManifest::deserialize(payload) else {
+        return;
+    };
+    if let Some(&index) = by_run.get(&manifest.run_id) {
+        // Keep the newest manifest for duplicate run ids, but never
+        // resurrect content a tombstone already removed.
+        let record = &mut records[index];
+        record.manifest = manifest;
+        if record.deleted {
+            record.manifest.crops.clear();
+            record.ocr.clear();
+            record.embeddings.clear();
+        }
+        if record.deleted || record.original_deleted {
+            record.manifest.original.stored = false;
+            record.manifest.original.path = None;
+        }
+        return;
+    }
+    let index = records.len();
+    by_run.insert(manifest.run_id.clone(), index);
+    records.push(CaptureRecord {
+        manifest,
+        ocr: Vec::new(),
+        embeddings: Vec::new(),
+        deleted: false,
+        original_deleted: false,
+        deletion: None,
+    });
+}
+
+fn apply_ocr_result(
+    records: &mut [CaptureRecord],
+    by_run: &HashMap<String, usize>,
+    payload: &Value,
+) {
+    let Some(run_id) = payload.get("run_id").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(&index) = by_run.get(run_id) else {
+        return;
+    };
+    let link = OcrLink {
+        text: payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        confidence: payload
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32,
+        language: payload
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        crop_sha256: payload
+            .get("crop_sha256")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        crop_path: payload
+            .get("crop_path")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        region: payload
+            .get("region")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok()),
+        cached: payload
+            .get("cached")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    records[index].ocr.push(link);
+}
+
+fn apply_embedding(
+    records: &mut [CaptureRecord],
+    by_run: &HashMap<String, usize>,
+    payload: &Value,
+) {
+    let Some(run_id) = payload.get("run_id").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(&index) = by_run.get(run_id) else {
+        return;
+    };
+    let Some(id) = payload.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    records[index].embeddings.push(EmbeddingRef {
+        id: id.to_string(),
+        model: payload
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        dimensions: payload
+            .get("dimensions")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(0),
+    });
+}
+
+fn apply_tombstone(
+    records: &mut [CaptureRecord],
+    by_run: &HashMap<String, usize>,
+    payload: &Value,
+) {
+    let Ok(tombstone) = DeletionTombstone::deserialize(payload) else {
+        return;
+    };
+    let Some(&index) = by_run.get(&tombstone.run_id) else {
+        return;
+    };
+    let record = &mut records[index];
+    if tombstone.scope == "original" {
+        record.original_deleted = true;
+        record.manifest.original.stored = false;
+        record.manifest.original.path = None;
+    } else if tombstone.scope == "all" {
+        record.deleted = true;
+        record.original_deleted = true;
+        record.manifest.original.stored = false;
+        record.manifest.original.path = None;
+        record.manifest.crops.clear();
+        record.ocr.clear();
+        record.embeddings.clear();
+    }
+    record.deletion = Some(tombstone);
 }
 
 /// Canonical records that no `scope = all` tombstone hides.
@@ -391,7 +420,13 @@ mod tests {
             ),
             event(
                 TOMBSTONE_EVENT,
-                tombstone_payload("run-a", "original", "curation", "llm"),
+                tombstone_payload_with(
+                    &crate::adapters::runtime::FixedClock(0),
+                    "run-a",
+                    "original",
+                    "curation",
+                    "llm",
+                ),
             ),
         ];
         let records = join_capture_records(&events);
@@ -422,7 +457,13 @@ mod tests {
             event("ocr_result", json!({ "run_id": "run-a", "text": "hidden" })),
             event(
                 TOMBSTONE_EVENT,
-                tombstone_payload("run-a", "all", "user delete", "user"),
+                tombstone_payload_with(
+                    &crate::adapters::runtime::FixedClock(0),
+                    "run-a",
+                    "all",
+                    "user delete",
+                    "user",
+                ),
             ),
         ];
         let records = join_capture_records(&events);

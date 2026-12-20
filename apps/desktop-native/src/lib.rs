@@ -1,6 +1,8 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 #[cfg(feature = "gui")]
 use nsh_core::{element::desktop::window as app_window, prelude::*};
 
+pub mod adapters;
 #[cfg(feature = "gui")]
 mod backend;
 pub mod daemon;

@@ -10,8 +10,9 @@
 //! allow-listed by `chat.allowed_tools`, executed locally, and its result is
 //! fed back to the model as a `tool` message.
 
+use crate::adapters::mcp::McpTool;
 use crate::backend::{notes, private_fs};
-use crate::daemon::{config::Config, mcp::McpTool};
+use crate::daemon::config::Config;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -114,7 +115,7 @@ impl ChatMessage {
 }
 
 /// One tool the model may call, in OpenAI's function format.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
@@ -142,14 +143,16 @@ impl ToolSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatReply {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
 }
 
 fn history_path() -> PathBuf {
-    Config::data_dir().join("chat_history.json")
+    crate::adapters::runtime::paths_from_env()
+        .data_dir
+        .join("chat_history.json")
 }
 
 pub fn load_history() -> Vec<ChatMessage> {
@@ -170,7 +173,7 @@ pub fn save_history(history: &[ChatMessage]) -> Result<()> {
 }
 
 fn config() -> Result<Config> {
-    Config::load_or_default(&Config::default_path())
+    Config::load_or_default(&crate::adapters::runtime::paths_from_env().config_path)
 }
 
 /// Truncate to at most `max_chars` Unicode scalar values without slicing a
@@ -207,7 +210,45 @@ pub fn context_from_snapshot(snapshot: Option<&crate::backend::snapshot::UiSnaps
 
 /// The local tools the model can call, gated by what is configured.
 pub fn local_tool_specs(cfg: &Config) -> Vec<ToolSpec> {
-    let mut tools = vec![
+    let mut tools = core_tool_specs();
+    if cfg.web_search.enabled {
+        tools.push(ToolSpec {
+            name: "web_search".into(),
+            description:
+                "Search the public web for current information. Send only a short query; local capture content is never forwarded automatically.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 10 },
+                },
+                "required": ["query"],
+            }),
+        });
+    }
+    if cfg.embeddings.enabled
+        && cfg.vector_store.enabled
+        && (cfg.vector_store.adapter == "local" || !cfg.vector_store.endpoint.is_empty())
+    {
+        tools.push(ToolSpec {
+            name: "vector_query".into(),
+            description: "Search the user's captured screen-memory embeddings.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "top_k": { "type": "integer", "minimum": 1, "maximum": 32 },
+                },
+                "required": ["query"],
+            }),
+        });
+    }
+    tools.retain(|tool| crate::daemon::config::tool_allowed(&tool.name, &cfg.chat.allowed_tools));
+    tools
+}
+
+fn core_tool_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "read_note".into(),
             description: "Read one local HyprRecal note by id or title.".into(),
@@ -294,56 +335,7 @@ pub fn local_tool_specs(cfg: &Config) -> Vec<ToolSpec> {
                 },
             }),
         },
-    ];
-    if cfg.web_search.enabled {
-        tools.push(ToolSpec {
-            name: "web_search".into(),
-            description:
-                "Search the public web for current information. Send only a short query; local capture content is never forwarded automatically.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 10 },
-                },
-                "required": ["query"],
-            }),
-        });
-    }
-    if cfg.embeddings.enabled
-        && cfg.vector_store.enabled
-        && (cfg.vector_store.adapter == "local" || !cfg.vector_store.endpoint.is_empty())
-    {
-        tools.push(ToolSpec {
-            name: "vector_query".into(),
-            description: "Search the user's captured screen-memory embeddings.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "top_k": { "type": "integer", "minimum": 1, "maximum": 32 },
-                },
-                "required": ["query"],
-            }),
-        });
-    }
-    tools.retain(|tool| local_tool_allowed(&tool.name, &cfg.chat.allowed_tools));
-    tools
-}
-
-/// Exact or trailing-wildcard match, mirroring `McpTool::is_allowed_by` for
-/// local tool names (`"read_*"` covers `read_note`). A bare `"*"` has an empty
-/// prefix and is not a wildcard.
-fn local_tool_allowed(name: &str, allowed: &[String]) -> bool {
-    allowed.iter().any(|entry| {
-        let entry = entry.trim();
-        if entry == name {
-            return true;
-        }
-        entry
-            .strip_suffix('*')
-            .is_some_and(|prefix| !prefix.is_empty() && name.starts_with(prefix))
-    })
+    ]
 }
 
 /// Send the conversation plus local context and the available tools.
@@ -454,7 +446,7 @@ pub fn execute_local_tool(
     allowed: &[String],
     events: &[Value],
 ) -> Result<String> {
-    if !local_tool_allowed(name, allowed) {
+    if !crate::daemon::config::tool_allowed(name, allowed) {
         bail!("tool '{name}' is not in chat.allowed_tools");
     }
     let args: Value = if arguments.trim().is_empty() {
@@ -468,9 +460,9 @@ pub fn execute_local_tool(
         "vector_query" => vector_query(&args),
         "search_captures" => search_captures(&args, events),
         "get_capture" => get_capture(&args, events),
-        "list_summaries" => list_summaries(&args, events),
-        "list_projects" => list_projects(&args, events),
-        "memory_insights" => memory_insights(&args, events),
+        "list_summaries" => Ok(list_summaries(&args, events)),
+        "list_projects" => Ok(list_projects(&args, events)),
+        "memory_insights" => Ok(memory_insights(&args, events)),
         "web_search" => web_search(&args),
         other => bail!("unknown local tool '{other}'"),
     }
@@ -511,41 +503,41 @@ fn get_capture(args: &Value, events: &[Value]) -> Result<String> {
     }
 }
 
-fn list_summaries(args: &Value, events: &[Value]) -> Result<String> {
+fn list_summaries(args: &Value, events: &[Value]) -> String {
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(10)
         .clamp(1, 20) as usize;
     let period = args.get("period").and_then(Value::as_str);
-    Ok(json!({
+    json!({
         "summaries": crate::daemon::insight::summary_events(events, period, limit),
     })
-    .to_string())
+    .to_string()
 }
 
-fn list_projects(args: &Value, events: &[Value]) -> Result<String> {
+fn list_projects(args: &Value, events: &[Value]) -> String {
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(10)
         .clamp(1, 50) as usize;
-    Ok(json!({
+    json!({
         "projects": crate::daemon::insight::project_events(events, limit),
     })
-    .to_string())
+    .to_string()
 }
 
-fn memory_insights(args: &Value, events: &[Value]) -> Result<String> {
+fn memory_insights(args: &Value, events: &[Value]) -> String {
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(5)
         .clamp(1, 20) as usize;
-    Ok(json!({
+    json!({
         "insights": crate::daemon::insight::memory_insight_events(events, limit),
     })
-    .to_string())
+    .to_string()
 }
 
 fn web_search(args: &Value) -> Result<String> {
@@ -558,8 +550,9 @@ fn web_search(args: &Value) -> Result<String> {
         .get("limit")
         .and_then(Value::as_u64)
         .map(|n| n as usize);
-    let results = crate::daemon::web_search::search(&cfg, query, limit)?;
-    Ok(crate::daemon::web_search::results_json(&results).to_string())
+    let secrets: &dyn crate::daemon::ports::SecretSource = &crate::adapters::runtime::EnvSecrets;
+    let results = crate::adapters::web_search::search(secrets, &cfg, query, limit)?;
+    Ok(crate::adapters::web_search::results_json(&results).to_string())
 }
 
 fn read_note(args: &Value) -> Result<String> {
@@ -630,12 +623,13 @@ fn vector_query(args: &Value) -> Result<String> {
     )
     .context("embedding response vector was not a list of numbers")?;
     if cfg.vector_store.adapter == "local" {
-        let matches = crate::daemon::vector::query_local(
-            &crate::daemon::vector::store_path(&cfg),
+        let data_dir = crate::adapters::runtime::paths_from_env().data_dir;
+        let matches = crate::adapters::vector::query_local(
+            &crate::adapters::vector::path_in(&data_dir, &cfg.vector_store.collection),
             &vector,
             top_k,
         )?;
-        return Ok(crate::daemon::vector::matches_json(&matches).to_string());
+        return Ok(crate::adapters::vector::matches_json(&matches).to_string());
     }
     let result = post_json(
         &cfg.vector_store.endpoint,
@@ -664,9 +658,9 @@ fn post_json(endpoint: &str, api_key_env: &str, payload: &Value, timeout_ms: u64
         .build()
         .context("building HTTP client")?;
     let mut request = client.post(endpoint).json(payload);
+    let secrets: &dyn crate::daemon::ports::SecretSource = &crate::adapters::runtime::EnvSecrets;
     if !api_key_env.is_empty()
-        && let Ok(key) = std::env::var(api_key_env)
-        && !key.is_empty()
+        && let Some(key) = secrets.get(api_key_env)
     {
         request = request.bearer_auth(key);
     }
@@ -785,7 +779,10 @@ mod tests {
         cfg.chat.allowed_tools = vec!["*".into()];
         assert!(local_tool_specs(&cfg).is_empty());
         cfg.chat.allowed_tools = vec![" * ".into()];
-        assert!(!local_tool_allowed("read_note", &cfg.chat.allowed_tools));
+        assert!(!crate::daemon::config::tool_allowed(
+            "read_note",
+            &cfg.chat.allowed_tools
+        ));
         cfg.chat.allowed_tools = vec!["read_*".into()];
         let names: Vec<String> = local_tool_specs(&cfg)
             .into_iter()

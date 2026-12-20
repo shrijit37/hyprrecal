@@ -5,13 +5,15 @@
       "activity-inactive": "oklch(0.64 0.012 260)",
       "activity-skipped": "oklch(0.56 0.21 27)",
       "activity-pending": "oklch(0.66 0.16 82)",
-      "activity-processed": "oklch(0.56 0.17 150)"
+      "activity-processed": "oklch(0.56 0.17 150)",
+      "scrim": "oklch(0.15 0.01 260)"
     },
     "dark": {
       "activity-inactive": "oklch(0.58 0.012 260)",
       "activity-skipped": "oklch(0.68 0.19 24)",
       "activity-pending": "oklch(0.80 0.15 84)",
-      "activity-processed": "oklch(0.72 0.16 150)"
+      "activity-processed": "oklch(0.72 0.16 150)",
+      "scrim": "oklch(0.04 0.005 260)"
     }
   }
 }

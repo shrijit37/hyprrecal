@@ -94,7 +94,12 @@ impl GrayImage {
 
 /// Stats for an unchanged frame. Lets the capture loop skip gray conversion
 /// and pixel diffing when the screenshot bytes match the previous frame.
-pub fn no_change_stats(width: u32, height: u32, cfg: &DiffConfig) -> Result<DiffStats> {
+pub fn no_change_stats(
+    width: u32,
+    height: u32,
+    cfg: &DiffConfig,
+    computed_at: String,
+) -> Result<DiffStats> {
     if width == 0 || height == 0 {
         bail!("frame dimensions must be non-zero");
     }
@@ -113,7 +118,7 @@ pub fn no_change_stats(width: u32, height: u32, cfg: &DiffConfig) -> Result<Diff
         components: 0,
         is_idle: true,
         regions: Vec::new(),
-        computed_at: crate::daemon::config::now_iso(),
+        computed_at,
     })
 }
 
@@ -123,6 +128,7 @@ pub fn compute(
     curr: &GrayImage,
     cfg: &DiffConfig,
     max_regions: usize,
+    computed_at: String,
 ) -> Result<DiffStats> {
     if prev.width != curr.width || prev.height != curr.height {
         bail!(
@@ -212,7 +218,7 @@ pub fn compute(
         components: if is_idle { 0 } else { regions.len() },
         is_idle,
         regions,
-        computed_at: crate::daemon::config::now_iso(),
+        computed_at,
     })
 }
 
@@ -332,11 +338,15 @@ mod tests {
         GrayImage::new(w, h, vec![v; w as usize * h as usize]).unwrap()
     }
 
+    fn fixed_iso() -> String {
+        "2026-01-02T12:00:00.000Z".to_string()
+    }
+
     #[test]
     fn no_diff_is_idle() {
         let cfg = DiffConfig::default();
         let a = img(10, 10, 100);
-        let stats = compute(&a, &a, &cfg, 16).unwrap();
+        let stats = compute(&a, &a, &cfg, 16, fixed_iso()).unwrap();
         assert!(stats.is_idle);
         assert_eq!(stats.changed_pixels, 0);
         assert!(stats.regions.is_empty());
@@ -352,7 +362,7 @@ mod tests {
         let mut a = img(10, 10, 0);
         a.pixels[5 * 10 + 5] = 255;
         let b = img(10, 10, 0);
-        let stats = compute(&b, &a, &cfg, 16).unwrap();
+        let stats = compute(&b, &a, &cfg, 16, fixed_iso()).unwrap();
         assert!(!stats.is_idle);
         assert_eq!(stats.regions.len(), 1);
         assert_eq!(stats.regions[0].x, 5);
@@ -371,7 +381,7 @@ mod tests {
             let mut a = img(4, 4, 0);
             a.pixels[1] = 255;
             let b = img(4, 4, 0);
-            assert!(!compute(&b, &a, &cfg, 16).unwrap().is_idle);
+            assert!(!compute(&b, &a, &cfg, 16, fixed_iso()).unwrap().is_idle);
         }
     }
 
@@ -385,7 +395,7 @@ mod tests {
         let mut a = img(20, 20, 0);
         a.pixels[0] = 255;
         let b = img(20, 20, 0);
-        let stats = compute(&b, &a, &cfg, 16).unwrap();
+        let stats = compute(&b, &a, &cfg, 16, fixed_iso()).unwrap();
         assert!(stats.regions.is_empty());
         assert!(stats.is_idle);
     }
@@ -403,7 +413,7 @@ mod tests {
             a.pixels[10 * 20 + x] = 255;
         }
         let b = img(20, 20, 0);
-        let stats = compute(&b, &a, &cfg, 2).unwrap();
+        let stats = compute(&b, &a, &cfg, 2, fixed_iso()).unwrap();
         assert!(stats.regions.len() <= 2);
     }
 
@@ -412,15 +422,15 @@ mod tests {
         let cfg = DiffConfig::default();
         let zero_width_a = GrayImage::new(0, 4, vec![]).unwrap();
         let zero_width_b = GrayImage::new(0, 4, vec![]).unwrap();
-        assert!(compute(&zero_width_a, &zero_width_b, &cfg, 16).is_err());
+        assert!(compute(&zero_width_a, &zero_width_b, &cfg, 16, fixed_iso()).is_err());
         let zero_height_a = GrayImage::new(4, 0, vec![]).unwrap();
         let zero_height_b = GrayImage::new(4, 0, vec![]).unwrap();
-        assert!(compute(&zero_height_a, &zero_height_b, &cfg, 16).is_err());
+        assert!(compute(&zero_height_a, &zero_height_b, &cfg, 16, fixed_iso()).is_err());
 
         // A zero-area previous frame must not reach `prev.pixels[i]`.
         let empty_prev = GrayImage::new(0, 0, vec![]).unwrap();
         let one_pixel = GrayImage::new(1, 1, vec![0]).unwrap();
-        assert!(compute(&empty_prev, &one_pixel, &cfg, 16).is_err());
+        assert!(compute(&empty_prev, &one_pixel, &cfg, 16, fixed_iso()).is_err());
     }
 
     #[test]

@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Headless UI tests: the real root component, mounted with the engine.
 //!
 //! Each test gets an isolated config/data directory so it never reads or
@@ -44,7 +45,9 @@ fn every_page_renders_and_navigates() {
     app.wait_for("Dashboard").unwrap();
 
     app.press("Timeline").unwrap();
-    app.wait_for("Capture runs").unwrap();
+    app.wait_for("Screenshot stage").unwrap();
+    app.wait_for("Last 24 hours").unwrap();
+    app.wait_for("No capture run in this block").unwrap();
 
     app.press("Projects").unwrap();
     app.wait_for("Inferred projects").unwrap();
@@ -127,33 +130,139 @@ fn notes_roundtrip_through_the_local_store() {
     app.wait_for("Untitled note").unwrap();
 }
 
-/// Seed a real LevelDB log plus a crop and a description, then open the
-/// timeline and its screenshot viewer. This exercises the same read path
-/// the daemon serves, without a daemon.
+/// Seed a real LevelDB log, a manifest, a crop, OCR text and a description
+/// for a cropped-diff run, then check that the stage maps the changed region
+/// on the original frame geometry without showing a separate crop image or
+/// an enlarge control.
 #[test]
 fn timeline_shows_a_capture_run_and_its_crops() {
+    use hyprrecal_desktop_native::daemon::{
+        diff::{DiffAlgorithm, DiffStats, Rect},
+        focus::{FocusInfo, WindowContext},
+        records::{
+            CaptureManifest, MANIFEST_EVENT, MANIFEST_SCHEMA_VERSION, ManifestCrop, OriginalImage,
+        },
+    };
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{Clock, ColorScheme, Environment, Points, Size};
+    use std::time::Duration;
+
     let (_guard, dir) = isolate("timeline");
     let data = dir.join("data");
     std::fs::create_dir_all(data.join("leveldb")).unwrap();
+    let crop_dir = data.join("crops").join("run-test-1");
+    std::fs::create_dir_all(&crop_dir).unwrap();
+    // A valid 1×1 transparent PNG.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x38,
+        0xa1, 0x61, 0xf3, 0x1f, 0x00, 0x05, 0x14, 0x02, 0x2c, 0x1d, 0x50, 0x4f, 0x04, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let crop_path = crop_dir.join("0001.png");
+    std::fs::write(&crop_path, PNG_1X1).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let captured = iso_ms(now);
+    let region = Rect {
+        x: 320,
+        y: 240,
+        width: 480,
+        height: 270,
+    };
+    let manifest = CaptureManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        run_id: "run-test-1".into(),
+        captured_at: captured.clone(),
+        trigger: "interval".into(),
+        focus: FocusInfo {
+            class: "dev.hyprrecal".into(),
+            title: "HyprRecal Docs".into(),
+            workspace_id: 1,
+            workspace_name: "1".into(),
+            ..Default::default()
+        },
+        window: WindowContext {
+            process: Some("nsh-app-hyprrec".into()),
+            browser_tab: Some("https://nsh.dev/docs".into()),
+            terminal_child: None,
+            terminal_cwd: None,
+        },
+        original: OriginalImage {
+            width: 1920,
+            height: 1080,
+            sha256: "frame-sha".into(),
+            bytes: 2048,
+            stored: false,
+            path: None,
+            retention_mode: "cropped_diff".into(),
+        },
+        crops: vec![ManifestCrop {
+            region: region.clone(),
+            path: crop_path.display().to_string(),
+            sha256: "crop-sha".into(),
+            bytes: PNG_1X1.len(),
+        }],
+        diff: DiffStats {
+            algorithm: DiffAlgorithm::AbsDiff,
+            width: 1920,
+            height: 1080,
+            threshold: 20,
+            changed_pixels: 128,
+            changed_ratio: 0.01,
+            components: 1,
+            is_idle: false,
+            regions: vec![region.clone()],
+            computed_at: captured.clone(),
+        },
+    };
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let store =
-            hyprrecal_desktop_native::daemon::store::Store::open(&data.join("leveldb")).unwrap();
+            hyprrecal_desktop_native::adapters::store::Store::open(&data.join("leveldb")).unwrap();
         store.init().await.unwrap();
         store
-            .append_now(
-                "capture_run",
+            .append("daemon_start", now, &serde_json::json!({ "pid": 1 }))
+            .await
+            .unwrap();
+        store
+            .append(
+                MANIFEST_EVENT,
+                now,
+                &serde_json::to_value(&manifest).unwrap(),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "ocr_result",
+                now + 100,
                 &serde_json::json!({
                     "run_id": "run-test-1",
-                    "status": "changed",
-                    "diff": { "changed_pixels": 12, "regions": 1 },
+                    "text": "fn main() { draw(); }",
+                    "confidence": 0.88,
+                    "language": "eng",
+                    "region": { "x": 320, "y": 240, "width": 480, "height": 270 },
                 }),
             )
             .await
             .unwrap();
         store
-            .append_now("daemon_start", &serde_json::json!({ "pid": 1 }))
+            .append(
+                "capture_run",
+                now + 200,
+                &serde_json::json!({
+                    "run_id": "run-test-1",
+                    "status": "changed",
+                    "started_at": captured,
+                    "diff": {
+                        "changed_pixels": 12,
+                        "changed_ratio": 0.01,
+                        "regions": 1,
+                    },
+                }),
+            )
             .await
             .unwrap();
         store.flush().await.unwrap();
@@ -161,18 +270,6 @@ fn timeline_shows_a_capture_run_and_its_crops() {
     });
     drop(rt);
     wait_until_log_readable(&data.join("leveldb"));
-
-    let crop_dir = data.join("crops").join("run-test-1");
-    std::fs::create_dir_all(&crop_dir).unwrap();
-    // A valid 1×1 transparent PNG.
-    const PNG_1X1: &[u8] = &[
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
-        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
-        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
-        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
-    std::fs::write(crop_dir.join("0001.png"), PNG_1X1).unwrap();
     std::fs::write(
         data.join("capture_descriptions.json"),
         serde_json::json!({
@@ -187,19 +284,878 @@ fn timeline_shows_a_capture_run_and_its_crops() {
     )
     .unwrap();
 
-    let mut app = Headless::start(EngineConfig::new(Root::of::<App>())).unwrap();
+    let mut config = EngineConfig::new(Root::of::<App>());
+    config.clock = Clock::manual(std::time::SystemTime::now());
+    config.viewport = Size::new(Points(1200.0), Points(780.0));
+    config.environment = Environment {
+        os: Os::Linux,
+        idiom: Idiom::Desktop,
+        color_scheme: ColorScheme::Light,
+        ..Environment::default()
+    };
+    let mut app = Headless::start(config).unwrap();
     app.wait_for("HyprRecal").unwrap();
     app.press("Timeline").unwrap();
-    app.wait_for("Capture runs").unwrap();
-    app.wait_for("Open").unwrap();
-    app.press("Open").unwrap();
-    app.wait_for("#1").unwrap();
-    app.wait_for("1×1").unwrap();
-    app.wait_for("0 KB").unwrap();
+    app.wait_for("Screenshot stage").unwrap();
+    app.wait_for("run-test-1").unwrap();
+    // Cropped-diff runs keep only changed regions. The stage maps the region
+    // on the original frame geometry; it does not show the crop as an image.
+    app.wait_for("Frame not retained").unwrap();
+    app.wait_for("1920×1080").unwrap();
+    app.wait_for("1 changed region").unwrap();
+    app.wait_for(
+        "Full screenshot was not retained: cropped_diff stores changed regions only. The stage maps the retained regions on the original frame; hover or focus a region for extracted text.",
+    )
+    .unwrap();
+    assert!(
+        app.screen()
+            .layout("id:stage-frame-image")
+            .unwrap()
+            .is_none(),
+        "a crop must not be presented as a separate frame image"
+    );
+    assert!(
+        !app.screen()
+            .matches("label:Enlarge full screenshot")
+            .unwrap(),
+        "there is no full screenshot to enlarge"
+    );
+    let canvas = app
+        .screen()
+        .layout("id:stage-canvas")
+        .unwrap()
+        .expect("stage canvas is laid out");
+    assert!(
+        canvas.bounds.size.width.0 > 10.0 && canvas.bounds.size.height.0 > 10.0,
+        "stage canvas has a non-zero box: {:?}",
+        canvas.bounds
+    );
+    assert!(
+        !canvas.clipped,
+        "stage canvas is not clipped: {:?}",
+        canvas.bounds
+    );
+    let aspect = canvas.bounds.size.width.0 / canvas.bounds.size.height.0;
+    assert!(
+        (aspect - 16.0 / 9.0).abs() < 0.05,
+        "stage canvas keeps the original 16:9 frame aspect: {aspect}"
+    );
+    let block = app
+        .screen()
+        .layout("id:stage-region-0")
+        .unwrap()
+        .expect("changed region block is laid out");
+    let rel_x = block.bounds.origin.x.0 - canvas.bounds.origin.x.0;
+    let rel_y = block.bounds.origin.y.0 - canvas.bounds.origin.y.0;
+    let expected_x = canvas.bounds.size.width.0 * 320.0 / 1920.0;
+    let expected_y = canvas.bounds.size.height.0 * 240.0 / 1080.0;
+    let expected_w = canvas.bounds.size.width.0 * 480.0 / 1920.0;
+    let expected_h = canvas.bounds.size.height.0 * 270.0 / 1080.0;
+    assert!(
+        (rel_x - expected_x).abs() < 2.5 && (rel_y - expected_y).abs() < 2.5,
+        "region block sits at its mapped coordinates: {block:?} in {canvas:?}"
+    );
+    assert!(
+        (block.bounds.size.width.0 - expected_w).abs() < 2.5
+            && (block.bounds.size.height.0 - expected_h).abs() < 2.5,
+        "region block has its mapped size: {block:?} in {canvas:?}"
+    );
+    assert!(
+        !app.shows("Extracted text"),
+        "region details stay hidden until hover or focus"
+    );
+
+    // Hovering the changed-region block blurs and darkens the background and
+    // shows the region's extracted text and capture details.
+    app.hover("id:stage-region-0").unwrap();
+    app.run_for(Duration::from_millis(220)).unwrap();
+    app.wait_for("Extracted text").unwrap();
+    app.wait_for("Region 1 of 1").unwrap();
+    app.wait_for("480×270 at 320, 240").unwrap();
+    app.wait_for("Crop retained").unwrap();
+    app.wait_for("fn main() { draw(); }").unwrap();
+    app.wait_for("OCR · 88% · eng").unwrap();
+    app.wait_for("Details").unwrap();
+    app.wait_for("HyprRecal Docs").unwrap();
+    app.wait_for("dev.hyprrecal").unwrap();
+    app.wait_for("interval · cropped_diff").unwrap();
+    app.wait_for("1920×1080 · full frame not retained").unwrap();
+    app.wait_for("1920×1080 · not retained").unwrap();
+    let scrim = app
+        .screen()
+        .view_style("id:stage-scrim")
+        .unwrap()
+        .expect("stage scrim has a style");
+    assert!(
+        scrim.opacity > 0.3,
+        "hovering a region darkens the stage background: {scrim:?}"
+    );
+
+    // Moving the pointer off the region closes the details and clears the
+    // scrim.
+    app.hover("text:Screenshot stage").unwrap();
+    app.run_for(Duration::from_millis(160)).unwrap();
+    app.wait_for_gone("Extracted text", Duration::from_secs(1))
+        .unwrap();
+    let scrim = app
+        .screen()
+        .view_style("id:stage-scrim")
+        .unwrap()
+        .expect("stage scrim has a style");
+    assert!(
+        scrim.opacity < 0.01,
+        "the scrim clears when no region is active: {scrim:?}"
+    );
+
+    // The expandable activity section shows the selected block, saved
+    // description and structured events.
+    app.wait_for("Selected block").unwrap();
+    app.wait_for("Selected run").unwrap();
     app.wait_for("Saved description").unwrap();
     app.wait_for("User").unwrap();
     app.wait_for("Edited an editor buffer.").unwrap();
-    app.wait_for("Changed regions").unwrap();
+    app.wait_for("Block events").unwrap();
+
+    // The time bar stays at the bottom of the viewport while the activity
+    // section is expanded at the default window size.
+    let bar = app
+        .screen()
+        .layout("label:/Last 24 hours activity/")
+        .unwrap()
+        .unwrap();
+    assert!(!bar.clipped, "the time bar is not clipped by the viewport");
+    assert!(
+        bar.bounds.origin.y.0 + bar.bounds.size.height.0 <= 780.0,
+        "the time bar sits at the bottom of the viewport: {:?}",
+        bar.bounds
+    );
+
+    // The activity section starts expanded and collapses through its
+    // keyboard button.
+    app.press("Activity").unwrap();
+    app.wait_for_gone("Selected block", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.press("Activity").unwrap();
+    app.wait_for("Selected block").unwrap();
+
+    // A draft edit survives the five-second snapshot refresh.
+    let draft = "Edited a second time.";
+    let description_field = "id:run-description";
+    assert_eq!(
+        app.screen().input_text(description_field).unwrap(),
+        Some("Edited an editor buffer.")
+    );
+    app.clear(description_field).unwrap();
+    app.type_text(description_field, draft).unwrap();
+    app.run_for(std::time::Duration::from_secs(6)).unwrap();
+    assert_eq!(
+        app.screen().input_text(description_field).unwrap(),
+        Some(draft)
+    );
+    app.press("Save description").unwrap();
+    app.wait_for("Capture description saved.").unwrap();
+    app.wait_for(draft).unwrap();
+
+    assert_no_raw_dumps(&app);
+}
+
+/// Narrow windows reflow the shell, keep primary actions reachable, and
+/// keep the Timeline stage, region panel, and time bar inside the viewport.
+#[test]
+fn compact_window_reflows_shell_and_timeline() {
+    use hyprrecal_desktop_native::daemon::{
+        diff::{DiffAlgorithm, DiffStats, Rect},
+        focus::{FocusInfo, WindowContext},
+        records::{
+            CaptureManifest, MANIFEST_EVENT, MANIFEST_SCHEMA_VERSION, ManifestCrop, OriginalImage,
+        },
+    };
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{Clock, ColorScheme, Environment, Points, Size};
+    use std::time::{Duration, SystemTime};
+
+    let (_guard, dir) = isolate("compact-window");
+    let data = dir.join("data");
+    std::fs::create_dir_all(data.join("leveldb")).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let captured = iso_ms(now);
+    let region = Rect {
+        x: 320,
+        y: 240,
+        width: 480,
+        height: 270,
+    };
+    let manifest = CaptureManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        run_id: "run-compact".into(),
+        captured_at: captured.clone(),
+        trigger: "interval".into(),
+        focus: FocusInfo {
+            class: "dev.hyprrecal".into(),
+            title: "HyprRecal".into(),
+            workspace_id: 2,
+            workspace_name: "2".into(),
+            ..Default::default()
+        },
+        window: WindowContext::default(),
+        original: OriginalImage {
+            width: 1920,
+            height: 1080,
+            sha256: "frame-sha".into(),
+            bytes: 2048,
+            stored: false,
+            path: None,
+            retention_mode: "cropped_diff".into(),
+        },
+        crops: vec![ManifestCrop {
+            region: region.clone(),
+            path: "/tmp/run-compact-000.png".into(),
+            sha256: "crop-sha".into(),
+            bytes: 1024,
+        }],
+        diff: DiffStats {
+            algorithm: DiffAlgorithm::AbsDiff,
+            width: 1920,
+            height: 1080,
+            threshold: 20,
+            changed_pixels: 128,
+            changed_ratio: 0.01,
+            components: 1,
+            is_idle: false,
+            regions: vec![region],
+            computed_at: captured.clone(),
+        },
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store =
+            hyprrecal_desktop_native::adapters::store::Store::open(&data.join("leveldb")).unwrap();
+        store.init().await.unwrap();
+        store
+            .append("daemon_start", now, &serde_json::json!({ "pid": 1 }))
+            .await
+            .unwrap();
+        store
+            .append(
+                MANIFEST_EVENT,
+                now,
+                &serde_json::to_value(&manifest).unwrap(),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "capture_run",
+                now + 200,
+                &serde_json::json!({
+                    "run_id": "run-compact",
+                    "status": "changed",
+                    "started_at": captured,
+                    "diff": {
+                        "changed_pixels": 128,
+                        "changed_ratio": 0.01,
+                        "regions": 1,
+                    },
+                }),
+            )
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+        store.close().await.unwrap();
+    });
+    drop(rt);
+    wait_until_log_readable(&data.join("leveldb"));
+
+    let mut config = EngineConfig::new(Root::of::<App>());
+    config.clock = Clock::manual(SystemTime::now());
+    config.viewport = Size::new(Points(1200.0), Points(780.0));
+    config.environment = Environment {
+        os: Os::Linux,
+        idiom: Idiom::Desktop,
+        color_scheme: ColorScheme::Light,
+        ..Environment::default()
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    let wide_sidebar = app.screen().layout("id:sidebar").unwrap().unwrap();
+    assert!(
+        !wide_sidebar.hidden && wide_sidebar.bounds.size.width.0 >= 200.0,
+        "the sidebar shows at desktop width: {wide_sidebar:?}"
+    );
+
+    // Resize to the narrow tiled width that previously clipped the page.
+    app.set_viewport(Size::new(Points(360.0), Points(640.0)))
+        .unwrap();
+    app.wait_for("Start daemon").unwrap();
+    app.wait_for("Refresh").unwrap();
+    let narrow_sidebar = app.screen().layout("id:sidebar").unwrap();
+    assert!(
+        narrow_sidebar
+            .as_ref()
+            .is_none_or(|sidebar| sidebar.hidden || sidebar.bounds.size.width.0 < 1.0),
+        "the fixed sidebar collapses below the breakpoint: {narrow_sidebar:?}"
+    );
+    let compact_header = app
+        .screen()
+        .layout("id:compact-header")
+        .unwrap()
+        .expect("compact navigation header shows");
+    assert!(
+        !compact_header.hidden && compact_header.bounds.size.width.0 <= 360.0,
+        "compact navigation fits the window: {compact_header:?}"
+    );
+    let main = app.screen().layout("id:main-content").unwrap().unwrap();
+    assert!(
+        main.bounds.size.width.0 <= 360.5 && !main.clipped,
+        "main content fits the window: {main:?}"
+    );
+    for action in ["Start daemon", "Refresh"] {
+        let control = app
+            .screen()
+            .layout(&format!("text:{action}"))
+            .unwrap()
+            .unwrap_or_else(|| panic!("{action} is reachable at narrow width"));
+        assert!(
+            !control.clipped && control.bounds.origin.x.0 + control.bounds.size.width.0 <= 360.5,
+            "{action} stays inside the viewport: {control:?}"
+        );
+    }
+
+    app.press("Timeline").unwrap();
+    app.wait_for("Screenshot stage").unwrap();
+    app.wait_for("run-compact").unwrap();
+    let canvas = app
+        .screen()
+        .layout("id:stage-canvas")
+        .unwrap()
+        .expect("stage canvas is laid out at narrow width");
+    assert!(
+        !canvas.clipped
+            && canvas.bounds.size.width.0 > 100.0
+            && canvas.bounds.origin.x.0 >= 0.0
+            && canvas.bounds.origin.x.0 + canvas.bounds.size.width.0 <= 360.5,
+        "stage canvas stays inside the narrow viewport: {canvas:?}"
+    );
+    let narrow_canvas_width = canvas.bounds.size.width.0;
+    let wrapper = app
+        .screen()
+        .layout("id:stage-wrapper")
+        .unwrap()
+        .expect("stage wrapper is laid out at narrow width");
+    assert!(
+        canvas.bounds.origin.x.0 >= wrapper.bounds.origin.x.0 - 0.5
+            && canvas.bounds.origin.y.0 >= wrapper.bounds.origin.y.0 - 0.5
+            && canvas.bounds.origin.x.0 + canvas.bounds.size.width.0
+                <= wrapper.bounds.origin.x.0 + wrapper.bounds.size.width.0 + 0.5
+            && canvas.bounds.origin.y.0 + canvas.bounds.size.height.0
+                <= wrapper.bounds.origin.y.0 + wrapper.bounds.size.height.0 + 0.5,
+        "stage canvas fits inside its wrapper: canvas={:?}, wrapper={:?}",
+        canvas.bounds,
+        wrapper.bounds
+    );
+    let block = app
+        .screen()
+        .layout("id:stage-region-0")
+        .unwrap()
+        .expect("changed region is mapped at narrow width");
+    assert!(!block.clipped, "region block is not clipped: {block:?}");
+    app.hover("id:stage-region-0").unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    app.wait_for("Extracted text").unwrap();
+    let panel = app
+        .screen()
+        .layout("id:stage-region-panel")
+        .unwrap()
+        .expect("region panel is laid out");
+    assert!(
+        !panel.clipped
+            && panel.bounds.origin.x.0 >= 0.0
+            && panel.bounds.origin.x.0 + panel.bounds.size.width.0 <= 360.5,
+        "region panel fits the narrow viewport: {panel:?}"
+    );
+    let bar = app
+        .screen()
+        .layout("label:/Last 24 hours activity/")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !bar.clipped && bar.bounds.origin.y.0 + bar.bounds.size.height.0 <= 640.5,
+        "the time bar stays visible at narrow width: {bar:?}"
+    );
+
+    // Every page lays out inside the narrow viewport without horizontal
+    // overflow outside scroll regions.
+    app.press("Dashboard").unwrap();
+    app.wait_for("Captures today").unwrap();
+    for page in [
+        "Dashboard",
+        "Projects",
+        "Summaries",
+        "Chat",
+        "Notes",
+        "Settings",
+        "Privacy / Data",
+        "Timeline",
+    ] {
+        app.press(page).unwrap();
+        app.run_for(Duration::from_millis(80)).unwrap();
+        let nodes = app.screen().layout_nodes();
+        let by_id: std::collections::HashMap<_, _> =
+            nodes.iter().map(|node| (node.id, node)).collect();
+        for node in &nodes {
+            if node.hidden {
+                continue;
+            }
+            if let Some(text) = &node.text {
+                let b = text.content;
+                if b.origin.x.0 < -0.5 || b.origin.x.0 + b.size.width.0 > 360.5 {
+                    // Text inside a horizontal scroll region (the compact
+                    // navigation or a data table) may extend past the
+                    // viewport by design.
+                    let mut parent = node.parent;
+                    let mut scrollable = false;
+                    while let Some(ancestor) = by_id.get(&parent) {
+                        if ancestor.scroll.is_some() {
+                            scrollable = true;
+                            break;
+                        }
+                        if ancestor.parent == ancestor.id {
+                            break;
+                        }
+                        parent = ancestor.parent;
+                    }
+                    assert!(
+                        scrollable,
+                        "page {page} text {:?} overflows the viewport without a scroll region: {:?}",
+                        text.text, b
+                    );
+                }
+            }
+        }
+    }
+
+    // A short window keeps the compact time bar pinned and scrolls the stage
+    // instead of collapsing the screenshot stage or clipping the bar.
+    app.set_viewport(Size::new(Points(360.0), Points(360.0)))
+        .unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+    let short_bar = app
+        .screen()
+        .layout("label:/Last 24 hours activity/")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !short_bar.clipped
+            && short_bar.bounds.origin.y.0 >= 0.0
+            && short_bar.bounds.origin.y.0 + short_bar.bounds.size.height.0 <= 360.5,
+        "the time bar stays visible in a short window: {short_bar:?}"
+    );
+    let short_bar_card = app
+        .screen()
+        .layout("id:time-bar-card")
+        .unwrap()
+        .expect("compact time bar card is laid out");
+    assert!(
+        !short_bar_card.clipped && short_bar_card.bounds.size.height.0 <= 110.0,
+        "the compact time bar stays short: {short_bar_card:?}"
+    );
+    let short_canvas = app
+        .screen()
+        .layout("id:stage-canvas")
+        .unwrap()
+        .expect("stage canvas stays laid out in a short window");
+    assert!(
+        short_canvas.bounds.size.width.0 > 40.0 && short_canvas.bounds.size.height.0 > 40.0,
+        "the stage canvas keeps a usable size in a short window: {short_canvas:?}"
+    );
+    let nodes = app.screen().layout_nodes();
+    let by_id: std::collections::HashMap<_, _> = nodes.iter().map(|node| (node.id, node)).collect();
+    let wrapper = nodes
+        .iter()
+        .find(|node| node.test_id.as_deref() == Some("stage-wrapper"))
+        .expect("stage wrapper is laid out in a short window");
+    let mut parent = wrapper.parent;
+    let mut scrollable = false;
+    while let Some(ancestor) = by_id.get(&parent) {
+        if ancestor.scroll.is_some() {
+            scrollable = true;
+            break;
+        }
+        if ancestor.parent == ancestor.id {
+            break;
+        }
+        parent = ancestor.parent;
+    }
+    assert!(
+        scrollable,
+        "a short window scrolls the stage instead of clipping it"
+    );
+
+    // A wide but short window (800x500) is the range that used to overflow:
+    // the activity section starts expanded at this width, so the stage must
+    // scroll while the time bar stays pinned and visible.
+    app.set_viewport(Size::new(Points(800.0), Points(500.0)))
+        .unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+    let mid_bar = app
+        .screen()
+        .layout("label:/Last 24 hours activity/")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !mid_bar.clipped && mid_bar.bounds.origin.y.0 + mid_bar.bounds.size.height.0 <= 500.5,
+        "the time bar stays visible in a wide short window: {mid_bar:?}"
+    );
+    let mid_canvas = app
+        .screen()
+        .layout("id:stage-canvas")
+        .unwrap()
+        .expect("stage canvas stays laid out in a wide short window");
+    assert!(
+        mid_canvas.bounds.size.width.0 > 40.0 && mid_canvas.bounds.size.height.0 > 40.0,
+        "the stage keeps a usable size in a wide short window: {mid_canvas:?}"
+    );
+
+    // Resizing back restores the sidebar, hides the compact header, and
+    // refits the Timeline stage to the wider canvas area.
+    app.set_viewport(Size::new(Points(1400.0), Points(1000.0)))
+        .unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+    let wide_canvas = app
+        .screen()
+        .layout("id:stage-canvas")
+        .unwrap()
+        .expect("stage canvas stays laid out after widening");
+    assert!(
+        wide_canvas.bounds.size.width.0 > narrow_canvas_width + 40.0,
+        "the Timeline stage refits after widening: narrow={narrow_canvas_width}, wide={:?}",
+        wide_canvas.bounds
+    );
+    let wide_sidebar = app.screen().layout("id:sidebar").unwrap().unwrap();
+    assert!(
+        !wide_sidebar.hidden && wide_sidebar.bounds.size.width.0 >= 200.0,
+        "the sidebar returns after widening: {wide_sidebar:?}"
+    );
+    let compact_header = app.screen().layout("id:compact-header").unwrap();
+    assert!(
+        compact_header
+            .as_ref()
+            .is_none_or(|header| header.hidden || header.bounds.size.height.0 < 1.0),
+        "compact navigation hides after widening: {compact_header:?}"
+    );
+    assert_no_raw_dumps(&app);
+}
+
+/// Seed a full-frame capture with joined OCR text and metadata, then check
+/// that the stage shows the screenshot with a changed-region overlay block
+/// and that hover or focus on the block blurs the background and reveals the
+/// extracted text and other details.
+#[test]
+fn timeline_shows_full_frame_with_ocr_and_details_on_hover() {
+    use hyprrecal_desktop_native::daemon::{
+        diff::{DiffAlgorithm, DiffStats, Rect},
+        focus::{FocusInfo, WindowContext},
+        records::{
+            CaptureManifest, MANIFEST_EVENT, MANIFEST_SCHEMA_VERSION, ManifestCrop, OriginalImage,
+        },
+    };
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{Clock, ColorScheme, Environment, Points, Size};
+    use std::time::{Duration, SystemTime};
+
+    let (_guard, dir) = isolate("timeline-frame");
+    let data = dir.join("data");
+    std::fs::create_dir_all(data.join("leveldb")).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let captured = iso_ms(now);
+    // A valid 1×1 transparent PNG.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x38,
+        0xa1, 0x61, 0xf3, 0x1f, 0x00, 0x05, 0x14, 0x02, 0x2c, 0x1d, 0x50, 0x4f, 0x04, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let frames_dir = data.join("frames");
+    let crop_dir = data.join("crops").join("run-full");
+    std::fs::create_dir_all(&frames_dir).unwrap();
+    std::fs::create_dir_all(&crop_dir).unwrap();
+    let frame_path = frames_dir.join("run-full.png");
+    std::fs::write(&frame_path, PNG_1X1).unwrap();
+    std::fs::write(crop_dir.join("000.png"), PNG_1X1).unwrap();
+    let manifest = CaptureManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        run_id: "run-full".into(),
+        captured_at: captured.clone(),
+        trigger: "interval".into(),
+        focus: FocusInfo {
+            class: "dev.hyprrecal".into(),
+            title: "HyprRecal Docs".into(),
+            workspace_id: 1,
+            workspace_name: "1".into(),
+            ..Default::default()
+        },
+        window: WindowContext {
+            process: Some("nsh-app-hyprrec".into()),
+            browser_tab: Some("https://nsh.dev/docs".into()),
+            terminal_child: None,
+            terminal_cwd: None,
+        },
+        original: OriginalImage {
+            width: 1920,
+            height: 1080,
+            sha256: "frame-sha".into(),
+            bytes: 2048,
+            stored: true,
+            path: Some(frame_path.display().to_string()),
+            retention_mode: "full_frame".into(),
+        },
+        crops: vec![ManifestCrop {
+            region: Rect {
+                x: 10,
+                y: 20,
+                width: 30,
+                height: 40,
+            },
+            path: crop_dir.join("000.png").display().to_string(),
+            sha256: "crop-sha".into(),
+            bytes: 100,
+        }],
+        diff: DiffStats {
+            algorithm: DiffAlgorithm::AbsDiff,
+            width: 1920,
+            height: 1080,
+            threshold: 20,
+            changed_pixels: 128,
+            changed_ratio: 0.01,
+            components: 1,
+            is_idle: false,
+            regions: vec![Rect {
+                x: 10,
+                y: 20,
+                width: 30,
+                height: 40,
+            }],
+            computed_at: captured.clone(),
+        },
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store =
+            hyprrecal_desktop_native::adapters::store::Store::open(&data.join("leveldb")).unwrap();
+        store.init().await.unwrap();
+        store
+            .append("daemon_start", now, &serde_json::json!({ "pid": 1 }))
+            .await
+            .unwrap();
+        store
+            .append(
+                MANIFEST_EVENT,
+                now,
+                &serde_json::to_value(&manifest).unwrap(),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "ocr_result",
+                now + 100,
+                &serde_json::json!({
+                    "run_id": "run-full",
+                    "text": "Ship the timeline details.",
+                    "confidence": 0.92,
+                    "language": "eng",
+                    "region": { "x": 10, "y": 20, "width": 30, "height": 40 },
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "capture_run",
+                now + 200,
+                &serde_json::json!({
+                    "run_id": "run-full",
+                    "status": "changed",
+                    "started_at": captured,
+                    "diff": {
+                        "changed_pixels": 128,
+                        "changed_ratio": 0.01,
+                        "regions": [],
+                    },
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "capture_processed",
+                now + 300,
+                &serde_json::json!({
+                    "run_id": "run-full",
+                    "started_at": captured,
+                    "outcome": "processed",
+                    "reason": null,
+                }),
+            )
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+        store.close().await.unwrap();
+    });
+    drop(rt);
+    wait_until_log_readable(&data.join("leveldb"));
+
+    let mut config = EngineConfig::new(Root::of::<App>());
+    config.clock = Clock::manual(SystemTime::now());
+    config.viewport = Size::new(Points(1280.0), Points(900.0));
+    config.environment = Environment {
+        color_scheme: ColorScheme::Light,
+        os: Os::Linux,
+        idiom: Idiom::Desktop,
+        ..Environment::default()
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Timeline").unwrap();
+    app.wait_for("Screenshot stage").unwrap();
+    app.wait_for("run-full").unwrap();
+    app.wait_for("Full frame").unwrap();
+    app.wait_for("1920×1080").unwrap();
+    app.wait_for("0 KB").unwrap();
+    app.wait_for("1 changed region").unwrap();
+    assert!(
+        !app.shows("Extracted text"),
+        "details stay hidden until hover or focus"
+    );
+    let image = app
+        .screen()
+        .layout("id:stage-frame-image")
+        .unwrap()
+        .expect("stage frame image is laid out");
+    assert!(
+        image.bounds.size.width.0 > 10.0 && image.bounds.size.height.0 > 10.0,
+        "stage image has a non-zero box: {:?}",
+        image.bounds
+    );
+    let canvas = app
+        .screen()
+        .layout("id:stage-canvas")
+        .unwrap()
+        .expect("stage canvas is laid out");
+    assert!(
+        (canvas.bounds.size.width.0 - image.bounds.size.width.0).abs() < 2.5
+            && (canvas.bounds.size.height.0 - image.bounds.size.height.0).abs() < 2.5,
+        "the full screenshot fills the canvas: image={:?}, canvas={:?}",
+        image.bounds,
+        canvas.bounds
+    );
+    let block = app
+        .screen()
+        .layout("id:stage-region-0")
+        .unwrap()
+        .expect("changed region block is laid out");
+    let rel_x = block.bounds.origin.x.0 - canvas.bounds.origin.x.0;
+    let rel_y = block.bounds.origin.y.0 - canvas.bounds.origin.y.0;
+    let expected_x = canvas.bounds.size.width.0 * 10.0 / 1920.0;
+    let expected_y = canvas.bounds.size.height.0 * 20.0 / 1080.0;
+    assert!(
+        (rel_x - expected_x).abs() < 2.5 && (rel_y - expected_y).abs() < 2.5,
+        "region block sits at its mapped coordinates: {block:?} in {canvas:?}"
+    );
+    assert!(
+        block.bounds.size.width.0 > 8.0 && block.bounds.size.height.0 > 8.0,
+        "changed region block has a clickable size: {:?}",
+        block.bounds
+    );
+
+    // Hovering the region block blurs and darkens the screenshot and shows
+    // the region's extracted text and run details.
+    app.hover("id:stage-region-0").unwrap();
+    app.run_for(Duration::from_millis(220)).unwrap();
+    app.wait_for("Extracted text").unwrap();
+    app.wait_for("Region 1 of 1").unwrap();
+    app.wait_for("30×40 at 10, 20").unwrap();
+    app.wait_for("Crop retained").unwrap();
+    app.wait_for("Ship the timeline details.").unwrap();
+    app.wait_for("OCR · 92% · eng").unwrap();
+    app.wait_for("Details").unwrap();
+    app.wait_for("HyprRecal Docs").unwrap();
+    app.wait_for("dev.hyprrecal").unwrap();
+    app.wait_for("interval · full_frame").unwrap();
+    app.wait_for("1920×1080 · full frame").unwrap();
+    app.wait_for("1920×1080 · kept").unwrap();
+    app.wait_for("128 px · 1.0% · 1 region").unwrap();
+    let scrim = app
+        .screen()
+        .view_style("id:stage-scrim")
+        .unwrap()
+        .expect("stage scrim has a style");
+    assert!(
+        scrim.opacity > 0.3,
+        "hovering a region darkens the stage background: {scrim:?}"
+    );
+
+    // Moving the pointer off the region closes the hover details and clears
+    // the scrim.
+    app.hover("text:Screenshot stage").unwrap();
+    app.run_for(Duration::from_millis(160)).unwrap();
+    app.wait_for_gone("Extracted text", Duration::from_secs(1))
+        .unwrap();
+    let scrim = app
+        .screen()
+        .view_style("id:stage-scrim")
+        .unwrap()
+        .expect("stage scrim has a style");
+    assert!(
+        scrim.opacity < 0.01,
+        "the scrim clears when no region is active: {scrim:?}"
+    );
+
+    // Keyboard focus reaches the changed-region block and opens the same
+    // extracted text and details without a pointer.
+    let mut focused = false;
+    for _ in 0..100 {
+        app.press_key("tab").unwrap();
+        if app.shows("Extracted text") {
+            focused = true;
+            break;
+        }
+    }
+    assert!(
+        focused,
+        "Tab must reach the changed-region block and open its details"
+    );
+    app.wait_for("Ship the timeline details.").unwrap();
+    app.wait_for("Region 1 of 1").unwrap();
+    let focused_scrim = app
+        .screen()
+        .view_style("id:stage-scrim")
+        .unwrap()
+        .expect("stage scrim has a style");
+    assert!(
+        focused_scrim.opacity > 0.3,
+        "focusing a region darkens the stage background: {focused_scrim:?}"
+    );
+
+    // The keyboard-opened panel is a real target: its scroll region is the
+    // next tab stop, and the panel stays open while focus is inside it.
+    app.press_key("tab").unwrap();
+    app.wait_for("Use the arrow keys to scroll. Drag to select text.")
+        .unwrap();
+    app.wait_for("Region 1 of 1").unwrap();
+
+    // The dedicated enlarge control opens the retained full screenshot.
+    app.press("Enlarge full screenshot").unwrap();
+    app.wait_for("Screenshot viewer").unwrap();
+    app.wait_for("Enlarged full screenshot for capture run run-full")
+        .unwrap();
+    app.wait_for_gone("Extracted text", Duration::from_secs(1))
+        .unwrap();
+    app.press("Close").unwrap();
+    app.wait_for_gone("Screenshot viewer", Duration::from_secs(5))
+        .unwrap();
     assert_no_raw_dumps(&app);
 }
 
@@ -454,7 +1410,7 @@ fn structured_pages_project_events_into_components() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let store =
-            hyprrecal_desktop_native::daemon::store::Store::open(&data.join("leveldb")).unwrap();
+            hyprrecal_desktop_native::adapters::store::Store::open(&data.join("leveldb")).unwrap();
         store.init().await.unwrap();
         store
             .append_now(
@@ -569,7 +1525,10 @@ fn structured_pages_project_events_into_components() {
     assert_no_raw_dumps(&app);
     let blob = screen_blob(&app);
     assert!(
-        blob.contains("2") && blob.contains("67%"),
+        blob.contains("private browsing window")
+            && blob.contains("password manager")
+            && blob.contains("67%")
+            && blob.contains("33%"),
         "skip audit groups reasons with counts and share: {blob}"
     );
 }
@@ -613,7 +1572,7 @@ fn saving_settings_reports_reload_failure_after_writing_config() {
     app.press("Save config").unwrap();
     app.wait_for(r"text:/Settings saved to config\.json, but daemon reload failed/")
         .unwrap();
-    let path = hyprrecal_desktop_native::daemon::config::Config::default_path();
+    let path = hyprrecal_desktop_native::adapters::runtime::paths_from_env().config_path;
     assert!(
         path.exists(),
         "config.json is committed even when daemon reload fails"
@@ -695,7 +1654,7 @@ fn timeline_activity_bar_explains_rolling_status_blocks() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let store =
-            hyprrecal_desktop_native::daemon::store::Store::open(&data.join("leveldb")).unwrap();
+            hyprrecal_desktop_native::adapters::store::Store::open(&data.join("leveldb")).unwrap();
         store.init().await.unwrap();
         store
             .append("daemon_start", started, &serde_json::json!({"pid": 1}))
@@ -758,6 +1717,20 @@ fn timeline_activity_bar_explains_rolling_status_blocks() {
     });
     drop(rt);
     wait_until_log_readable(&data.join("leveldb"));
+    let crop_dir = data.join("crops").join("run-processed");
+    std::fs::create_dir_all(&crop_dir).unwrap();
+    // A valid 1×1 transparent PNG.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x38,
+        0xa1, 0x61, 0xf3, 0x1f, 0x00, 0x05, 0x14, 0x02, 0x2c, 0x1d, 0x50, 0x4f, 0x04, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(crop_dir.join("0001.png"), PNG_1X1).unwrap();
+    let frames_dir = data.join("frames");
+    std::fs::create_dir_all(&frames_dir).unwrap();
+    std::fs::write(frames_dir.join("run-processed.png"), PNG_1X1).unwrap();
 
     let mut config = EngineConfig::new(Root::of::<App>());
     config.viewport = Size::new(Points(1280.0), Points(900.0));
@@ -772,9 +1745,10 @@ fn timeline_activity_bar_explains_rolling_status_blocks() {
     app.wait_for("HyprRecal").unwrap();
     app.press("Timeline").unwrap();
     app.wait_for("Last 24 hours").unwrap();
-    app.wait_for("Capture runs").unwrap();
-    // The capture-run list accepts both the daemon's `id` shape and `run_id`.
-    app.wait_for("run-skipped").unwrap();
+    app.wait_for("Screenshot stage").unwrap();
+    // The latest run is selected automatically. It has no retained image.
+    app.wait_for("run-pending").unwrap();
+    app.wait_for("No retained image").unwrap();
     for status in ["Inactive", "Skipped", "Pending", "Processed"] {
         app.wait_for(status).unwrap();
     }
@@ -784,12 +1758,15 @@ fn timeline_activity_bar_explains_rolling_status_blocks() {
     );
 
     // Keyboard focus reaches each block and shows its explanation at once.
+    // The selected block summary repeats some primary phrases, so focus is
+    // detected by explanations that only the block tooltips show while the
+    // selected pending block is on screen.
     let explanations = [
         "Daemon inactive — no data available",
         "Daemon active — no data available",
-        "1 item remaining to process",
+        "Captured and waiting for processing",
+        "Captured and fully processed",
         "1 item skipped",
-        "1 capture",
     ];
     let shown = |app: &Headless| explanations.iter().any(|text| app.shows(text));
     let mut focused = false;
@@ -828,9 +1805,7 @@ fn timeline_activity_bar_explains_rolling_status_blocks() {
     // blocks (no stale tooltip content).
     app.hover("label:/^Pending:/").unwrap();
     app.run_for(Duration::from_millis(220)).unwrap();
-    app.wait_for("1 item remaining to process").unwrap();
     app.wait_for("Captures").unwrap();
-    app.wait_for("1 capture").unwrap();
     app.wait_for("Captured and waiting for processing").unwrap();
 
     app.hover("label:/^Skipped:/").unwrap();
@@ -843,9 +1818,11 @@ fn timeline_activity_bar_explains_rolling_status_blocks() {
 
     app.hover("label:/^Processed:/").unwrap();
     app.run_for(Duration::from_millis(220)).unwrap();
-    app.wait_for("1 capture").unwrap();
+    assert!(
+        !app.shows("Captures") && !app.shows("1 item skipped"),
+        "the pending and skipped tooltips close when the processed block opens"
+    );
     app.wait_for("Captured and fully processed").unwrap();
-    assert!(!app.shows("1 item skipped"));
 
     // Grey blocks distinguish a stopped daemon from an active daemon that
     // recorded no captures.
@@ -860,6 +1837,23 @@ fn timeline_activity_bar_explains_rolling_status_blocks() {
     app.run_for(Duration::from_millis(220)).unwrap();
     app.wait_for("Daemon active — no data available").unwrap();
 
+    // Pressing a block moves the stage and activity section to that block's
+    // runs. The processed block shows its retained full frame; the skipped
+    // block accepts the daemon's `id` field and has no retained image.
+    app.press("label:/^Processed:/").unwrap();
+    app.wait_for("run-processed").unwrap();
+    app.wait_for("Full frame for capture run run-processed")
+        .unwrap();
+    assert!(
+        app.screen().selected("label:/^Processed:/").unwrap(),
+        "the pressed block shows its selected state"
+    );
+    app.press("label:/^Skipped:/").unwrap();
+    app.wait_for("run-skipped").unwrap();
+    app.wait_for("No retained image").unwrap();
+    assert!(app.screen().selected("label:/^Skipped:/").unwrap());
+    assert!(!app.screen().selected("label:/^Processed:/").unwrap());
+
     assert_no_raw_dumps(&app);
 }
 
@@ -873,6 +1867,7 @@ fn activity_theme_tokens_parse_in_light_and_dark() {
         "activity-skipped",
         "activity-pending",
         "activity-processed",
+        "scrim",
     ] {
         let color = theme
             .color(name)
@@ -884,4 +1879,323 @@ fn activity_theme_tokens_parse_in_light_and_dark() {
             "{name} must adapt between light and dark"
         );
     }
+}
+
+/// Two capture runs in one activity block: the stage header's previous and
+/// next controls move the selection between them.
+#[test]
+fn timeline_previous_and_next_move_between_runs_in_a_block() {
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{Clock, ColorScheme, Environment, Points, Size};
+    use std::time::SystemTime;
+
+    let (_guard, dir) = isolate("run-nav");
+    let data = dir.join("data");
+    std::fs::create_dir_all(data.join("leveldb")).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let old = now - 60_000;
+    let new = now - 30_000;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store =
+            hyprrecal_desktop_native::adapters::store::Store::open(&data.join("leveldb")).unwrap();
+        store.init().await.unwrap();
+        store
+            .append(
+                "daemon_start",
+                now - 120_000,
+                &serde_json::json!({ "pid": 1 }),
+            )
+            .await
+            .unwrap();
+        for (at, id) in [(old, "run-old"), (new, "run-new")] {
+            store
+                .append(
+                    "capture_run",
+                    at,
+                    &serde_json::json!({
+                        "run_id": id,
+                        "status": "changed",
+                        "started_at": iso_ms(at),
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        store.flush().await.unwrap();
+        store.close().await.unwrap();
+    });
+    drop(rt);
+    wait_until_log_readable(&data.join("leveldb"));
+
+    let mut config = EngineConfig::new(Root::of::<App>());
+    config.clock = Clock::manual(SystemTime::now());
+    config.viewport = Size::new(Points(1280.0), Points(900.0));
+    config.environment = Environment {
+        os: Os::Linux,
+        idiom: Idiom::Desktop,
+        color_scheme: ColorScheme::Light,
+        ..Environment::default()
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Timeline").unwrap();
+    app.wait_for("Screenshot stage").unwrap();
+    // The newest run is selected automatically.
+    app.wait_for("run-new").unwrap();
+    app.wait_for("Run 2 of 2 in block").unwrap();
+    app.press("Previous capture in block").unwrap();
+    app.wait_for("run-old").unwrap();
+    app.wait_for("Run 1 of 2 in block").unwrap();
+    app.press("Next capture in block").unwrap();
+    app.wait_for("run-new").unwrap();
+    assert_no_raw_dumps(&app);
+}
+
+/// Activity bar segments are buttons: Enter and Space select the block that
+/// has keyboard focus.
+#[test]
+fn timeline_bar_blocks_activate_from_the_keyboard() {
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{Clock, ColorScheme, Environment, Points, Size};
+    use std::time::SystemTime;
+
+    let (_guard, dir) = isolate("bar-keyboard");
+    let data = dir.join("data");
+    std::fs::create_dir_all(data.join("leveldb")).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store =
+            hyprrecal_desktop_native::adapters::store::Store::open(&data.join("leveldb")).unwrap();
+        store.init().await.unwrap();
+        store
+            .append(
+                "daemon_start",
+                now - 2 * 3_600_000,
+                &serde_json::json!({ "pid": 1 }),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "capture_run",
+                now - 60_000,
+                &serde_json::json!({
+                    "run_id": "run-pending",
+                    "status": "changed",
+                    "started_at": iso_ms(now - 60_000),
+                }),
+            )
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+        store.close().await.unwrap();
+    });
+    drop(rt);
+    wait_until_log_readable(&data.join("leveldb"));
+
+    let mut config = EngineConfig::new(Root::of::<App>());
+    config.clock = Clock::manual(SystemTime::now());
+    config.viewport = Size::new(Points(1280.0), Points(900.0));
+    config.environment = Environment {
+        os: Os::Linux,
+        idiom: Idiom::Desktop,
+        color_scheme: ColorScheme::Light,
+        ..Environment::default()
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Timeline").unwrap();
+    app.wait_for("Last 24 hours").unwrap();
+    app.wait_for("run-pending").unwrap();
+
+    // Enter on an inactive block moves the stage to it.
+    let mut reached = false;
+    for _ in 0..96 {
+        app.press_key("tab").unwrap();
+        if app.shows("Daemon inactive — no data available") {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab must reach an inactive activity block");
+    app.press_key("enter").unwrap();
+    app.wait_for("No capture run in this block").unwrap();
+
+    // Space on the pending block selects its run again.
+    let mut reached = false;
+    for _ in 0..96 {
+        app.press_key("tab").unwrap();
+        if app.shows("Captured and waiting for processing") {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab must reach the pending activity block");
+    app.press_key("space").unwrap();
+    app.wait_for("run-pending").unwrap();
+    assert!(
+        app.screen().selected("label:/^Pending:/").unwrap(),
+        "Space selects the focused block"
+    );
+    assert_no_raw_dumps(&app);
+}
+
+/// A curated original that is gone and a full_frame run whose file is
+/// missing each explain the retention state, and out-of-bounds or zero-size
+/// regions are dropped instead of drawn.
+#[test]
+fn timeline_explains_missing_originals_and_clamps_regions() {
+    use hyprrecal_desktop_native::daemon::{
+        diff::{DiffAlgorithm, DiffStats, Rect},
+        focus::FocusInfo,
+        records::{CaptureManifest, MANIFEST_EVENT, MANIFEST_SCHEMA_VERSION, OriginalImage},
+    };
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{Clock, ColorScheme, Environment, Points, Size};
+    use std::time::SystemTime;
+
+    let (_guard, dir) = isolate("retention");
+    let data = dir.join("data");
+    std::fs::create_dir_all(data.join("leveldb")).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let manifest = |run_id: &str, mode: &str, captured: String| {
+        let valid = Rect {
+            x: 100,
+            y: 100,
+            width: 200,
+            height: 100,
+        };
+        let outside = Rect {
+            x: 5000,
+            y: 100,
+            width: 10,
+            height: 10,
+        };
+        let empty = Rect {
+            x: 10,
+            y: 10,
+            width: 0,
+            height: 10,
+        };
+        CaptureManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            run_id: run_id.into(),
+            captured_at: captured.clone(),
+            trigger: "interval".into(),
+            focus: FocusInfo {
+                class: "dev.hyprrecal".into(),
+                title: "HyprRecal".into(),
+                workspace_id: 1,
+                workspace_name: "1".into(),
+                ..Default::default()
+            },
+            window: Default::default(),
+            original: OriginalImage {
+                width: 1920,
+                height: 1080,
+                sha256: "frame-sha".into(),
+                bytes: 2048,
+                stored: false,
+                path: None,
+                retention_mode: mode.into(),
+            },
+            crops: vec![],
+            diff: DiffStats {
+                algorithm: DiffAlgorithm::AbsDiff,
+                width: 1920,
+                height: 1080,
+                threshold: 20,
+                changed_pixels: 128,
+                changed_ratio: 0.01,
+                components: 3,
+                is_idle: false,
+                regions: vec![valid, outside, empty],
+                computed_at: captured,
+            },
+        }
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store =
+            hyprrecal_desktop_native::adapters::store::Store::open(&data.join("leveldb")).unwrap();
+        store.init().await.unwrap();
+        store
+            .append(
+                "daemon_start",
+                now - 120_000,
+                &serde_json::json!({ "pid": 1 }),
+            )
+            .await
+            .unwrap();
+        for (offset, run_id, mode) in [
+            (60_000, "run-curated", "curated"),
+            (30_000, "run-full-missing", "full_frame"),
+        ] {
+            let at = now - offset;
+            store
+                .append(
+                    MANIFEST_EVENT,
+                    at,
+                    &serde_json::to_value(manifest(run_id, mode, iso_ms(at))).unwrap(),
+                )
+                .await
+                .unwrap();
+            store
+                .append(
+                    "capture_run",
+                    at + 100,
+                    &serde_json::json!({
+                        "run_id": run_id,
+                        "status": "changed",
+                        "started_at": iso_ms(at),
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        store.flush().await.unwrap();
+        store.close().await.unwrap();
+    });
+    drop(rt);
+    wait_until_log_readable(&data.join("leveldb"));
+
+    let mut config = EngineConfig::new(Root::of::<App>());
+    config.clock = Clock::manual(SystemTime::now());
+    config.viewport = Size::new(Points(1280.0), Points(900.0));
+    config.environment = Environment {
+        os: Os::Linux,
+        idiom: Idiom::Desktop,
+        color_scheme: ColorScheme::Light,
+        ..Environment::default()
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Timeline").unwrap();
+    app.wait_for("Screenshot stage").unwrap();
+    // The newest run is selected: its full_frame original is missing.
+    app.wait_for("run-full-missing").unwrap();
+    app.wait_for(
+        "Full screenshot file is missing for this run. Hover or focus a retained region for extracted text.",
+    )
+    .unwrap();
+    // Three manifest regions clamp to the one that fits the frame.
+    app.wait_for("1 changed region").unwrap();
+    assert!(
+        app.screen().layout("id:stage-region-0").unwrap().is_some(),
+        "the in-bounds region is drawn"
+    );
+    assert!(
+        app.screen().layout("id:stage-region-1").unwrap().is_none(),
+        "out-of-bounds and zero-size regions are dropped"
+    );
+    app.press("Previous capture in block").unwrap();
+    app.wait_for("run-curated").unwrap();
+    app.wait_for(
+        "Full screenshot was not retained: the curated original was removed or expired. Hover or focus a retained region for extracted text.",
+    )
+    .unwrap();
+    assert_no_raw_dumps(&app);
 }

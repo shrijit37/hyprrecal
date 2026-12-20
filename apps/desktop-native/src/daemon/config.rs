@@ -6,12 +6,10 @@
 //! through the generated schema so the GUI can render controls from one place.
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
-use directories::ProjectDirs;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -81,7 +79,7 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
-            instance: env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default(),
+            instance: String::new(),
             sock_path: None,
             db_path: None,
             log_json: false,
@@ -346,16 +344,29 @@ impl Default for DatabaseConfig {
 }
 
 impl DatabaseConfig {
-    /// Resolved URI, with env var taking precedence. Never log this value.
-    pub fn resolved_uri(&self) -> Option<String> {
-        let from_env = env::var(&self.uri_env).ok().filter(|s| !s.is_empty());
-        from_env.or_else(|| {
-            if self.uri.is_empty() {
-                None
-            } else {
-                Some(self.uri.clone())
-            }
-        })
+    /// Configured URI (the `uri` field). Environment resolution moved to the
+    /// composition root: the daemon resolves `uri_env` through the
+    /// `SecretSource` port and passes the winning value into adapters. Never
+    /// log this value.
+    pub fn configured_uri(&self) -> Option<String> {
+        if self.uri.is_empty() {
+            None
+        } else {
+            Some(self.uri.clone())
+        }
+    }
+
+    /// Resolve the connection URI. The secret named by `uri_env` is an
+    /// override; the configured `uri` is the fallback when the variable is
+    /// unset or empty. Never log the result.
+    pub fn resolved_uri(&self, secrets: &dyn crate::daemon::ports::SecretSource) -> Option<String> {
+        if self.uri_env.is_empty() {
+            return self.configured_uri();
+        }
+        secrets
+            .get(&self.uri_env)
+            .filter(|uri| !uri.is_empty())
+            .or_else(|| self.configured_uri())
     }
 }
 
@@ -539,6 +550,21 @@ impl Default for ChatConfig {
     }
 }
 
+/// Whether one tool name is allowed by a `chat.allowed_tools` entry list.
+/// Entries are exact names or trailing wildcards (`"read_*"` covers
+/// `read_note`). A bare `"*"` has an empty prefix and is not a wildcard; an
+/// empty list allows nothing. The caller trims the stored entry, so a
+/// whitespace-padded entry still matches.
+pub fn tool_allowed(name: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|entry| {
+        let entry = entry.trim();
+        entry == name
+            || entry
+                .strip_suffix('*')
+                .is_some_and(|prefix| !prefix.is_empty() && name.starts_with(prefix))
+    })
+}
+
 /// Explicit web search for the chat copilot. Disabled by default; when
 /// enabled the tool sends only the sanitized query text to the configured
 /// provider and never forwards local capture content. API keys come from
@@ -700,6 +726,14 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_capture_privacy()?;
+        self.validate_jobs()?;
+        self.validate_web_and_mcp()?;
+        self.compile_skip_patterns()?;
+        Ok(())
+    }
+
+    fn validate_capture_privacy(&self) -> Result<()> {
         if self.version != CONFIG_VERSION {
             bail!(
                 "unsupported config version {} (expected {})",
@@ -756,6 +790,10 @@ impl Config {
                 bail!("vector_store.endpoint must use https (http is allowed only for localhost)");
             }
         }
+        Ok(())
+    }
+
+    fn validate_jobs(&self) -> Result<()> {
         crate::daemon::cron::CronSchedule::parse(&self.summaries.hourly_cron)
             .context("summaries.hourly_cron")?;
         crate::daemon::cron::CronSchedule::parse(&self.summaries.daily_cron)
@@ -789,6 +827,10 @@ impl Config {
         if self.capture_descriptions.interval_secs == 0 {
             bail!("capture_descriptions.interval_secs must be >= 1");
         }
+        Ok(())
+    }
+
+    fn validate_web_and_mcp(&self) -> Result<()> {
         if !matches!(
             self.web_search.provider.as_str(),
             "brave" | "tavily" | "custom"
@@ -818,19 +860,18 @@ impl Config {
                 }
             }
         }
-        self.compile_skip_patterns()?;
         Ok(())
     }
 
-    /// Precompile all regexes so capture loop never pays regex parse cost.
-    pub fn compile_skip_patterns(&self) -> Result<Vec<CompiledRule>> {
-        let mut out = Vec::new();
-        for (group, rules) in [
-            ("builtin", &[][..]),
+    /// Precompile every skip rule and skip pattern once. Validation uses the
+    /// same pass so the capture loop never pays regex parse cost.
+    pub fn compile_skip_patterns(&self) -> Result<CompiledSkipPatterns> {
+        let mut rules = Vec::new();
+        for (group, extra_rules) in [
             ("extra", self.privacy.extra_skip_rules.as_slice()),
             ("allow", self.privacy.allow_rules.as_slice()),
         ] {
-            for rule in rules {
+            for rule in extra_rules {
                 let class = rule
                     .class_regex
                     .as_ref()
@@ -843,7 +884,7 @@ impl Config {
                     .map(|p| Regex::new(p))
                     .transpose()
                     .with_context(|| format!("invalid title regex in rule {}", rule.id))?;
-                out.push(CompiledRule {
+                rules.push(CompiledRule {
                     group: group.to_string(),
                     id: rule.id.clone(),
                     class,
@@ -857,43 +898,44 @@ impl Config {
                 });
             }
         }
-        for pattern in &self.privacy.skip_title_patterns {
-            Regex::new(pattern)
-                .with_context(|| format!("invalid skip_title_pattern '{pattern}'"))?;
-        }
-        for pattern in &self.privacy.skip_class_patterns {
-            Regex::new(pattern)
-                .with_context(|| format!("invalid skip_class_pattern '{pattern}'"))?;
-        }
-        Ok(out)
+        let title_patterns = self
+            .privacy
+            .skip_title_patterns
+            .iter()
+            .map(|pattern| {
+                Regex::new(pattern)
+                    .with_context(|| format!("invalid skip_title_pattern '{pattern}'"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let class_patterns = self
+            .privacy
+            .skip_class_patterns
+            .iter()
+            .map(|pattern| {
+                Regex::new(pattern)
+                    .with_context(|| format!("invalid skip_class_pattern '{pattern}'"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(CompiledSkipPatterns {
+            rules,
+            title_patterns,
+            class_patterns,
+        })
     }
 
     /// LevelDB directory for this config: explicit `daemon.db_path` or the
-    /// data directory's default `leveldb` folder.
-    pub fn event_log_dir(&self) -> PathBuf {
-        self.daemon
-            .db_path
-            .clone()
-            .unwrap_or_else(|| Self::data_dir().join("leveldb"))
+    /// resolved data directory's default `leveldb` folder. The resolved data
+    /// directory comes from the composition root (`Paths`), not the
+    /// environment.
+    pub fn event_log_dir_in(&self, data_dir: &Path) -> PathBuf {
+        resolve_path(self.daemon.db_path.as_deref(), data_dir, "leveldb")
     }
+}
 
-    pub fn default_path() -> PathBuf {
-        if let Ok(p) = env::var("HYPRRECAL_CONFIG") {
-            return PathBuf::from(p);
-        }
-        ProjectDirs::from("dev", "hyprrecal", "hyprrecal")
-            .map(|d| d.config_dir().join("config.json"))
-            .unwrap_or_else(|| PathBuf::from("config.json"))
-    }
-
-    pub fn data_dir() -> PathBuf {
-        if let Ok(p) = env::var("HYPRRECAL_DATA_DIR") {
-            return PathBuf::from(p);
-        }
-        ProjectDirs::from("dev", "hyprrecal", "hyprrecal")
-            .map(|d| d.data_local_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("data"))
-    }
+/// Resolve one daemon path: an explicit config override wins over the default
+/// name under the composition root's resolved data directory.
+pub fn resolve_path(override_path: Option<&Path>, data_dir: &Path, default: &str) -> PathBuf {
+    override_path.map_or_else(|| data_dir.join(default), Path::to_path_buf)
 }
 
 #[derive(Debug, Clone)]
@@ -908,6 +950,14 @@ pub struct CompiledRule {
     pub skip_embedding: bool,
     pub skip_llm: bool,
     pub reason: String,
+}
+
+/// Every precompiled skip rule and skip pattern for one config snapshot.
+#[derive(Debug, Clone)]
+pub struct CompiledSkipPatterns {
+    pub rules: Vec<CompiledRule>,
+    pub title_patterns: Vec<Regex>,
+    pub class_patterns: Vec<Regex>,
 }
 
 impl GuiSettings {
@@ -931,6 +981,55 @@ impl GuiSettings {
     }
 }
 
-pub fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::ports::SecretSource;
+    use std::collections::HashMap;
+
+    struct Secrets(HashMap<String, String>);
+
+    impl SecretSource for Secrets {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0.get(name).cloned()
+        }
+    }
+
+    fn db(uri: &str, uri_env: &str) -> DatabaseConfig {
+        DatabaseConfig {
+            uri: uri.to_string(),
+            uri_env: uri_env.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn database_uri_prefers_the_environment_override() {
+        let secrets = Secrets(HashMap::from([(
+            "DATABASE_URL".to_string(),
+            "postgresql://env/db".to_string(),
+        )]));
+        assert_eq!(
+            db("postgresql://cfg/db", "DATABASE_URL").resolved_uri(&secrets),
+            Some("postgresql://env/db".to_string())
+        );
+    }
+
+    #[test]
+    fn database_uri_falls_back_to_the_configured_value() {
+        // The variable name is set in the config but absent from the
+        // environment: the configured URI must still be used.
+        let secrets = Secrets(HashMap::new());
+        assert_eq!(
+            db("postgresql://cfg/db", "DATABASE_URL").resolved_uri(&secrets),
+            Some("postgresql://cfg/db".to_string())
+        );
+        // An empty override is not a URI either.
+        let empty = Secrets(HashMap::from([("DATABASE_URL".to_string(), String::new())]));
+        assert_eq!(
+            db("postgresql://cfg/db", "DATABASE_URL").resolved_uri(&empty),
+            Some("postgresql://cfg/db".to_string())
+        );
+        assert_eq!(db("", "DATABASE_URL").resolved_uri(&secrets), None);
+    }
 }

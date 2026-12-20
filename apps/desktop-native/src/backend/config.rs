@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 fn config_path() -> PathBuf {
-    Config::default_path()
+    crate::adapters::runtime::paths_from_env().config_path
 }
 
 pub fn load_config_value() -> Result<Value> {
@@ -166,7 +166,7 @@ pub fn sanitize(mut draft: Value) -> Value {
 }
 
 fn signal_reload() -> Result<()> {
-    crate::daemon::run::signal_reload(&Config::data_dir())
+    crate::daemon::run::signal_reload(&crate::adapters::runtime::paths_from_env().data_dir)
 }
 
 #[cfg(test)]
