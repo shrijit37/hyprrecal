@@ -33,6 +33,17 @@ path = "src/bin/hyprrecal-daemon.rs"
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
+# Local inference stack. `load-dynamic` keeps the ONNX Runtime out of the
+# binary: `libonnxruntime.so` is fetched by the model download manager (or
+# provided by the system) and loaded at runtime, so nothing ML ships in the
+# executable and the app stays lean when local models are not installed.
+# fastembed 8.0.0 pins ort =2.0.0-rc.15, so both crates share one build.
+fastembed = { version = "8.0.0", default-features = false, features = ["onnx", "ort-load-dynamic", "fancy-regex"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
+ndarray = { version = "0.17", default-features = false }
+# Extracting the ONNX Runtime dylib from its release tarball.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"

@@ -126,14 +126,53 @@ pub fn run_with(
             )?
             .with_config(config_rx),
         );
+        // Local model manager: downloads, deletes, and status for the Settings
+        // page. Owns `models/` under the data directory.
+        let model_manager = Arc::new(crate::daemon::model_manager::ModelManager::new(
+            data_dir.clone(),
+            store.clone(),
+            clock.clone(),
+        ));
+        // Worker adapters: local ONNX models when the provider asks for them,
+        // the HTTP adapter bundle otherwise. Both read config per call.
+        let (ocr_adapter, embeddings_adapter): (
+            Arc<dyn crate::daemon::ports::OcrClient>,
+            Arc<dyn crate::daemon::ports::EmbeddingClient>,
+        ) = if cfg.ocr.provider == "local" || cfg.embeddings.provider == "local" {
+            let readiness_ocr = crate::adapters::local_embeddings::LocalModelReadiness::new(
+                data_dir.clone(),
+                cfg.ocr.model_id.clone(),
+            );
+            let readiness_embed =
+                crate::adapters::local_embeddings::LocalModelReadiness::new(
+                    data_dir.clone(),
+                    cfg.embeddings.model_id.clone(),
+                );
+            (
+                if cfg.ocr.provider == "local" {
+                    Arc::new(crate::adapters::local_ocr::LocalOcrClient::new(readiness_ocr))
+                } else {
+                    api.clone()
+                },
+                if cfg.embeddings.provider == "local" {
+                    Arc::new(crate::adapters::local_embeddings::LocalEmbeddingClient::new(
+                        readiness_embed,
+                    ))
+                } else {
+                    api.clone()
+                },
+            )
+        } else {
+            (api.clone(), api.clone())
+        };
         let deps = DaemonDeps {
             clock: clock.clone(),
             secrets: secrets.clone(),
             artifacts: Arc::new(FsArtifacts::new(data_dir.clone())),
             descriptions: Arc::new(FsDescriptions::new(&data_dir)),
             workers: WorkerAdapters {
-                ocr: api.clone(),
-                embeddings: api.clone(),
+                ocr: ocr_adapter,
+                embeddings: embeddings_adapter,
                 vector: api.clone(),
                 llm: api.clone(),
             },
@@ -150,6 +189,7 @@ pub fn run_with(
             Arc::new(cfg.clone()),
             clock.clone(),
             Some(job_commands),
+            Some(model_manager.clone()),
         ));
         let mut reload_rx = install_reload_handler()?;
 

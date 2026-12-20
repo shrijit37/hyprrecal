@@ -104,9 +104,17 @@ HyprRecal is early but runnable.
   - Settings: typed controls bound to the real `config.json`. The page validates
     values, keeps redacted secrets, and signals a daemon reload. It includes
     capture mode, smart intervals, crop TTL, retention, summaries, memory, web
-    search, and MCP controls.
+    search, and MCP controls. OCR and embeddings have a local/HTTP provider
+    picker, thread controls, and a Local models section with one card per
+    model. Each card shows measured storage, RAM, CPU, GPU, and quality notes
+    with Download, Cancel, and Delete buttons.
   - Privacy / Data: skip audit grouped by reason, rule cards, retention
     controls, export, and confirmed delete.
+- Local OCR and embeddings: models run on this device through the ONNX
+  Runtime. The app downloads models from allowlisted HTTPS sources, verifies
+  sha256, and installs them under `models/`. The catalog records storage,
+  RAM, CPU, GPU, and quality notes per model. Nothing is bundled in the
+  binary.
 - External MCP client over HTTPS and an exposed read-only stdio MCP server for
   capture search, capture detail, summaries, projects, memory insights, and
   vector query.
@@ -117,12 +125,15 @@ HyprRecal is early but runnable.
 
 ### Implemented but needs endpoints or credentials
 
+- OCR and embeddings over HTTP: the local provider runs on this device and
+  needs no endpoint or key. Set `ocr.provider` or `embeddings.provider` to
+  `http` and set the endpoint to use a remote service instead.
 - PostgreSQL persistence: forward-only embedded migrations
   (`apps/desktop-native/migrations/`, `hyprrecal-daemon migrate-db`), an idempotent schema
   with a `runs` table and indexes, and a bounded background writer through the
   `psql` client.
-- OCR, embeddings, LLM project tracking, summaries with curation, and AI
-  capture descriptions.
+- LLM project tracking, summaries with curation, and AI capture
+  descriptions.
 - Chat and local tools: notes, capture search, summaries, projects, memory
   insights, and vector search. Mutating local tools depend on
   `chat.allowed_tools`.
@@ -253,6 +264,10 @@ Important settings:
 
 - `capture.mode`: `interval` or `smart`.
 - `capture.smart_min_interval_secs` and `capture.smart_max_interval_secs`.
+- `ocr.provider` and `embeddings.provider`: `local` (default) or `http`.
+- `ocr.model_id` and `embeddings.model_id`: the local catalog id or the
+  remote model name. `ocr.threads` and `embeddings.threads` set local
+  inference threads (default 2).
 - `privacy.retention_mode`: `off`, `hash_only`, `cropped_diff`, `curated`, or
   `full_frame`.
 - `privacy.crop_ttl_hours`: crop lifetime (default 3).
@@ -286,6 +301,8 @@ Default data directory: `~/.local/share/hyprrecal/` (or
   modes. Summaries can delete curated originals and write tombstones.
 - `vectors/<collection>.jsonl`: local vector records when the local adapter is
   enabled.
+- `models/<model_id>/`: downloaded model files with an `install.json`
+  manifest. `models/state.json` tracks the active download.
 - `capture_descriptions.json`: editable capture descriptions.
 - `chat_history.json`: bounded chat transcript.
 
@@ -328,9 +345,12 @@ Artifacts go to `dist/`:
   metadata. `curated` keeps original images in `frames/` and lets summaries
   delete them. `full_frame` keeps full screenshots under the normal retention
   window.
-- OCR, embeddings, LLM, web search, and MCP stay off until you set their
-  endpoints and enable flags. Network calls are explicit and bounded: timeouts,
-  retries, and payload limits. Capture never waits for network or database work.
+- OCR and embeddings run fully on this device with the default `local`
+  provider. Their HTTP variants, LLM, web search, and MCP stay off until you
+  set their endpoints and enable flags. Model downloads come only from
+  allowlisted HTTPS hosts and are sha256-verified. Network calls are explicit
+  and bounded: timeouts, retries, and payload limits. Capture never waits for
+  network or database work.
 - Web search sends only a bounded query text. It never forwards capture text or
   notes automatically.
 - Secrets are never written to source files, config snapshots, or exports. The

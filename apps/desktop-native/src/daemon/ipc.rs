@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::mpsc,
 };
@@ -23,6 +23,7 @@ use tokio::{
 use crate::daemon::{
     config::Config,
     jobs::JobCommand,
+    model_manager::ModelManager,
     ports::{Clock, SharedStore},
 };
 
@@ -69,6 +70,7 @@ pub async fn serve(
     cfg: Arc<Config>,
     clock: Arc<dyn Clock>,
     job_commands: Option<mpsc::Sender<JobCommand>>,
+    model_manager: Option<Arc<ModelManager>>,
 ) -> Result<()> {
     loop {
         let (mut stream, _) = listener.accept().await?;
@@ -76,6 +78,7 @@ pub async fn serve(
         let cfg = cfg.clone();
         let clock = clock.clone();
         let job_commands = job_commands.clone();
+        let model_manager = model_manager.clone();
         tokio::spawn(async move {
             if let Err(error) = handle_client(
                 &mut stream,
@@ -83,6 +86,7 @@ pub async fn serve(
                 &cfg,
                 clock.as_ref(),
                 job_commands.as_ref(),
+                model_manager.as_ref(),
             )
             .await
             {
@@ -98,12 +102,71 @@ struct Snapshot<'a> {
     config: &'a Config,
     events: Vec<serde_json::Value>,
     activity: crate::daemon::activity::ActivityWindow,
+    /// Local-model download/install status for the Settings page.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    models: Vec<crate::daemon::model_manager::ModelStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IpcRequest {
-    Snapshot { limit: usize },
-    Summary { minutes: u32, reason: String },
+    Snapshot {
+        limit: usize,
+    },
+    Summary {
+        minutes: u32,
+        reason: String,
+    },
+    /// `POST /models`: the JSON body carries `{action, model}`.
+    Models,
+}
+
+/// One model control action: start a download, cancel the active download, or
+/// delete an installed model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelAction {
+    Download,
+    Cancel,
+    Delete,
+}
+
+impl ModelAction {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "download" => Some(Self::Download),
+            "cancel" => Some(Self::Cancel),
+            "delete" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Download => "download",
+            Self::Cancel => "cancel",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+/// Model actions arrive as a JSON body (second "part" of the request):
+/// `{"action": "download", "model": "bge-small-en-v1.5"}`.
+fn parse_model_body(body: &str) -> Result<(ModelAction, String)> {
+    let raw: serde_json::Value =
+        serde_json::from_str(body).context("model action body must be JSON")?;
+    let action = raw
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .and_then(ModelAction::parse)
+        .context("action must be 'download', 'cancel', or 'delete'")?;
+    let model = raw
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .context("model id is required")?
+        .to_string();
+    if model.is_empty() || model.len() > 64 {
+        bail!("model id is empty or too long");
+    }
+    Ok((action, model))
 }
 
 async fn handle_client(
@@ -112,9 +175,19 @@ async fn handle_client(
     cfg: &Config,
     clock: &dyn Clock,
     job_commands: Option<&mpsc::Sender<JobCommand>>,
+    model_manager: Option<&Arc<ModelManager>>,
 ) -> Result<()> {
     let request = read_request(stream).await?;
-    let line = request.lines().next().unwrap_or("").trim();
+    // Split the request line from an optional POST body. The terminator is
+    // "\r\n\r\n" from HTTP clients; accept "\n\n" for hand-rolled callers.
+    let (head, body) = if let Some(at) = request.find("\r\n\r\n") {
+        (&request[..at], request[at + 4..].trim().to_string())
+    } else if let Some(at) = request.find("\n\n") {
+        (&request[..at], request[at + 2..].trim().to_string())
+    } else {
+        (request.as_str(), String::new())
+    };
+    let line = head.lines().next().unwrap_or("").trim();
     let parsed = match parse_request_line(line) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -125,11 +198,16 @@ async fn handle_client(
     };
     match parsed {
         IpcRequest::Snapshot { limit } => {
+            let models = match model_manager {
+                Some(manager) => manager.status().await,
+                None => Vec::new(),
+            };
             let snapshot = Snapshot {
                 pid: std::process::id(),
                 config: cfg,
                 events: store.recent_events(limit).await,
                 activity: store.activity(clock.now_ms(), true).await,
+                models,
             };
             let body = serde_json::to_string(&snapshot)?;
             write_response(stream, 200, "OK", &body).await
@@ -160,6 +238,46 @@ async fn handle_client(
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     let body = r#"{"error":"job scheduler stopped"}"#;
                     write_response(stream, 503, "Service Unavailable", body).await
+                }
+            }
+        }
+        IpcRequest::Models => {
+            let Some(manager) = model_manager else {
+                let body = r#"{"error":"model manager unavailable"}"#;
+                write_response(stream, 503, "Service Unavailable", body).await?;
+                return Ok(());
+            };
+            let (action, model) = match parse_model_body(&body) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let body = json!({ "error": error.to_string() }).to_string();
+                    write_response(stream, 400, "Bad Request", &body).await?;
+                    return Ok(());
+                }
+            };
+            let result = match action {
+                ModelAction::Download => manager.download(&model).await,
+                ModelAction::Cancel => manager.cancel(&model).await,
+                ModelAction::Delete => manager.delete(&model).await,
+            };
+            match result {
+                Ok(()) => {
+                    let body = json!({
+                        "accepted": true,
+                        "action": action.as_str(),
+                        "model": model,
+                    })
+                    .to_string();
+                    write_response(stream, 202, "Accepted", &body).await
+                }
+                Err(error) => {
+                    let body = json!({
+                        "error": error.to_string(),
+                        "action": action.as_str(),
+                        "model": model,
+                    })
+                    .to_string();
+                    write_response(stream, 409, "Conflict", &body).await
                 }
             }
         }
@@ -259,13 +377,17 @@ fn parse_request_line(line: &str) -> Result<IpcRequest> {
                 },
             })
         }
-        _ => bail!("unsupported IPC request (GET /snapshot or POST /summary)"),
+        ("POST", "/models") => Ok(IpcRequest::Models),
+        _ => bail!("unsupported IPC request (GET /snapshot, POST /summary, or POST /models)"),
     }
 }
 
 async fn read_request(stream: &mut UnixStream) -> Result<String> {
     let mut reader = BufReader::new(&mut *stream);
     let mut buf = Vec::new();
+    // Header terminator position, tracked so a POST body after it is read.
+    let mut headers_done = 0usize;
+    let mut content_length: Option<usize> = None;
     loop {
         let mut chunk = Vec::new();
         let read = tokio::time::timeout(REQUEST_TIMEOUT, reader.read_until(b'\n', &mut chunk))
@@ -278,10 +400,32 @@ async fn read_request(stream: &mut UnixStream) -> Result<String> {
             bail!("IPC request too large");
         }
         buf.extend_from_slice(&chunk);
+        let trimmed = String::from_utf8_lossy(&chunk);
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("content-length:") {
+            content_length = rest.trim().trim_end_matches('\r').parse::<usize>().ok();
+        }
         if buf.ends_with(b"\r\n\r\n") || buf.ends_with(b"\n\n") {
+            headers_done = buf.len();
+            // POST /models carries a JSON body after the blank line. Read
+            // exactly content-length more bytes when a body is declared.
+            let want = content_length.unwrap_or(0);
+            if want > 0 {
+                let remaining = buf.len() + want;
+                if remaining > MAX_REQUEST_BYTES {
+                    bail!("IPC request too large");
+                }
+                let mut body = vec![0u8; want];
+                tokio::time::timeout(REQUEST_TIMEOUT, reader.read_exact(&mut body))
+                    .await
+                    .context("IPC body timed out")??;
+                buf.extend_from_slice(&body);
+                headers_done = buf.len() - want;
+            }
             break;
         }
     }
+    let _ = headers_done;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 

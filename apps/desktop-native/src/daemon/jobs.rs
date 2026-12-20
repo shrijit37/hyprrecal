@@ -1183,6 +1183,9 @@ mod tests {
             fn ocr_enabled(&self) -> bool {
                 false
             }
+            fn model_id(&self) -> String {
+                "disabled".to_string()
+            }
             async fn ocr(&self, _: &[u8], _: &str) -> Result<crate::daemon::ports::OcrResponse> {
                 anyhow::bail!("disabled")
             }
@@ -1191,6 +1194,9 @@ mod tests {
         impl EmbeddingClient for DisabledWorkers {
             fn embeddings_enabled(&self) -> bool {
                 false
+            }
+            fn model_id(&self) -> String {
+                "disabled".to_string()
             }
             async fn embed(&self, _: &[String]) -> Result<Vec<Vec<f32>>> {
                 anyhow::bail!("disabled")

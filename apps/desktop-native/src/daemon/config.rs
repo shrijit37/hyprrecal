@@ -243,6 +243,12 @@ impl Default for DiffConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct OcrConfig {
     pub enabled: bool,
+    /// `local` (built-in ONNX models) or `http` (remote endpoint).
+    pub provider: String,
+    /// Local model id from `daemon::models` (ignored for the http provider).
+    pub model_id: String,
+    /// Intra-op threads for the local ONNX sessions (ignored for http).
+    pub threads: usize,
     pub endpoint: String,
     /// Env var holding the API key; value is never stored in config.
     pub api_key_env: String,
@@ -256,6 +262,9 @@ impl Default for OcrConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: "local".to_string(),
+            model_id: crate::daemon::models::DEFAULT_OCR_MODEL.to_string(),
+            threads: 2,
             endpoint: String::new(),
             api_key_env: "HYPRRECAL_OCR_API_KEY".to_string(),
             model: "default".to_string(),
@@ -270,6 +279,12 @@ impl Default for OcrConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct EmbeddingsConfig {
     pub enabled: bool,
+    /// `local` (built-in ONNX models) or `http` (remote endpoint).
+    pub provider: String,
+    /// Local model id from `daemon::models` (ignored for the http provider).
+    pub model_id: String,
+    /// Intra-op threads for the local ONNX session (ignored for http).
+    pub threads: usize,
     pub endpoint: String,
     pub api_key_env: String,
     pub model: String,
@@ -282,6 +297,9 @@ impl Default for EmbeddingsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: "local".to_string(),
+            model_id: crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string(),
+            threads: 2,
             endpoint: String::new(),
             api_key_env: "HYPRRECAL_EMBEDDING_API_KEY".to_string(),
             model: "text-embedding-3-small".to_string(),
@@ -788,6 +806,37 @@ impl Config {
                 && !endpoint.starts_with("http://[::1]")
             {
                 bail!("vector_store.endpoint must use https (http is allowed only for localhost)");
+            }
+        }
+        self.validate_local_models()
+    }
+
+    /// Provider and local-model validation for OCR/embeddings. Only used ids
+    /// must exist in the catalog, so an entry can be pre-configured before its
+    /// model is downloaded.
+    fn validate_local_models(&self) -> Result<()> {
+        for (section, provider, model_id, threads) in [
+            (
+                "ocr",
+                self.ocr.provider.as_str(),
+                self.ocr.model_id.as_str(),
+                self.ocr.threads,
+            ),
+            (
+                "embeddings",
+                self.embeddings.provider.as_str(),
+                self.embeddings.model_id.as_str(),
+                self.embeddings.threads,
+            ),
+        ] {
+            if !matches!(provider, "local" | "http") {
+                bail!("{section}.provider must be 'local' or 'http'");
+            }
+            if threads == 0 {
+                bail!("{section}.threads must be >= 1");
+            }
+            if provider == "local" && crate::daemon::models::entry(model_id).is_none() {
+                bail!("{section}.model_id '{model_id}' is not in the model catalog");
             }
         }
         Ok(())

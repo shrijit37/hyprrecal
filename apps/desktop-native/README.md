@@ -81,6 +81,9 @@ or JSON dumps.
 - Settings: typed form bound to `config.json`. The page validates values and
   hides secrets. It includes capture mode, smart intervals, crop TTL, retention
   days, summaries, memory patterns, endpoints, web search, and MCP servers.
+  OCR and embeddings pick a local or HTTP provider. A Local models section
+  shows one card per model with measured storage, RAM, CPU, GPU, and quality
+  notes plus Download, Cancel, and Delete buttons.
 - Privacy / Data: retention and privacy settings, skip audit grouped by reason,
   rule cards, export, and delete.
 

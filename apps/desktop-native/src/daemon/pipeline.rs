@@ -972,6 +972,7 @@ async fn collect_ocr_texts(
                             "text": resp.text,
                             "confidence": resp.confidence,
                             "language": resp.language,
+                            "model": deps.workers.ocr.model_id(),
                             "crop_sha256": crop.sha256,
                             "crop_path": crop.path.display().to_string(),
                             "region": crop.region,
@@ -1035,7 +1036,7 @@ async fn embed_and_record(
                                 &json!({
                                     "run_id": item.run_id,
                                     "id": id,
-                                    "model": "configured",
+                                    "model": deps.workers.embeddings.model_id(),
                                     "dimensions": vector.len(),
                                 }),
                             )

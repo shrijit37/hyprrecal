@@ -483,6 +483,10 @@ impl OcrClient for ApiAdapters {
         ApiAdapters::ocr_enabled(self)
     }
 
+    fn model_id(&self) -> String {
+        self.cfg().ocr.model.clone()
+    }
+
     async fn ocr(&self, png_crop: &[u8], language: &str) -> Result<OcrResponse> {
         ApiAdapters::ocr(self, png_crop, language).await
     }
@@ -492,6 +496,10 @@ impl OcrClient for ApiAdapters {
 impl EmbeddingClient for ApiAdapters {
     fn embeddings_enabled(&self) -> bool {
         ApiAdapters::embeddings_enabled(self)
+    }
+
+    fn model_id(&self) -> String {
+        self.cfg().embeddings.model.clone()
     }
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {

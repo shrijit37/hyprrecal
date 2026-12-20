@@ -1,0 +1,386 @@
+//! Local OCR adapter: PP-OCR detection + recognition ONNX models run through
+//! direct `ort` sessions (fastembed is text-embeddings only). Models and the
+//! ONNX Runtime dylib come from the model store; the adapter never touches
+//! the network.
+//!
+//! Pipeline per crop PNG: decode, detection probability map (DBNet), box
+//! extraction (`ocr_post`), per-box crop and resize, recognition (CRNN +
+//! CTC), then joined text with the mean character confidence. Inference runs
+//! inside `spawn_blocking` on the shared process-wide ONNX Runtime
+//! environment.
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use ndarray::Array2;
+use ort::session::Session;
+use ort::value::Tensor;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use tracing::warn;
+
+use crate::adapters::local_embeddings::LocalModelReadiness;
+use crate::adapters::ocr_post::{
+    TextBox, boxes_from_probmap, crop_rgba_box, ctc_decode, rgba_to_chw_normalized,
+};
+use crate::daemon::models::ModelKind;
+use crate::daemon::ports::{OcrClient, OcrResponse};
+
+/// Detection settings (PP-OCR defaults).
+const DET_THRESHOLD: f32 = 0.3;
+const DET_UNCLIP_RATIO: f32 = 1.5;
+const DET_MIN_SIZE_PX: u32 = 3;
+const DET_MAX_DIM: u32 = 960;
+/// Recognition input height for mobile rec models; width fits the box aspect
+/// and pads to the model's dynamic width.
+const REC_HEIGHT: u32 = 48;
+
+/// Both loaded ONNX sessions plus the character dictionary.
+struct OcrSessions {
+    det: Session,
+    rec: Session,
+    dict: Vec<String>,
+}
+
+/// Readiness + lazy loading. Cheap to clone; sessions load on first use.
+pub struct LocalOcrClient {
+    readiness: LocalModelReadiness,
+    /// Taken out of the slot for each inference call (sessions need `&mut`);
+    /// put back when the call finishes.
+    sessions: Arc<Mutex<Option<Arc<OcrSessions>>>>,
+}
+
+impl LocalOcrClient {
+    pub fn new(readiness: LocalModelReadiness) -> Self {
+        Self {
+            readiness,
+            sessions: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn load_sessions(&self) -> Result<Arc<OcrSessions>> {
+        let readiness = self.readiness.clone();
+        tokio::task::spawn_blocking(move || build_sessions(&readiness))
+            .await
+            .context("OCR model load task panicked")?
+    }
+}
+
+/// Build both sessions from installed files. No network access.
+fn build_sessions(readiness: &LocalModelReadiness) -> Result<Arc<OcrSessions>> {
+    if readiness.entry(ModelKind::Ocr).is_none() {
+        bail!(
+            "configured OCR model '{}' is not in the catalog",
+            readiness.model_id()
+        );
+    }
+    let dir = readiness.model_dir();
+    let read = |name: &str| -> Result<Vec<u8>> {
+        std::fs::read(dir.join(name))
+            .with_context(|| format!("reading {name} from {}", dir.display()))
+    };
+    let det_bytes = read("det.onnx")?;
+    let rec_bytes = read("rec.onnx")?;
+    let dict_raw = read("dict.txt")?;
+    let dict: Vec<String> = String::from_utf8_lossy(&dict_raw)
+        .lines()
+        .map(|line| line.trim_end_matches('\r').to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if dict.is_empty() {
+        bail!("OCR dictionary is empty");
+    }
+
+    let environment = crate::adapters::local_embeddings::ort_environment(readiness.data_dir())?;
+    let det = Session::builder(&environment)
+        .context("building det session builder")?
+        .commit_from_memory(&det_bytes)
+        .map_err(|e| anyhow::anyhow!("loading OCR det model: {e}"))?;
+    let rec = Session::builder(&environment)
+        .context("building rec session builder")?
+        .commit_from_memory(&rec_bytes)
+        .map_err(|e| anyhow::anyhow!("loading OCR rec model: {e}"))?;
+    Ok(Arc::new(OcrSessions { det, rec, dict }))
+}
+
+/// Decode a PNG crop to RGBA pixels using the shared capture decoder.
+fn decode_crop(png: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
+    let capture = crate::daemon::capture::decode_png(png, "local-ocr", String::new())
+        .context("decoding crop PNG")?;
+    Ok((capture.rgba, capture.width, capture.height))
+}
+
+/// Run the detection model and return the `[H, W]` probability map plus the
+/// resized input dimensions (needed to map boxes back to source pixels).
+/// DBNet down-samples three times, so input sides must be multiples of 32.
+fn run_det(
+    det: &mut Session,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(Array2<f32>, u32, u32)> {
+    let (resized_w, resized_h, resized) =
+        resize_rgba_div32(rgba, width, height, DET_MAX_DIM, DET_MAX_DIM);
+    let chw = rgba_to_chw_normalized(&resized, resized_w as usize, resized_h as usize);
+    let tensor = Tensor::from_array((vec![1i64, 3, resized_h as i64, resized_w as i64], chw))
+        .context("building det input tensor")?;
+    let outputs = det
+        .run(ort::inputs!["x" => tensor])
+        .map_err(|e| anyhow::anyhow!("det inference failed: {e}"))?;
+    let map = extract_probmap(outputs)?;
+    Ok((map, resized_w, resized_h))
+}
+
+/// Pull the `[H, W]` sigmoid map out of the det model output (shape
+/// `[1,1,H,W]` in practice; lower ranks tolerated).
+fn extract_probmap(outputs: ort::session::SessionOutputs<'_>) -> Result<Array2<f32>> {
+    let (_, value) = outputs
+        .into_iter()
+        .next()
+        .context("det model returned no outputs")?;
+    let view = value
+        .try_extract_array::<f32>()
+        .map_err(|e| anyhow::anyhow!("det output extract failed: {e}"))?;
+    let dims: Vec<usize> = view.shape().to_vec();
+    let (h, w) = match dims.len() {
+        4 => (dims[2], dims[3]),
+        3 => (dims[1], dims[2]),
+        2 => (dims[0], dims[1]),
+        other => bail!("unexpected det output rank {other}: {dims:?}"),
+    };
+    // The blob may hold exactly [H, W] at the tail; the [1,1] prefix (if any)
+    // is the same map.
+    let flat = view.iter().copied().collect::<Vec<f32>>();
+    if flat.len() < h * w {
+        bail!("det output too small: {} < {h}x{w}", flat.len());
+    }
+    let offset = flat.len() - h * w;
+    Array2::from_shape_vec((h, w), flat[offset..].to_vec()).context("reshaping det output")
+}
+
+/// Run the recognition model over one resized box and CTC-decode it.
+fn run_rec(
+    rec: &mut Session,
+    dict: &[String],
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(String, f32)> {
+    // Fit height 48 keeping aspect; the model accepts dynamic width.
+    let scale = REC_HEIGHT as f32 / height.max(1) as f32;
+    let fitted_w = ((width.max(1) as f32 * scale).ceil() as u32).clamp(1, 4096);
+    let (resized_w, _resized_h, resized) = resize_rgba(rgba, width, height, fitted_w, REC_HEIGHT);
+    let chw = rgba_to_chw_normalized(&resized, resized_w as usize, REC_HEIGHT as usize);
+    let tensor = Tensor::from_array((vec![1i64, 3, REC_HEIGHT as i64, resized_w as i64], chw))
+        .context("building rec input tensor")?;
+    let outputs = rec
+        .run(ort::inputs!["x" => tensor])
+        .map_err(|e| anyhow::anyhow!("rec inference failed: {e}"))?;
+    let (_, value) = outputs
+        .into_iter()
+        .next()
+        .context("rec model returned no outputs")?;
+    let view = value
+        .try_extract_array::<f32>()
+        .map_err(|e| anyhow::anyhow!("rec output extract failed: {e}"))?;
+    let dims: Vec<usize> = view.shape().to_vec();
+    let (seq, classes) = match dims.len() {
+        3 => (dims[1], dims[2]),
+        2 => (dims[0], dims[1]),
+        other => bail!("unexpected rec output rank {other}: {dims:?}"),
+    };
+    if classes != dict.len() + 2 {
+        bail!(
+            "rec output has {classes} classes but the dictionary expects {}",
+            dict.len() + 2
+        );
+    }
+    let flat = view.iter().copied().collect::<Vec<f32>>();
+    if flat.len() < seq * classes {
+        bail!("rec output too small: {} < {seq}x{classes}", flat.len());
+    }
+    let offset = flat.len() - seq * classes;
+    let frames: Vec<Vec<f32>> = (0..seq)
+        .map(|t| flat[offset + t * classes..offset + (t + 1) * classes].to_vec())
+        .collect();
+    Ok(ctc_decode(&frames, dict))
+}
+
+/// Nearest-neighbor resize of an RGBA buffer to fit inside max dims (keeps
+/// aspect, never upscales past the source scale factor).
+fn resize_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32, Vec<u8>) {
+    let scale_w = max_w as f32 / width.max(1) as f32;
+    let scale_h = max_h as f32 / height.max(1) as f32;
+    let scale = scale_w.min(scale_h).min(1.0);
+    let new_w = ((width as f32 * scale).round() as u32).clamp(1, max_w.max(1));
+    let new_h = ((height as f32 * scale).round() as u32).clamp(1, max_h.max(1));
+    if new_w == width && new_h == height {
+        return (new_w, new_h, rgba.to_vec());
+    }
+    let mut out = vec![0u8; (new_w * new_h * 4) as usize];
+    for y in 0..new_h {
+        let sy = ((y as f32 / scale) as usize).min(height as usize - 1) * width as usize;
+        for x in 0..new_w {
+            let sx = ((x as f32 / scale) as usize).min(width as usize - 1);
+            let src = (sy + sx) * 4;
+            let dst = ((y * new_w + x) * 4) as usize;
+            if src + 4 <= rgba.len() && dst + 4 <= out.len() {
+                out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+    }
+    (new_w, new_h, out)
+}
+
+/// Resize for the detection model: fit inside max dims while keeping aspect,
+/// then snap each side down to a multiple of 32. DBNet's three down-samples
+/// add and upsample by factors of 2, so non-multiple inputs make the final
+/// Add nodes broadcast-fail.
+fn resize_rgba_div32(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32, Vec<u8>) {
+    const MULTIPLE: u32 = 32;
+    let scale_w = max_w as f32 / width.max(1) as f32;
+    let scale_h = max_h as f32 / height.max(1) as f32;
+    let scale = scale_w.min(scale_h).min(1.0);
+    let raw_w = ((width as f32 * scale).round() as u32).clamp(1, max_w.max(1));
+    let raw_h = ((height as f32 * scale).round() as u32).clamp(1, max_h.max(1));
+    // Snap down to a multiple of 32 but never below it (the model needs at
+    // least one full block); a tiny source upscales to the floor instead.
+    let new_w = (raw_w / MULTIPLE).max(1) * MULTIPLE;
+    let new_h = (raw_h / MULTIPLE).max(1) * MULTIPLE;
+    if new_w == width && new_h == height {
+        return (new_w, new_h, rgba.to_vec());
+    }
+    let mut out = vec![0u8; (new_w * new_h * 4) as usize];
+    // Scale factors for mapping destination pixels back to the source. Both
+    // directions use the same mapping so the aspect stays honest even after
+    // the snap-to-32 rounding.
+    let inv_scale_x = width as f32 / new_w as f32;
+    let inv_scale_y = height as f32 / new_h as f32;
+    for y in 0..new_h {
+        let sy = ((y as f32 * inv_scale_y) as usize).min(height as usize - 1) * width as usize;
+        for x in 0..new_w {
+            let sx = ((x as f32 * inv_scale_x) as usize).min(width as usize - 1);
+            let src = (sy + sx) * 4;
+            let dst = ((y * new_w + x) * 4) as usize;
+            if src + 4 <= rgba.len() && dst + 4 <= out.len() {
+                out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+    }
+    (new_w, new_h, out)
+}
+
+#[async_trait]
+impl OcrClient for LocalOcrClient {
+    fn ocr_enabled(&self) -> bool {
+        // Cheap metadata check so a missing model reads as disabled instead of
+        // failing every capture.
+        self.readiness.ready(ModelKind::Ocr)
+    }
+
+    fn model_id(&self) -> String {
+        self.readiness.model_id().to_string()
+    }
+
+    async fn ocr(&self, png_crop: &[u8], language: &str) -> Result<OcrResponse> {
+        if !self.readiness.ready(ModelKind::Ocr) {
+            bail!(
+                "OCR model '{}' is not installed; download it in Settings → Local models",
+                self.readiness.model_id()
+            );
+        }
+        let taken = {
+            let mut guard = self.sessions.lock().await;
+            if guard.is_none() {
+                *guard = Some(self.load_sessions().await?);
+            }
+            guard.take().context("OCR sessions missing after load")?
+        };
+        let png = png_crop.to_vec();
+        let language = language.to_string();
+        let (result, sessions) =
+            tokio::task::spawn_blocking(move || match Arc::try_unwrap(taken) {
+                Ok(mut sessions) => {
+                    let result = run_ocr(&mut sessions, &png);
+                    (result, Arc::new(sessions))
+                }
+                Err(shared) => (
+                    Err(anyhow::anyhow!("OCR sessions are already in use")),
+                    shared,
+                ),
+            })
+            .await
+            .context("OCR task panicked")?;
+        // Put the sessions back for the next call.
+        *self.sessions.lock().await = Some(sessions);
+        let (text, confidence) = result?;
+        Ok(OcrResponse {
+            text,
+            confidence,
+            language,
+        })
+    }
+}
+
+/// Full inference over one crop: det → boxes → rec per box.
+fn run_ocr(sessions: &mut OcrSessions, png_crop: &[u8]) -> Result<(String, f32)> {
+    let (rgba, width, height) = decode_crop(png_crop)?;
+    if width == 0 || height == 0 {
+        return Ok((String::new(), 0.0));
+    }
+    let (prob, resized_w, resized_h) = run_det(&mut sessions.det, &rgba, width, height)?;
+    let resized_boxes = boxes_from_probmap(&prob, DET_THRESHOLD, DET_UNCLIP_RATIO, DET_MIN_SIZE_PX);
+    // The probability map lives in resized coordinates; map each box back to
+    // the source crop before cropping the original RGBA.
+    let scale_x = width as f32 / resized_w.max(1) as f32;
+    let scale_y = height as f32 / resized_h.max(1) as f32;
+    let boxes: Vec<TextBox> = resized_boxes
+        .iter()
+        .map(|b| TextBox {
+            x: b.x * scale_x,
+            y: b.y * scale_y,
+            width: b.width * scale_x,
+            height: b.height * scale_y,
+        })
+        .collect();
+    let mut text = String::new();
+    let mut confidence_total = 0.0f32;
+    let mut count = 0usize;
+    for box0 in &boxes {
+        let (box_rgba, bw, bh) = crop_rgba_box(&rgba, width, height, box0);
+        if bw == 0 || bh == 0 {
+            continue;
+        }
+        match run_rec(&mut sessions.rec, &sessions.dict, &box_rgba, bw, bh) {
+            Ok((part, confidence)) if !part.trim().is_empty() => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(part.trim());
+                confidence_total += confidence;
+                count += 1;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(error = %error, "rec failed for one box; continuing");
+            }
+        }
+    }
+    let confidence = if count == 0 {
+        0.0
+    } else {
+        confidence_total / count as f32
+    };
+    Ok((text, confidence))
+}

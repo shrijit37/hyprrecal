@@ -20,7 +20,7 @@ const MAX_EVENTS: usize = 2_000;
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_millis(1_500);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSnapshot {
     pub generated_at: String,
@@ -31,6 +31,10 @@ pub struct UiSnapshot {
     pub notice: Option<String>,
     pub activity: ActivityWindow,
     pub dashboard: Value,
+    /// Local-model status for the Settings page (empty when the daemon is
+    /// down and the fallback could not measure the models directory).
+    #[serde(default)]
+    pub models: Vec<crate::backend::models::UiModelStatus>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,6 +46,8 @@ struct LiveSnapshot {
     /// then derives one from the event tail.
     #[serde(default)]
     activity: Option<ActivityWindow>,
+    #[serde(default)]
+    models: Vec<crate::backend::models::UiModelStatus>,
 }
 
 pub fn load_snapshot() -> UiSnapshot {
@@ -69,12 +75,14 @@ pub fn load_snapshot() -> UiSnapshot {
                     notice: None,
                     activity,
                     dashboard,
+                    models: live.models,
                 };
             }
             Err(_) => {
                 let pid = daemon_pid();
                 let (raw, activity, available, source) = disk_data(&config, limit, pid.is_some());
                 let dashboard = build_dashboard(&config, pid, &raw, available);
+                let models = crate::backend::models::statuses_offline();
                 return UiSnapshot {
                     generated_at: Local::now().to_rfc3339(),
                     source: source.into(),
@@ -86,6 +94,7 @@ pub fn load_snapshot() -> UiSnapshot {
                     ),
                     activity,
                     dashboard,
+                    models,
                 };
             }
         }
@@ -94,6 +103,7 @@ pub fn load_snapshot() -> UiSnapshot {
     let pid = daemon_pid();
     let (raw, activity, available, source) = disk_data(&config, limit, pid.is_some());
     let dashboard = build_dashboard(&config, pid, &raw, available);
+    let models = crate::backend::models::statuses_offline();
     UiSnapshot {
         generated_at: Local::now().to_rfc3339(),
         source: source.into(),
@@ -103,6 +113,7 @@ pub fn load_snapshot() -> UiSnapshot {
         notice: None,
         activity,
         dashboard,
+        models,
     }
 }
 

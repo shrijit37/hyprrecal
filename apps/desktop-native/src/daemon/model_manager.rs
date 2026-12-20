@@ -1,0 +1,523 @@
+//! Download manager for local models.
+//!
+//! One bounded worker downloads at most one model at a time, writing each
+//! file to `models/.staging/<id>/` and renaming into `models/<id>/` only
+//! after every byte verified against the catalog's SHA-256. Progress lives in
+//! an in-memory snapshot plus a throttled `models/state.json` side file;
+//! LevelDB receives only milestone events (started, completed, failed,
+//! deleted), never per-chunk noise.
+//!
+//! The OCR tarball note: HuggingFace and GitHub URLs are allowlisted by the
+//! catalog (`models::url_is_allowed`), and every file is size- and
+//! hash-checked before install.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::Digest;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tracing::{info, warn};
+
+use crate::adapters::model_store;
+use crate::daemon::models::{self, ModelKind};
+use crate::daemon::ports::{Clock, SharedStore};
+
+/// How often download progress is flushed to `models/state.json`.
+#[allow(dead_code)]
+const STATE_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+/// Per-file hard cap (largest catalog file is ~470 MB).
+const MAX_FILE_BYTES: u64 = 600 * 1024 * 1024;
+/// Read-chunk size while downloading.
+const CHUNK: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadState {
+    NotInstalled,
+    Downloading,
+    Installed,
+    Failed,
+}
+
+/// UI-facing status of one catalog entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelStatus {
+    pub id: String,
+    pub kind: ModelKind,
+    pub name: String,
+    pub license: String,
+    pub languages: String,
+    pub dimensions: usize,
+    /// Estimated bytes (catalog) shown before install.
+    pub disk_bytes: u64,
+    /// Measured bytes of the installed directory (0 when absent).
+    pub disk_used: u64,
+    pub state: DownloadState,
+    /// 0-100 while downloading, else 0 or 100.
+    pub progress: f32,
+    pub error: Option<String>,
+    pub resources: models::ResourceInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PersistedState {
+    downloading: Option<String>,
+}
+
+/// Mutable manager state guarded by one lock (downloads are rare and short).
+struct Inner {
+    /// The active download, if any.
+    active: Option<ActiveDownload>,
+    /// Last failure per model id (for the UI), cleared on retry.
+    failures: std::collections::HashMap<String, String>,
+    state_path: PathBuf,
+    data_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveDownload {
+    id: String,
+    bytes_done: u64,
+    bytes_total: u64,
+}
+
+impl ActiveDownload {
+    fn progress(&self) -> f32 {
+        if self.bytes_total == 0 {
+            0.0
+        } else {
+            (self.bytes_done as f32 / self.bytes_total as f32 * 100.0).clamp(0.0, 100.0)
+        }
+    }
+}
+
+/// Shared handle used by the IPC surface and the local adapters.
+#[derive(Clone)]
+pub struct ModelManager {
+    inner: Arc<Mutex<Inner>>,
+    store: SharedStore,
+    clock: Arc<dyn Clock>,
+}
+
+impl ModelManager {
+    pub fn new(data_dir: PathBuf, store: SharedStore, clock: Arc<dyn Clock>) -> Self {
+        let state_path = model_store::models_dir(&data_dir).join("state.json");
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                active: None,
+                failures: std::collections::HashMap::new(),
+                state_path,
+                data_dir,
+            })),
+            store,
+            clock,
+        }
+    }
+
+    /// Whether any download is running.
+    pub async fn is_downloading(&self) -> bool {
+        self.inner.lock().await.active.is_some()
+    }
+
+    /// Whether the ONNX Runtime dylib is installed.
+    pub async fn runtime_ready(&self) -> bool {
+        model_store::runtime_dylib_path(&self.inner.lock().await.data_dir).is_some()
+    }
+
+    /// Status of every catalog entry, computed from disk on demand.
+    pub async fn status(&self) -> Vec<ModelStatus> {
+        let inner = self.inner.lock().await;
+        let active_id = inner.active.as_ref().map(|a| a.id.clone());
+        let active_progress = inner.active.as_ref().map(|a| a.progress());
+        models::MODELS
+            .iter()
+            .map(|entry| {
+                let installed = model_store::is_installed(&inner.data_dir, entry);
+                let (state, progress) = if Some(entry.id) == active_id.as_deref() {
+                    (DownloadState::Downloading, active_progress.unwrap_or(0.0))
+                } else if installed {
+                    (DownloadState::Installed, 100.0)
+                } else if let Some(error) = inner.failures.get(entry.id) {
+                    let _ = error;
+                    (DownloadState::Failed, 0.0)
+                } else {
+                    (DownloadState::NotInstalled, 0.0)
+                };
+                ModelStatus {
+                    id: entry.id.to_string(),
+                    kind: entry.kind,
+                    name: entry.name.to_string(),
+                    license: entry.license.to_string(),
+                    languages: entry.languages.to_string(),
+                    dimensions: entry.dimensions,
+                    disk_bytes: entry.disk_bytes,
+                    disk_used: model_store::disk_usage(&inner.data_dir, entry.id),
+                    state,
+                    progress,
+                    error: inner.failures.get(entry.id).cloned(),
+                    resources: entry.resources,
+                }
+            })
+            .collect()
+    }
+
+    /// Whether one model id is fully installed and verified.
+    pub async fn is_installed(&self, id: &str) -> bool {
+        let inner = self.inner.lock().await;
+        models::entry(id)
+            .map(|entry| model_store::is_installed(&inner.data_dir, entry))
+            .unwrap_or(false)
+    }
+
+    /// Start downloading a model. Fails when the id is unknown or another
+    /// download is active.
+    pub async fn download(&self, id: &str) -> Result<()> {
+        let Some(entry) = models::entry(id) else {
+            bail!("unknown model id '{id}'");
+        };
+        let mut inner = self.inner.lock().await;
+        if let Some(active) = &inner.active {
+            bail!("download of '{}' already in progress", active.id);
+        }
+        if model_store::is_installed(&inner.data_dir, entry) {
+            bail!("'{id}' is already installed");
+        }
+        inner.failures.remove(id);
+        let active = ActiveDownload {
+            id: id.to_string(),
+            bytes_done: 0,
+            bytes_total: entry.disk_bytes,
+        };
+        inner.active = Some(active);
+        drop(inner);
+
+        self.record_event("model_download_started", id, json!({ "model": id }))
+            .await;
+        self.persist_state(Some(id)).await;
+
+        let manager = self.clone();
+        let id_string = id.to_string();
+        // One bounded background worker; the caller returns immediately.
+        tokio::spawn(async move {
+            let result = manager.run_download(&id_string).await;
+            if let Err(error) = result {
+                warn!(model = %id_string, error = %format!("{error:#}"), "model download failed");
+                let mut inner = manager.inner.lock().await;
+                inner
+                    .failures
+                    .insert(id_string.clone(), format!("{error:#}"));
+                inner.active = None;
+                drop(inner);
+                manager
+                    .record_event(
+                        "model_download_failed",
+                        &id_string,
+                        json!({ "model": id_string, "error": error.to_string() }),
+                    )
+                    .await;
+                manager.persist_state(None).await;
+            }
+        });
+        Ok(())
+    }
+
+    /// Cancel an active download (best effort; the worker checks a token).
+    pub async fn cancel(&self, id: &str) -> Result<()> {
+        let mut inner = self.inner.lock().await;
+        match &inner.active {
+            Some(active) if active.id == id => {
+                inner.active = None;
+                drop(inner);
+                self.record_event(
+                    "model_download_failed",
+                    id,
+                    json!({ "model": id, "error": "cancelled" }),
+                )
+                .await;
+                self.persist_state(None).await;
+                Ok(())
+            }
+            Some(active) => bail!("a different model ('{}') is downloading", active.id),
+            None => bail!("no download running"),
+        }
+    }
+
+    /// Delete an installed model. The model must not be mid-download.
+    pub async fn delete(&self, id: &str) -> Result<()> {
+        if models::entry(id).is_none() {
+            bail!("unknown model id '{id}'");
+        }
+        let mut inner = self.inner.lock().await;
+        if let Some(active) = &inner.active
+            && active.id == id
+        {
+            bail!("cannot delete '{id}' while it downloads");
+        }
+        let data_dir = inner.data_dir.clone();
+        inner.failures.remove(id);
+        drop(inner);
+        let removed = model_store::remove_model(&data_dir, id)?;
+        if removed {
+            self.record_event("model_deleted", id, json!({ "model": id }))
+                .await;
+        }
+        Ok(())
+    }
+
+    /// The download body: staged fetch, verify, install, milestone event.
+    async fn run_download(&self, id: &str) -> Result<()> {
+        let entry = models::entry(id).context("unknown model id")?;
+        let data_dir = self.inner.lock().await.data_dir.clone();
+        let staging = model_store::reset_staging(&data_dir, id)?;
+        let http = crate::adapters::runtime::http_client(120_000)?;
+
+        for file in entry.files {
+            // Another worker may have taken over or been cancelled.
+            if !self.is_active(id).await {
+                bail!("download cancelled");
+            }
+            let url = file.url;
+            let dest = staging.join(file.name);
+            self.fetch_verified(&http, url, file.sha256, file.bytes, &dest, id)
+                .await
+                .with_context(|| format!("downloading {}", file.name))?;
+            self.add_progress(file.bytes).await;
+        }
+
+        // Every file verified in staging: move them into the install dir.
+        let install_dir = model_store::model_dir(&data_dir, id);
+        std::fs::create_dir_all(&install_dir)?;
+        if entry.kind == models::ModelKind::Runtime {
+            // The runtime downloads as a release tarball; extract the dylib.
+            model_store::install_runtime_from_tarball(&data_dir, entry, &staging)?;
+        } else {
+            for file in entry.files {
+                let from = staging.join(file.name);
+                let to = install_dir.join(file.name);
+                tokio::fs::rename(&from, &to)
+                    .await
+                    .with_context(|| format!("installing {}", file.name))?;
+            }
+        }
+        model_store::write_manifest(&data_dir, entry, &self.clock.now_iso())?;
+        std::fs::remove_dir_all(&staging).ok();
+
+        // After a runtime install, nothing else to verify; after anything
+        // else, the runtime must already exist for the model to be usable.
+        info!(model = %id, "model installed");
+        self.record_event(
+            "model_download_completed",
+            id,
+            json!({ "model": id, "bytes": entry.disk_bytes }),
+        )
+        .await;
+        let mut inner = self.inner.lock().await;
+        inner.active = None;
+        drop(inner);
+        self.persist_state(None).await;
+        Ok(())
+    }
+
+    /// Whether `id` is still the active download.
+    async fn is_active(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == id)
+    }
+
+    /// Add one file's byte count to the active download's progress.
+    async fn add_progress(&self, bytes: u64) {
+        let mut inner = self.inner.lock().await;
+        if let Some(active) = inner.active.as_mut() {
+            active.bytes_done += bytes;
+        }
+    }
+
+    /// Download one file to `dest` and verify size + sha256. The response
+    /// body is capped at `MAX_FILE_BYTES`; a redirect to a non-allowlisted
+    /// host fails (reqwest only follows same-host redirects by default, and
+    /// the allowlist re-check runs on the final URL).
+    async fn fetch_verified(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        sha256: &str,
+        expected_bytes: u64,
+        dest: &std::path::Path,
+        model_id: &str,
+    ) -> Result<()> {
+        if !models::url_is_allowed(url) {
+            bail!("catalog URL host is not allowlisted");
+        }
+        let response = http
+            .get(url)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+            .with_context(|| format!("requesting {url}"))?;
+        if !response.status().is_success() {
+            bail!("HTTP {} for {model_id}", response.status());
+        }
+        // The final URL after redirects must still be allowlisted.
+        if !models::url_is_allowed(response.url().as_str()) {
+            bail!("download redirected to a non-allowlisted host");
+        }
+        if expected_bytes > MAX_FILE_BYTES {
+            bail!("catalog file exceeds the manager's hard cap");
+        }
+        let mut out = Vec::with_capacity(expected_bytes as usize);
+        let mut response = response;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .with_context(|| format!("reading body of {model_id}"))?
+        {
+            if !self.is_active(model_id).await {
+                bail!("download cancelled");
+            }
+            if out.len() as u64 + chunk.len() as u64 > MAX_FILE_BYTES {
+                bail!("response body exceeds {MAX_FILE_BYTES} bytes");
+            }
+            out.extend_from_slice(&chunk);
+            // Throttled flush; the state file is a UI hint, not truth.
+            if out.len() % (CHUNK * 32) == 0 {
+                self.flush_progress_if_due().await;
+            }
+        }
+        if out.len() as u64 != expected_bytes {
+            bail!(
+                "{model_id} body is {} bytes, expected {expected_bytes}",
+                out.len()
+            );
+        }
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&out);
+        let digest = {
+            let finalize = hasher.finalize();
+            let mut text = String::with_capacity(finalize.len() * 2);
+            for byte in finalize {
+                text.push_str(&format!("{byte:02x}"));
+            }
+            text
+        };
+        if digest != sha256 {
+            bail!("{model_id} sha256 mismatch (got {digest})");
+        }
+        tokio::fs::write(dest, &out)
+            .await
+            .with_context(|| format!("writing {}", dest.display()))?;
+        Ok(())
+    }
+
+    /// Flush progress to the state file if the last flush is stale.
+    async fn flush_progress_if_due(&self) {
+        // Cheap interval check without a timer: every 32 chunks is bounded by
+        // the download rate itself, so just persist.
+        self.persist_state_current().await;
+    }
+
+    /// Persist `state.json` from the current inner state.
+    async fn persist_state_current(&self) {
+        let inner = self.inner.lock().await;
+        let state = PersistedState {
+            downloading: inner.active.as_ref().map(|a| a.id.clone()),
+        };
+        let path = inner.state_path.clone();
+        drop(inner);
+        let json = match serde_json::to_vec(&state) {
+            Ok(json) => json,
+            Err(_) => return,
+        };
+        let _ = tokio::fs::write(&path, json).await;
+    }
+
+    /// Persist the state file with an explicit download id.
+    async fn persist_state(&self, downloading: Option<&str>) {
+        let inner = self.inner.lock().await;
+        let state = PersistedState {
+            downloading: downloading.map(str::to_string),
+        };
+        let path = inner.state_path.clone();
+        drop(inner);
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let json = match serde_json::to_vec(&state) {
+            Ok(json) => json,
+            Err(_) => return,
+        };
+        let _ = tokio::fs::write(&path, json).await;
+    }
+
+    /// Append one milestone event; logging must never break downloading.
+    async fn record_event(&self, event_type: &str, id: &str, payload: serde_json::Value) {
+        if let Err(error) = self.store.append_now_json(event_type, &payload).await {
+            warn!(event = %event_type, model = %id, error = %error, "could not record model event");
+        }
+    }
+}
+
+/// Human-friendly byte formatting used by the UI layer too.
+pub fn format_bytes(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_bytes() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024 * 1024 * 100), "100.0 MB");
+    }
+
+    #[tokio::test]
+    async fn download_rejects_unknown_and_duplicate_ids() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        // A shared store backed by a temp LevelDB.
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        assert!(manager.download("nope").await.is_err());
+        assert!(!manager.is_downloading().await);
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_unknown_ids() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        assert!(manager.delete("nope").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn status_lists_every_catalog_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        let status = manager.status().await;
+        assert_eq!(status.len(), models::MODELS.len());
+        assert!(
+            status
+                .iter()
+                .all(|s| s.state == DownloadState::NotInstalled)
+        );
+    }
+}

@@ -114,6 +114,8 @@ pub trait LlmClient: Send + Sync {
 #[async_trait]
 pub trait OcrClient: Send + Sync {
     fn ocr_enabled(&self) -> bool;
+    /// The model that produced extractions, recorded on `ocr_result` events.
+    fn model_id(&self) -> String;
     async fn ocr(&self, png_crop: &[u8], language: &str) -> Result<OcrResponse>;
 }
 
@@ -121,6 +123,8 @@ pub trait OcrClient: Send + Sync {
 #[async_trait]
 pub trait EmbeddingClient: Send + Sync {
     fn embeddings_enabled(&self) -> bool;
+    /// The model that produced vectors, recorded on `embedding` events.
+    fn model_id(&self) -> String;
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
 }
 

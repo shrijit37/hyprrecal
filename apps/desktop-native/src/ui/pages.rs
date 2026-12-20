@@ -11,7 +11,9 @@ use nsh_core::prelude::*;
 use serde_json::Value;
 
 use crate::backend::AppState;
+use crate::backend::SaveStatus;
 use crate::backend::health::HealthLevel;
+use crate::backend::models::UiModelStatus;
 use crate::ui::compact_window;
 use crate::ui::components::{
     Tone, caption, chip, danger_button, danger_button_dyn, draft_field, draft_list_field,
@@ -1543,7 +1545,7 @@ fn status_chips(draft: Signal<Value>) -> AnyElement {
         .into_element()
 }
 
-fn settings_sections(draft: Signal<Value>) -> AnyElement {
+fn settings_sections(draft: Signal<Value>, state: AppState) -> AnyElement {
     view()
         .flex_col()
         .gap(px(12.0))
@@ -1551,8 +1553,9 @@ fn settings_sections(draft: Signal<Value>) -> AnyElement {
         .child(capture_section(draft))
         .child(privacy_section(draft))
         .child(diff_section(draft))
-        .child(ocr_section(draft))
-        .child(embeddings_section(draft))
+        .child(local_models_section(state.clone()))
+        .child(ocr_section(draft, state.clone()))
+        .child(embeddings_section(draft, state))
         .child(vector_section(draft))
         .child(database_section(draft))
         .child(llm_section(draft))
@@ -1731,7 +1734,271 @@ fn privacy_section(draft: Signal<Value>) -> AnyElement {
     .into_element()
 }
 
-fn ocr_section(draft: Signal<Value>) -> AnyElement {
+/// Format bytes as a short human string (B / MB / GB).
+fn format_bytes_short(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Model card state tone from the daemon state string.
+fn model_state_tone(state: &str) -> Tone {
+    match state {
+        "installed" => Tone::Success,
+        "downloading" => Tone::Warning,
+        "failed" => Tone::Danger,
+        _ => Tone::Neutral,
+    }
+}
+
+fn model_state_label(state: &str) -> &'static str {
+    match state {
+        "installed" => "Installed",
+        "downloading" => "Downloading",
+        "failed" => "Failed",
+        _ => "Not installed",
+    }
+}
+
+/// The "Local models" section: one card per catalog entry with resource
+/// estimates, storage measured from disk, and download/cancel/delete actions.
+fn local_models_section(state: AppState) -> AnyElement {
+    let refresh = state.clone();
+    let status = state.save_status;
+    panel(
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(section_title("Local models"))
+                    .child(secondary_button("Refresh", move || refresh.refresh())),
+            )
+            .child(status_banner(status))
+            .child(caption(
+                "Models run fully on this device. Storage is measured from disk; RAM, CPU and quality notes are estimates. The ONNX Runtime powers every local model.",
+            ))
+            .child(dynamic(move || {
+                let models = state
+                    .snapshot
+                    .get()
+                    .flatten()
+                    .map(|snapshot| snapshot.models)
+                    .unwrap_or_default();
+                if models.is_empty() {
+                    return empty_state(
+                        "No model status",
+                        "Start the daemon or refresh to load model status.",
+                    )
+                    .into_element();
+                }
+                view()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(models.iter().map(|model| {
+                        let card_state = state.clone();
+                        model_card(&card_state, model)
+                    }))
+                    .into_element()
+            })),
+    )
+    .into_element()
+}
+
+/// One model card: identity, state, resources, and actions.
+fn model_card(state: &AppState, model: &UiModelStatus) -> AnyElement {
+    let model_id = model.id.clone();
+    let name = model.name.clone();
+    let kind = model.kind.clone();
+    let license = model.license.clone();
+    let languages = model.languages.clone();
+    let dims = model.dimensions;
+    let state_text = model.state.clone();
+    let progress = model.progress;
+    let error = model.error.clone();
+    let ram = model.ram_bytes;
+    let threads = model.cpu_threads;
+    let gpu = model.gpu_note.clone();
+    let intelligence = model.intelligence.clone();
+    let disk_estimate = model.disk_bytes;
+    let is_runtime = kind == "runtime";
+    let kind_label = if is_runtime {
+        "Runtime".to_string()
+    } else if kind == "ocr" {
+        "OCR".to_string()
+    } else {
+        format!("Embeddings · {dims}d")
+    };
+
+    // Measured storage reads live from the snapshot.
+    let disk_used = model.disk_used;
+    let storage_text = move || {
+        if disk_used > 0 {
+            format!(
+                "{} used (download ~{})",
+                format_bytes_short(disk_used),
+                format_bytes_short(disk_estimate)
+            )
+        } else {
+            format!("~{} download", format_bytes_short(disk_estimate))
+        }
+    };
+
+    // Action handlers go through the daemon IPC; refresh keeps cards current.
+    fn spawn_model_action(state: &AppState, model_id: String, action: &'static str) {
+        let action_app = state.clone();
+        let status_app = state.clone();
+        let action_id = model_id.clone();
+        action_app.spawn_app(async move {
+            let result =
+                blocking(move || crate::backend::models::send_model_action_cfg(&action_id, action))
+                    .await;
+            let verb = match action {
+                "download" => "Downloading",
+                "cancel" => "Cancelled",
+                _ => "Deleted",
+            };
+            let fail_verb = match action {
+                "download" => "Download",
+                "cancel" => "Cancel",
+                _ => "Delete",
+            };
+            let outcome = match result {
+                Ok(Ok(())) => SaveStatus::ok(format!("{verb} {model_id}…")),
+                Ok(Err(error)) => SaveStatus::err(format!("{fail_verb} failed: {error}")),
+                Err(error) => SaveStatus::err(format!("{fail_verb} task failed: {error}")),
+            };
+            status_app.set_status(outcome);
+            status_app.refresh();
+        });
+    }
+    let model_for_download = model_id.clone();
+    let model_for_cancel = model_id.clone();
+    let model_for_delete = model_id.clone();
+    let download_state = state.clone();
+    let cancel_state = state.clone();
+    let delete_state = state.clone();
+    let download = move || {
+        spawn_model_action(&download_state, model_for_download.clone(), "download");
+    };
+    let cancel = move || {
+        spawn_model_action(&cancel_state, model_for_cancel.clone(), "cancel");
+    };
+    let delete = move || {
+        spawn_model_action(&delete_state, model_for_delete.clone(), "delete");
+    };
+
+    let downloading = state_text == "downloading";
+    let installed = state_text == "installed";
+    let failed = state_text == "failed";
+
+    // Buttons: Download when absent, Cancel while downloading, Delete when
+    // installed. Typed as boxed closures so the branches share one type.
+    type ModelActionFn = Box<dyn Fn() + 'static>;
+    let download: ModelActionFn = Box::new(download);
+    let cancel: ModelActionFn = Box::new(cancel);
+    let delete: ModelActionFn = Box::new(delete);
+    let (primary_label, primary_action): (&'static str, ModelActionFn) = if downloading {
+        ("Cancel", cancel)
+    } else {
+        ("Download", download)
+    };
+    let mut actions = view().flex_row().gap(px(8.0)).items_center();
+    actions = actions.child(primary_button(primary_label, primary_action));
+    if installed {
+        actions = actions.child(danger_button("Delete", delete));
+    }
+
+    let mut card = view()
+        .flex_col()
+        .gap(px(6.0))
+        .p(px(12.0))
+        .rounded(move || theme().radius)
+        .bg(move || theme().card)
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        // Header: name + kind chip + state tag.
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .flex_wrap()
+                .child(
+                    text(name.clone())
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(chip(kind_label.clone()))
+                .child(tag_dyn(
+                    {
+                        let state_text = state_text.clone();
+                        move || model_state_label(&state_text).to_string()
+                    },
+                    {
+                        let state_text = state_text.clone();
+                        move || model_state_tone(&state_text)
+                    },
+                )),
+        )
+        // Resource rows: real storage first, then labeled estimates.
+        .child(kv_row("Storage", storage_text))
+        .child(kv_row("RAM (est.)", move || format_bytes_short(ram)))
+        .child(kv_row("CPU", move || format!("{threads} threads")))
+        .child(kv_row("GPU", {
+            let gpu = gpu.clone();
+            move || gpu.clone()
+        }))
+        .child(kv_row("Quality", {
+            let intelligence = intelligence.clone();
+            move || intelligence.clone()
+        }))
+        .child(kv_row("License · languages", move || {
+            format!("{license} · {languages}")
+        }));
+    if downloading {
+        card = card
+            .child(meter(move || progress, Tone::Warning))
+            .child(muted(move || format!("Downloading… {progress:.0}%")));
+    }
+    if let Some(message) = error {
+        card = card.child(muted(move || format!("Error: {message}")));
+    }
+    if failed {
+        card = card.child(caption(
+            "The last download failed. Press Download to retry; partial files are discarded.",
+        ));
+    }
+    card = card.child(actions);
+    card.into_element()
+}
+
+fn ocr_section(draft: Signal<Value>, state: AppState) -> AnyElement {
+    let provider = draft_segmented(
+        draft,
+        &["ocr", "provider"],
+        "OCR provider",
+        Some(
+            "local runs an on-device PP-OCR model; http sends cropped diffs to a remote endpoint.",
+        ),
+        PROVIDER_OPTIONS,
+    );
     panel(
         view()
             .flex_col()
@@ -1743,6 +2010,8 @@ fn ocr_section(draft: Signal<Value>) -> AnyElement {
                 "OCR enabled",
                 Some("Run OCR on cropped changed regions."),
             ))
+            .child(provider)
+            .child(local_model_hint(state, "ocr", "OCR model"))
             .child(
                 view()
                     .flex_row()
@@ -1751,7 +2020,7 @@ fn ocr_section(draft: Signal<Value>) -> AnyElement {
                     .child(draft_field(
                         draft,
                         &["ocr", "endpoint"],
-                        "OCR endpoint",
+                        "OCR endpoint (http provider)",
                         Some("Only cropped diff images are sent."),
                         false,
                     ))
@@ -1765,7 +2034,7 @@ fn ocr_section(draft: Signal<Value>) -> AnyElement {
                     .child(draft_field(
                         draft,
                         &["ocr", "model"],
-                        "OCR model",
+                        "HTTP model name",
                         None,
                         false,
                     ))
@@ -1775,6 +2044,13 @@ fn ocr_section(draft: Signal<Value>) -> AnyElement {
                         "Language",
                         Some("e.g. eng"),
                         false,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["ocr", "threads"],
+                        "Local threads",
+                        Some("Intra-op threads for the local ONNX session."),
+                        true,
                     ))
                     .child(draft_number_field(
                         draft,
@@ -1795,7 +2071,14 @@ fn ocr_section(draft: Signal<Value>) -> AnyElement {
     .into_element()
 }
 
-fn embeddings_section(draft: Signal<Value>) -> AnyElement {
+fn embeddings_section(draft: Signal<Value>, state: AppState) -> AnyElement {
+    let provider = draft_segmented(
+        draft,
+        &["embeddings", "provider"],
+        "Embedding provider",
+        Some("local runs an on-device model; http sends text to a remote endpoint."),
+        PROVIDER_OPTIONS,
+    );
     panel(
         view()
             .flex_col()
@@ -1807,6 +2090,8 @@ fn embeddings_section(draft: Signal<Value>) -> AnyElement {
                 "Embeddings enabled",
                 Some("Embed OCR text plus structured context."),
             ))
+            .child(provider)
+            .child(embedding_model_notice(state, draft))
             .child(
                 view()
                     .flex_row()
@@ -1815,7 +2100,7 @@ fn embeddings_section(draft: Signal<Value>) -> AnyElement {
                     .child(draft_field(
                         draft,
                         &["embeddings", "endpoint"],
-                        "Embedding endpoint",
+                        "Embedding endpoint (http provider)",
                         None,
                         false,
                     ))
@@ -1829,15 +2114,22 @@ fn embeddings_section(draft: Signal<Value>) -> AnyElement {
                     .child(draft_field(
                         draft,
                         &["embeddings", "model"],
-                        "Embedding model",
+                        "HTTP model name",
                         None,
                         false,
                     ))
                     .child(draft_number_field(
                         draft,
                         &["embeddings", "dimensions"],
-                        "Dimensions",
+                        "HTTP dimensions",
                         None,
+                        true,
+                    ))
+                    .child(draft_number_field(
+                        draft,
+                        &["embeddings", "threads"],
+                        "Local threads",
+                        Some("Intra-op threads for the local ONNX session."),
                         true,
                     ))
                     .child(draft_number_field(
@@ -1856,6 +2148,76 @@ fn embeddings_section(draft: Signal<Value>) -> AnyElement {
                     )),
             ),
     )
+    .into_element()
+}
+
+/// Provider options shared by the OCR and embedding sections.
+const PROVIDER_OPTIONS: &[(&str, &str)] =
+    &[("local", "Local (on-device)"), ("http", "HTTP endpoint")];
+
+/// Which model id each provider section uses, so the Local models card can
+/// name the exact model the section will run.
+fn configured_model_id(state: &AppState, section: &str) -> String {
+    let path = if section == "ocr" {
+        vec!["ocr", "model_id"]
+    } else {
+        vec!["embeddings", "model_id"]
+    };
+    let draft = state.config_draft.get();
+    let id = json_str(&draft, &path);
+    if id.is_empty() {
+        crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string()
+    } else {
+        id
+    }
+}
+
+/// One-line hint under a provider picker naming the configured local model
+/// and its install state.
+fn local_model_hint(state: AppState, section: &'static str, label: &'static str) -> AnyElement {
+    let model_id = configured_model_id(&state, section);
+    let snapshot_model_id = model_id.clone();
+    let installed = move || {
+        state
+            .snapshot
+            .get()
+            .flatten()
+            .map(|snapshot| {
+                snapshot
+                    .models
+                    .iter()
+                    .any(|m| m.id == snapshot_model_id && m.state == "installed")
+            })
+            .unwrap_or(false)
+    };
+    let model_id_line = model_id.clone();
+    muted(move || {
+        let state_text = if installed() {
+            "installed"
+        } else {
+            "not installed yet"
+        };
+        format!("{label}: {model_id_line} ({state_text})")
+    })
+    .into_element()
+}
+
+/// Dimension-change notice: switching local embedding models changes vector
+/// dimensions; the vector store ignores mismatched records.
+fn embedding_model_notice(state: AppState, draft: Signal<Value>) -> AnyElement {
+    let model_id = configured_model_id(&state, "embeddings");
+    let provider = json_str(&draft.get(), &["embeddings", "provider"]);
+    if provider != "local" {
+        return view().into_element();
+    }
+    let dimensions = crate::daemon::models::entry(&model_id)
+        .map(|entry| entry.dimensions)
+        .unwrap_or(0);
+    muted(move || {
+        format!(
+            "Local model '{model_id}' outputs {dimensions}-dimension vectors. Switching models does not re-index old vectors; the vector store ignores records with different dimensions."
+        )
+    })
     .into_element()
 }
 
@@ -2651,6 +3013,7 @@ pub fn settings(state: AppState) -> impl IntoElement {
     let error = state.config_error;
     let save = state.clone();
     let reload = state.clone();
+    let refresh_state = state.clone();
     view()
         .flex_col()
         .gap(px(16.0))
@@ -2684,12 +3047,12 @@ pub fn settings(state: AppState) -> impl IntoElement {
                             .gap(px(8.0))
                             .child(primary_button("Save config", move || save.save_config()))
                             .child(secondary_button("Reload", move || reload.reload_config()))
-                            .child(secondary_button("Refresh snapshot", move || state.refresh())),
+                            .child(secondary_button("Refresh snapshot", move || refresh_state.refresh())),
                     ),
             ),
         )
         .child(when(move || !draft.get().is_null(), move || {
-            settings_sections(draft)
+            settings_sections(draft, state.clone())
         }))
 }
 

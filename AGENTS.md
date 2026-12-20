@@ -142,9 +142,13 @@ Build the daemon alone with
    summaries enter through `JobCommand::Summarize`. LLM jobs stay disabled until
    the endpoints are set. Summaries include bounded activity groups and optional
    curation of `curated` originals through `curation.rs`.
-9. Desktop reads: `apps/desktop-native/src/daemon/ipc.rs` serves `GET /snapshot` and
-   `POST /summary` on a user-only Unix socket. The snapshot has a bounded
-   recent-event tail and the rolling 24-hour activity window. The GUI also reads
+9. Desktop reads: `apps/desktop-native/src/daemon/ipc.rs` serves `GET /snapshot`,
+   `POST /summary`, and `POST /models` on a user-only Unix socket. The snapshot has a bounded
+   recent-event tail, the rolling 24-hour activity window, and the `models`
+   status list. `POST /models` takes `{"action": "download"|"cancel"|"delete",
+   "model": "<id>"}` and returns 202 when the manager accepts it, 409 for an
+   unknown model or conflict, 400 for a bad body, and 503 when no model
+   manager runs. The GUI also reads
    config, notes, and crops directly. It starts an embedded daemon when no
    external daemon runs. `hyprrecal-daemon summarize --minutes N` sends a custom
    trigger to the running daemon.
@@ -185,8 +189,13 @@ Key settings are in nested `config.json` groups (see `apps/desktop-native/src/da
 - `diff`: `algorithm` (`absdiff` or `xor`), `pixel_threshold`,
   `min_component_pixels`, `region_padding`, `idle_changed_ratio`, and
   `grayscale`.
-- `ocr`, `embeddings`, `vector_store`: `enabled`, `endpoint`, `api_key_env`,
-  model and collection settings, timeouts, and bounded retries.
+- `ocr`, `embeddings`: `enabled` (OCR), `provider` (`local` default or
+  `http`), `model_id` (catalog id when `local`, remote model name when
+  `http`), `threads` (local inference threads, default 2), `endpoint`,
+  `api_key_env`, timeouts, and bounded retries. `validate_local_models`
+  rejects a `local` provider with an unknown `model_id` and `threads` below 1.
+- `vector_store`: `enabled`, endpoint, API key env, model and collection
+  settings, timeouts, and bounded retries.
   `vector_store.adapter` is `local` (default, JSONL under the data directory) or
   `http` (configured endpoint).
 - `database`: PostgreSQL `uri` (or env override, default env var
@@ -252,9 +261,16 @@ Data directory contents:
   `capture_manifest`, `capture_run`, `capture_processed`, `capture_curation`,
   `capture_deleted`, `work_dropped`, `ocr_result`, `embedding`,
   `project_inference`, `summary`, `memory_insight`, `capture_description`,
-  `retention_prune`, `postgres_error`, `inference_error`, and `api_call`. The log
+  `retention_prune`, `postgres_error`, `inference_error`, `api_call`, and
+  `model_download_started`, `model_download_completed`,
+  `model_download_failed`, `model_deleted`. The log
   also has `*_error` records.
 - `ipc.sock` and `daemon.pid`: local daemon IPC and pid.
+- `models/<model_id>/`: installed local model files with an `install.json`
+  manifest (hashes were verified at download). The ONNX Runtime entry stores
+  the extracted `libonnxruntime.so`. `models/state.json` records the active
+  download; `models/.staging/` holds in-progress downloads that are deleted
+  on reset or failure.
 - `crops/<run_id>/NNN.png`: cropped changed regions in `cropped_diff`,
   `curated`, and `full_frame` modes.
 - `frames/<run_id>.png`: original screenshots in `curated` and `full_frame`
@@ -273,6 +289,35 @@ have capture-run timestamp sidecars (`.captured_at` and `<frame>.captured_at`).
 The daemon expires them by the recorded time, not the file modification time.
 Old artifacts without sidecars use the modification time. `off` and `hash_only`
 store no image files. Metadata and hashes still have timestamps.
+
+## Local OCR and embedding models
+
+Local OCR and local embeddings are always compiled in. They are not a Cargo
+feature. The binary bundles no model weights: the ONNX Runtime dylib and the
+model files are downloaded on demand.
+
+- The static catalog in `apps/desktop-native/src/daemon/models.rs` pins the
+  URL, sha256, byte size, and resource notes for every file. Resource notes
+  cover storage, peak RAM, CPU threads, GPU use, and a quality note.
+- `apps/desktop-native/src/daemon/model_manager.rs` runs one download at a
+  time. It stages the fetch, verifies the sha256, then installs atomically.
+  Downloads come only from allowlisted HTTPS hosts (huggingface.co,
+  github.com, and their CDN redirect hosts). The ONNX Runtime entry downloads
+  a release tarball; the daemon extracts `libonnxruntime.so` from it.
+- `apps/desktop-native/src/adapters/model_store.rs` owns the `models/`
+  layout. The readiness check is cheap: it compares file sizes, not hashes.
+  Hashes are verified once at download.
+- The composition root in `apps/desktop-native/src/daemon/run.rs` picks the
+  local or HTTP adapter from `ocr.provider` and `embeddings.provider`. When a
+  local model is missing, the adapter reports itself disabled. The pipeline
+  then treats the run as complete instead of failing every capture.
+- One ONNX Runtime environment exists per process. OCR sessions and fastembed
+  share it through `local_embeddings::ort_environment`.
+- The Settings page shows one card per model. The card shows measured disk
+  use, estimated RAM, CPU threads, GPU note, quality note, and a Download,
+  Cancel, or Delete button. Actions go through `POST /models`. When the
+  daemon is down, the GUI measures the `models/` directory itself.
+- `ocr_result` and `embedding` events record the model id that produced them.
 
 ## PostgreSQL and migrations
 
