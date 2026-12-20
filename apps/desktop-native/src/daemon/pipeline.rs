@@ -81,7 +81,13 @@ impl OcrCache {
     }
 
     fn insert(&mut self, model_id: String, sha256: String, response: OcrResponse) {
-        if self.entries.contains_key(&sha256) {
+        if let Some(entry) = self.entries.get_mut(&sha256) {
+            // Same crop under a new model replaces the stale entry; the
+            // same model is already cached, so keep the older response.
+            if entry.model_id != model_id {
+                entry.model_id = model_id;
+                entry.response = response;
+            }
             return;
         }
         while self.entries.len() >= OCR_CACHE_CAP {
@@ -1194,5 +1200,24 @@ mod tests {
         let clock = crate::adapters::runtime::FixedClock(0);
         let (_, unavailable) = focus_state(&clock, Err(anyhow::anyhow!("socket missing")));
         assert!(unavailable.unwrap().contains("socket missing"));
+    }
+
+    #[test]
+    fn ocr_cache_replaces_entries_after_model_change() {
+        let response = |text: &str| OcrResponse {
+            text: text.to_string(),
+            confidence: 0.9,
+            language: "en".to_string(),
+        };
+        let mut cache = OcrCache::default();
+        cache.insert("old-model".to_string(), "sha".to_string(), response("old"));
+        assert!(cache.get("old-model", "sha").is_some());
+        // A different model must miss and then re-cache over the old entry.
+        assert!(cache.get("new-model", "sha").is_none());
+        cache.insert("new-model".to_string(), "sha".to_string(), response("new"));
+        let hit = cache.get("new-model", "sha").expect("new model cached");
+        assert_eq!(hit.response.text, "new");
+        assert!(cache.get("old-model", "sha").is_none());
+        assert_eq!(cache.entries.len(), 1);
     }
 }

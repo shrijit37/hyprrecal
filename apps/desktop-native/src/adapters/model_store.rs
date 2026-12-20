@@ -259,6 +259,22 @@ pub fn reset_staging(data_dir: &Path, id: &str) -> Result<PathBuf> {
     Ok(staging)
 }
 
+/// Remove one model's staging directory, if present. Failed and cancelled
+/// downloads call this so partial bytes do not linger on disk.
+pub fn remove_staging(data_dir: &Path, id: &str) -> Result<()> {
+    // Same rule as remove_model: catalog ids are allowed (they can contain
+    // dots), anything else must be a safe single path segment.
+    if crate::daemon::models::entry(id).is_none() && !safe_id(id) {
+        bail!("unknown model id");
+    }
+    let staging = staging_dir(data_dir, id);
+    if staging.is_dir() {
+        std::fs::remove_dir_all(&staging)
+            .with_context(|| format!("removing staging dir {}", staging.display()))?;
+    }
+    Ok(())
+}
+
 fn hex_digest(digest: &[u8]) -> String {
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -321,6 +337,18 @@ mod tests {
         let staging2 = reset_staging(dir.path(), "bge-small-en-v1.5").unwrap();
         assert_eq!(staging, staging2);
         assert!(!staging.join("partial.part").exists());
+    }
+
+    #[test]
+    fn remove_staging_clears_partial_bytes_and_rejects_bad_ids() {
+        let dir = tmp_dir();
+        let staging = reset_staging(dir.path(), "bge-small-en-v1.5").unwrap();
+        std::fs::write(staging.join("partial.part"), b"abc").unwrap();
+        remove_staging(dir.path(), "bge-small-en-v1.5").unwrap();
+        assert!(!staging.exists());
+        // Removing an absent staging dir is a no-op.
+        remove_staging(dir.path(), "bge-small-en-v1.5").unwrap();
+        assert!(remove_staging(dir.path(), "../escape").is_err());
     }
 
     #[test]

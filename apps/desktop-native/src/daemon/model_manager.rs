@@ -18,6 +18,7 @@ use sha2::Digest;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -88,6 +89,13 @@ impl Inner {
             .as_ref()
             .is_some_and(|active| active.id == id && active.token == token)
     }
+
+    /// Whether this exact worker was asked to stop via `cancel()`.
+    fn active_cancelled(&self, id: &str, token: u64) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.id == id && active.token == token && active.cancelled)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +104,9 @@ struct ActiveDownload {
     token: u64,
     bytes_done: u64,
     bytes_total: u64,
+    /// Set by `cancel()`. The slot stays occupied until the worker observes
+    /// this flag and exits, so a new download cannot race its staging dir.
+    cancelled: bool,
 }
 
 impl ActiveDownload {
@@ -148,10 +159,11 @@ impl ModelManager {
         // model directories without blocking downloads or cancellation.
         let (data_dir, active_id, active_progress, failures) = {
             let inner = self.inner.lock().await;
+            let running = inner.active.as_ref().filter(|a| !a.cancelled);
             (
                 inner.data_dir.clone(),
-                inner.active.as_ref().map(|a| a.id.clone()),
-                inner.active.as_ref().map(|a| a.progress()),
+                running.map(|a| a.id.clone()),
+                running.map(|a| a.progress()),
                 inner.failures.clone(),
             )
         };
@@ -202,6 +214,9 @@ impl ModelManager {
         };
         let mut inner = self.inner.lock().await;
         if let Some(active) = &inner.active {
+            if active.cancelled {
+                bail!("download of '{}' is still stopping", active.id);
+            }
             bail!("download of '{}' already in progress", active.id);
         }
         if model_store::is_installed(&inner.data_dir, entry) {
@@ -218,6 +233,7 @@ impl ModelManager {
             // downloads (the runtime fetches a tarball, not the installed
             // dylib), so the denominator comes from the files themselves.
             bytes_total: entry.files.iter().map(|file| file.bytes).sum(),
+            cancelled: false,
         };
         inner.active = Some(active);
         drop(inner);
@@ -237,18 +253,33 @@ impl ModelManager {
                 // active slot (same id and generation token). A cancelled or
                 // superseded worker must not clear a newer download's state
                 // or duplicate its events.
-                let owns_slot = {
+                let record_failure = {
                     let mut inner = manager.inner.lock().await;
+                    let cancelled = inner.active_cancelled(&id_string, token);
                     let owns = inner.owns_active(&id_string, token);
                     if owns {
-                        inner
-                            .failures
-                            .insert(id_string.clone(), format!("{error:#}"));
                         inner.active = None;
+                        // Remove partial bytes while the slot is still held
+                        // so a new download of the same id cannot create
+                        // staging underneath this cleanup.
+                        if let Err(cleanup) =
+                            model_store::remove_staging(&inner.data_dir, &id_string)
+                        {
+                            warn!(
+                                model = %id_string,
+                                error = %cleanup,
+                                "removing partial download failed"
+                            );
+                        }
+                        if !cancelled {
+                            inner
+                                .failures
+                                .insert(id_string.clone(), format!("{error:#}"));
+                        }
                     }
-                    owns
+                    owns && !cancelled
                 };
-                if owns_slot {
+                if record_failure {
                     manager
                         .record_event(
                             "model_download_failed",
@@ -263,25 +294,30 @@ impl ModelManager {
         Ok(())
     }
 
-    /// Cancel an active download (best effort; the worker checks a token).
+    /// Cancel an active download. The slot stays occupied until the worker
+    /// observes the flag and exits; `cancel` records the outcome once.
     pub async fn cancel(&self, id: &str) -> Result<()> {
-        let mut inner = self.inner.lock().await;
-        match &inner.active {
-            Some(active) if active.id == id => {
-                inner.active = None;
-                drop(inner);
-                self.record_event(
-                    "model_download_failed",
-                    id,
-                    json!({ "model": id, "error": "cancelled" }),
-                )
-                .await;
-                self.persist_state_current().await;
-                Ok(())
+        {
+            let mut inner = self.inner.lock().await;
+            match inner.active.as_mut() {
+                Some(active) if active.id == id => {
+                    if active.cancelled {
+                        bail!("download of '{id}' is already cancelled");
+                    }
+                    active.cancelled = true;
+                }
+                Some(active) => bail!("a different model ('{}') is downloading", active.id),
+                None => bail!("no download running"),
             }
-            Some(active) => bail!("a different model ('{}') is downloading", active.id),
-            None => bail!("no download running"),
         }
+        self.record_event(
+            "model_download_failed",
+            id,
+            json!({ "model": id, "error": "cancelled" }),
+        )
+        .await;
+        self.persist_state_current().await;
+        Ok(())
     }
 
     /// Delete an installed model. The model must not be mid-download.
@@ -353,50 +389,62 @@ impl ModelManager {
         // Finish only while this worker still owns the active slot. A cancel
         // during the install step already recorded its own outcome, so a
         // `completed` milestone after it would contradict `failed`.
-        let owns_slot = {
+        let finish = {
             let mut inner = self.inner.lock().await;
-            let owns = inner.owns_active(id, token);
-            if owns {
+            if inner.owns_active(id, token) {
+                let cancelled = inner.active_cancelled(id, token);
                 inner.active = None;
+                Some(cancelled)
+            } else {
+                None
             }
-            owns
         };
-        if owns_slot {
-            info!(model = %id, "model installed");
-            self.record_event(
-                "model_download_completed",
-                id,
-                json!({ "model": id, "bytes": entry.disk_bytes }),
-            )
-            .await;
-            self.persist_state_current().await;
-        } else {
-            warn!(model = %id, "model files installed after cancel; download state already recorded");
+        match finish {
+            Some(false) => {
+                info!(model = %id, "model installed");
+                self.record_event(
+                    "model_download_completed",
+                    id,
+                    json!({ "model": id, "bytes": entry.disk_bytes }),
+                )
+                .await;
+                self.persist_state_current().await;
+            }
+            Some(true) => {
+                warn!(model = %id, "model files installed after cancel; download state already recorded");
+            }
+            None => {
+                warn!(model = %id, "model installed without owning the active slot");
+            }
         }
         Ok(())
     }
 
-    /// Whether this exact worker (id + token) is still the active download.
+    /// Whether this exact worker (id + token) still owns the slot and has
+    /// not been cancelled.
     async fn is_active(&self, id: &str, token: u64) -> bool {
-        self.inner.lock().await.owns_active(id, token)
+        let inner = self.inner.lock().await;
+        inner.owns_active(id, token) && !inner.active_cancelled(id, token)
     }
 
     /// Add one file's byte count to the active download's progress. Both the
     /// id and the generation token must match so a superseded worker cannot
-    /// inflate another download.
+    /// inflate another download, and a cancelled one stops counting.
     async fn add_progress(&self, id: &str, token: u64, bytes: u64) {
         let mut inner = self.inner.lock().await;
         if inner.owns_active(id, token)
+            && !inner.active_cancelled(id, token)
             && let Some(active) = inner.active.as_mut()
         {
             active.bytes_done += bytes;
         }
     }
 
-    /// Download one file to `dest` and verify size + sha256. The response
-    /// body is capped at `MAX_FILE_BYTES`; a redirect to a non-allowlisted
-    /// host fails (reqwest only follows same-host redirects by default, and
-    /// the allowlist re-check runs on the final URL).
+    /// Download one file to `dest` and verify size + sha256. The body is
+    /// streamed to disk chunk by chunk (no whole-file buffer in memory) and
+    /// capped at `MAX_FILE_BYTES`; a redirect to a non-allowlisted host fails
+    /// (reqwest only follows same-host redirects by default, and the
+    /// allowlist re-check runs on the final URL).
     async fn fetch_verified(
         &self,
         http: &reqwest::Client,
@@ -408,6 +456,9 @@ impl ModelManager {
         let (url, sha256, expected_bytes) = (file.url, file.sha256, file.bytes);
         if !models::url_is_allowed(url) {
             bail!("catalog URL host is not allowlisted");
+        }
+        if expected_bytes > MAX_FILE_BYTES {
+            bail!("catalog file exceeds the manager's hard cap");
         }
         let response = http
             .get(url)
@@ -422,11 +473,33 @@ impl ModelManager {
         if !models::url_is_allowed(response.url().as_str()) {
             bail!("download redirected to a non-allowlisted host");
         }
-        if expected_bytes > MAX_FILE_BYTES {
-            bail!("catalog file exceeds the manager's hard cap");
+        let result = self
+            .stream_verified_body(response, dest, model_id, token, sha256, expected_bytes)
+            .await;
+        if result.is_err() {
+            // Never leave a partial or mismatched file behind in staging.
+            let _ = tokio::fs::remove_file(dest).await;
         }
-        let mut out = Vec::with_capacity(expected_bytes as usize);
-        let mut response = response;
+        result
+    }
+
+    /// Stream the response body to `dest` while hashing and enforcing the
+    /// hard cap and cancellation between chunks. Size and digest are checked
+    /// before returning success; the caller removes `dest` on error.
+    async fn stream_verified_body(
+        &self,
+        mut response: reqwest::Response,
+        dest: &std::path::Path,
+        model_id: &str,
+        token: u64,
+        expected_sha256: &str,
+        expected_bytes: u64,
+    ) -> Result<()> {
+        let mut file = tokio::fs::File::create(dest)
+            .await
+            .with_context(|| format!("creating {}", dest.display()))?;
+        let mut hasher = sha2::Sha256::new();
+        let mut total: u64 = 0;
         while let Some(chunk) = response
             .chunk()
             .await
@@ -435,23 +508,26 @@ impl ModelManager {
             if !self.is_active(model_id, token).await {
                 bail!("download cancelled");
             }
-            if out.len() as u64 + chunk.len() as u64 > MAX_FILE_BYTES {
+            total = total.saturating_add(chunk.len() as u64);
+            if total > MAX_FILE_BYTES {
                 bail!("response body exceeds {MAX_FILE_BYTES} bytes");
             }
-            out.extend_from_slice(&chunk);
+            hasher.update(&chunk);
+            file.write_all(&chunk)
+                .await
+                .with_context(|| format!("writing {}", dest.display()))?;
             // Throttled flush; the state file is a UI hint, not truth.
-            if out.len() % (CHUNK * 32) == 0 {
+            if total.is_multiple_of(CHUNK as u64 * 32) {
                 self.flush_progress_if_due().await;
             }
         }
-        if out.len() as u64 != expected_bytes {
-            bail!(
-                "{model_id} body is {} bytes, expected {expected_bytes}",
-                out.len()
-            );
+        file.flush()
+            .await
+            .with_context(|| format!("flushing {}", dest.display()))?;
+        drop(file);
+        if total != expected_bytes {
+            bail!("{model_id} body is {total} bytes, expected {expected_bytes}");
         }
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(&out);
         let digest = {
             let finalize = hasher.finalize();
             let mut text = String::with_capacity(finalize.len() * 2);
@@ -460,12 +536,9 @@ impl ModelManager {
             }
             text
         };
-        if digest != sha256 {
+        if digest != expected_sha256 {
             bail!("{model_id} sha256 mismatch (got {digest})");
         }
-        tokio::fs::write(dest, &out)
-            .await
-            .with_context(|| format!("writing {}", dest.display()))?;
         Ok(())
     }
 
@@ -482,7 +555,11 @@ impl ModelManager {
     async fn persist_state_current(&self) {
         let inner = self.inner.lock().await;
         let state = PersistedState {
-            downloading: inner.active.as_ref().map(|a| a.id.clone()),
+            downloading: inner
+                .active
+                .as_ref()
+                .filter(|a| !a.cancelled)
+                .map(|a| a.id.clone()),
         };
         let path = inner.state_path.clone();
         if let Some(parent) = path.parent() {
@@ -574,10 +651,44 @@ mod tests {
             token: 2,
             bytes_done: 0,
             bytes_total: 100,
+            cancelled: false,
         });
         // A cancelled worker from generation 1 must not claim the slot that
         // a fresh download of the same model id now owns.
         assert!(!inner.owns_active("bge-small-en-v1.5", 1));
         assert!(inner.owns_active("bge-small-en-v1.5", 2));
+    }
+
+    #[tokio::test]
+    async fn cancel_keeps_slot_until_worker_acknowledges() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        {
+            let mut inner = manager.inner.lock().await;
+            inner.generation = 1;
+            inner.active = Some(ActiveDownload {
+                id: "bge-small-en-v1.5".to_string(),
+                token: 1,
+                bytes_done: 0,
+                bytes_total: 100,
+                cancelled: false,
+            });
+        }
+        manager.cancel("bge-small-en-v1.5").await.unwrap();
+        {
+            let inner = manager.inner.lock().await;
+            assert!(inner.active_cancelled("bge-small-en-v1.5", 1));
+            assert!(inner.owns_active("bge-small-en-v1.5", 1));
+        }
+        // A replacement download is refused until the worker exits.
+        let err = manager.download("bge-small-en-v1.5").await.unwrap_err();
+        assert!(err.to_string().contains("still stopping"));
+        // Status stops reporting the cancelling download as active.
+        let status = manager.status().await;
+        let entry = status.iter().find(|s| s.id == "bge-small-en-v1.5").unwrap();
+        assert_ne!(entry.state, DownloadState::Downloading);
     }
 }

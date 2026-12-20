@@ -271,7 +271,7 @@ Data directory contents:
   manifest. The daemon verified the hashes at download. The ONNX Runtime
   entry stores the extracted `libonnxruntime.so`. `models/state.json` records
   the active download. `models/.staging/` holds in-progress downloads. The
-  daemon deletes them on reset or failure.
+  daemon deletes that directory on reset, failure, or cancel.
 - `crops/<run_id>/NNN.png`: cropped changed regions in `cropped_diff`,
   `curated`, and `full_frame` modes.
 - `frames/<run_id>.png`: original screenshots in `curated` and `full_frame`

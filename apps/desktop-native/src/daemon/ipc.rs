@@ -411,7 +411,12 @@ async fn read_request(stream: &mut UnixStream) -> Result<String> {
             // exactly content-length more bytes when a body is declared.
             let want = content_length.unwrap_or(0);
             if want > 0 {
-                let remaining = buf.len() + want;
+                if want > MAX_REQUEST_BYTES {
+                    bail!("IPC request too large");
+                }
+                let Some(remaining) = buf.len().checked_add(want) else {
+                    bail!("IPC request too large");
+                };
                 if remaining > MAX_REQUEST_BYTES {
                     bail!("IPC request too large");
                 }
@@ -522,5 +527,17 @@ mod tests {
         assert_eq!(decoded, raw);
         assert_eq!(decode_query_component("bad%2"), "bad%2");
         assert_eq!(decode_query_component("a+b"), "a b");
+    }
+
+    #[tokio::test]
+    async fn rejects_overflowing_content_length() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        client
+            .write_all(b"POST /models HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n")
+            .await
+            .unwrap();
+        let err = read_request(&mut server).await.unwrap_err();
+        assert!(err.to_string().contains("too large"), "got: {err:#}");
     }
 }
