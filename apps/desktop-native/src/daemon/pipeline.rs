@@ -60,19 +60,27 @@ impl ProcessingReport {
 const OCR_CACHE_CAP: usize = 256;
 
 /// Small bounded cache of OCR results keyed by crop SHA-256. Repeated crops
-/// reuse the extracted text without another OCR request.
+/// reuse the extracted text without another OCR request. Each entry records
+/// the model that produced it so a provider/model reload never mislabels
+/// cached text.
 #[derive(Default)]
 struct OcrCache {
-    entries: HashMap<String, OcrResponse>,
+    entries: HashMap<String, CachedOcr>,
     order: VecDeque<String>,
 }
 
+struct CachedOcr {
+    model_id: String,
+    response: OcrResponse,
+}
+
 impl OcrCache {
-    fn get(&self, sha256: &str) -> Option<&OcrResponse> {
-        self.entries.get(sha256)
+    fn get(&self, model_id: &str, sha256: &str) -> Option<&CachedOcr> {
+        let entry = self.entries.get(sha256)?;
+        (entry.model_id == model_id).then_some(entry)
     }
 
-    fn insert(&mut self, sha256: String, response: OcrResponse) {
+    fn insert(&mut self, model_id: String, sha256: String, response: OcrResponse) {
         if self.entries.contains_key(&sha256) {
             return;
         }
@@ -83,7 +91,8 @@ impl OcrCache {
             self.entries.remove(&oldest);
         }
         self.order.push_back(sha256.clone());
-        self.entries.insert(sha256, response);
+        self.entries
+            .insert(sha256, CachedOcr { model_id, response });
     }
 }
 
@@ -941,24 +950,26 @@ async fn collect_ocr_texts(
     let mut texts = Vec::new();
     for crop in &item.crops {
         report.ocr_attempted += 1;
-        let (response, cached) = if let Some(resp) = ocr_cache.get(&crop.sha256) {
-            report.ocr_cached += 1;
-            (Ok(resp.clone()), true)
-        } else {
-            let bytes = match deps.artifacts.read_crop(&crop.path).await {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    report.ocr_failed += 1;
-                    warn!(run_id = %item.run_id, error = %e, "reading crop failed");
-                    continue;
+        let current_model = deps.workers.ocr.model_id();
+        let (response, cached, model_id) =
+            if let Some(entry) = ocr_cache.get(&current_model, &crop.sha256) {
+                report.ocr_cached += 1;
+                (Ok(entry.response.clone()), true, entry.model_id.clone())
+            } else {
+                let bytes = match deps.artifacts.read_crop(&crop.path).await {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        report.ocr_failed += 1;
+                        warn!(run_id = %item.run_id, error = %e, "reading crop failed");
+                        continue;
+                    }
+                };
+                let response = deps.workers.ocr.ocr(&bytes, "eng").await;
+                if let Ok(resp) = &response {
+                    ocr_cache.insert(current_model.clone(), crop.sha256.clone(), resp.clone());
                 }
+                (response, false, current_model)
             };
-            let response = deps.workers.ocr.ocr(&bytes, "eng").await;
-            if let Ok(resp) = &response {
-                ocr_cache.insert(crop.sha256.clone(), resp.clone());
-            }
-            (response, false)
-        };
         match response {
             Ok(resp) => {
                 report.ocr_succeeded += 1;
@@ -972,7 +983,7 @@ async fn collect_ocr_texts(
                             "text": resp.text,
                             "confidence": resp.confidence,
                             "language": resp.language,
-                            "model": deps.workers.ocr.model_id(),
+                            "model": model_id,
                             "crop_sha256": crop.sha256,
                             "crop_path": crop.path.display().to_string(),
                             "region": crop.region,

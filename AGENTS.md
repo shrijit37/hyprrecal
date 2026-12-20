@@ -311,9 +311,9 @@ ONNX Runtime dylib and the model files on demand.
 - The composition root in `apps/desktop-native/src/daemon/run.rs` wires both
   provider paths once. The routing adapters in
   `apps/desktop-native/src/adapters/provider.rs` read `ocr.provider` and
-  `embeddings.provider` from the live config on every call, so a reload that
-  flips local or http, changes `model_id`, or changes `threads` applies
-  without a restart. When a local model is missing, the adapter reports
+  `embeddings.provider` from the live config on every call. A reload can flip
+  local or http, change `model_id`, or change `threads` without a restart.
+  When a local model is missing, the adapter reports
   itself disabled. The pipeline then treats the run as complete instead of
   failing every capture.
 - One ONNX Runtime environment exists per process. OCR sessions and fastembed

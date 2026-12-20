@@ -186,9 +186,9 @@ fn run_rec(
     // Fit height 48 keeping aspect; the model accepts dynamic width.
     let scale = REC_HEIGHT as f32 / height.max(1) as f32;
     let fitted_w = ((width.max(1) as f32 * scale).ceil() as u32).clamp(1, 4096);
-    let (resized_w, _resized_h, resized) = resize_rgba(rgba, width, height, fitted_w, REC_HEIGHT);
-    let chw = rgba_to_chw_normalized(&resized, resized_w as usize, REC_HEIGHT as usize);
-    let tensor = Tensor::from_array((vec![1i64, 3, REC_HEIGHT as i64, resized_w as i64], chw))
+    let (resized_w, resized_h, resized) = resize_rgba(rgba, width, height, fitted_w, REC_HEIGHT);
+    let chw = rgba_to_chw_normalized(&resized, resized_w as usize, resized_h as usize);
+    let tensor = Tensor::from_array((vec![1i64, 3, resized_h as i64, resized_w as i64], chw))
         .context("building rec input tensor")?;
     let outputs = rec
         .run(ort::inputs!["x" => tensor])
@@ -224,7 +224,8 @@ fn run_rec(
 }
 
 /// Nearest-neighbor resize of an RGBA buffer to fit inside max dims (keeps
-/// aspect, never upscales past the source scale factor).
+/// aspect). It scales up when the source is smaller than max dims, so a short
+/// crop still fills the recognition model's fixed 48-row input.
 fn resize_rgba(
     rgba: &[u8],
     width: u32,
@@ -234,7 +235,7 @@ fn resize_rgba(
 ) -> (u32, u32, Vec<u8>) {
     let scale_w = max_w as f32 / width.max(1) as f32;
     let scale_h = max_h as f32 / height.max(1) as f32;
-    let scale = scale_w.min(scale_h).min(1.0);
+    let scale = scale_w.min(scale_h);
     let new_w = ((width as f32 * scale).round() as u32).clamp(1, max_w.max(1));
     let new_h = ((height as f32 * scale).round() as u32).clamp(1, max_h.max(1));
     if new_w == width && new_h == height {
@@ -425,4 +426,26 @@ fn run_ocr(sessions: &mut OcrSessions, png_crop: &[u8]) -> Result<(String, f32)>
         confidence_total / count as f32
     };
     Ok((text, confidence))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rec_resize_upscales_short_crops_and_fills_every_row() {
+        // A crop shorter than REC_HEIGHT (10 px) must upscale to 48 rows.
+        // Before the fix the resize kept 10 rows and the CHW conversion left
+        // zero-filled tail rows in the tensor.
+        let (width, height) = (20u32, 10u32);
+        let rgba = vec![255u8; (width * height * 4) as usize];
+        let (w, h, resized) = resize_rgba(&rgba, width, height, 96, REC_HEIGHT);
+        assert_eq!(h, REC_HEIGHT);
+        assert_eq!(resized.len(), (w * h * 4) as usize);
+        let chw = rgba_to_chw_normalized(&resized, w as usize, h as usize);
+        assert_eq!(chw.len(), 3 * w as usize * h as usize);
+        // White source pixels normalize to 1.0. Any row read past the short
+        // buffer would be 0.0, so all-ones proves every row was filled.
+        assert!(chw.iter().all(|v| (*v - 1.0).abs() < f32::EPSILON));
+    }
 }

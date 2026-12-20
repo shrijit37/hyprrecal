@@ -69,7 +69,7 @@ pub fn statuses_offline() -> Vec<UiModelStatus> {
                 languages: entry.languages.to_string(),
                 dimensions: entry.dimensions,
                 disk_bytes: entry.disk_bytes,
-                disk_used: dir_size(&dir),
+                disk_used: crate::adapters::model_store::dir_size(&dir),
                 state: if complete {
                     "installed".to_string()
                 } else {
@@ -92,23 +92,6 @@ fn kind_label(kind: crate::daemon::models::ModelKind) -> &'static str {
         crate::daemon::models::ModelKind::Ocr => "ocr",
         crate::daemon::models::ModelKind::Runtime => "runtime",
     }
-}
-
-fn dir_size(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_dir() {
-                total += dir_size(&entry.path());
-            } else if meta.is_file() {
-                total += meta.len();
-            }
-        }
-    }
-    total
 }
 
 /// Config-loading variant used by the Settings page: reads config.json, then

@@ -76,11 +76,24 @@ struct Inner {
     failures: std::collections::HashMap<String, String>,
     state_path: PathBuf,
     data_dir: PathBuf,
+    /// Monotonic token source. Each accepted download gets a fresh token so
+    /// a cancelled worker cannot claim a later download of the same id.
+    generation: u64,
+}
+
+impl Inner {
+    /// Whether the active slot belongs to this exact worker (id + token).
+    fn owns_active(&self, id: &str, token: u64) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.id == id && active.token == token)
+    }
 }
 
 #[derive(Debug, Clone)]
 struct ActiveDownload {
     id: String,
+    token: u64,
     bytes_done: u64,
     bytes_total: u64,
 }
@@ -112,6 +125,7 @@ impl ModelManager {
                 failures: std::collections::HashMap::new(),
                 state_path,
                 data_dir,
+                generation: 0,
             })),
             store,
             clock,
@@ -130,19 +144,26 @@ impl ModelManager {
 
     /// Status of every catalog entry, computed from disk on demand.
     pub async fn status(&self) -> Vec<ModelStatus> {
-        let inner = self.inner.lock().await;
-        let active_id = inner.active.as_ref().map(|a| a.id.clone());
-        let active_progress = inner.active.as_ref().map(|a| a.progress());
+        // Snapshot the small in-memory facts under one short lock, then walk
+        // model directories without blocking downloads or cancellation.
+        let (data_dir, active_id, active_progress, failures) = {
+            let inner = self.inner.lock().await;
+            (
+                inner.data_dir.clone(),
+                inner.active.as_ref().map(|a| a.id.clone()),
+                inner.active.as_ref().map(|a| a.progress()),
+                inner.failures.clone(),
+            )
+        };
         models::MODELS
             .iter()
             .map(|entry| {
-                let installed = model_store::is_installed(&inner.data_dir, entry);
+                let installed = model_store::is_installed(&data_dir, entry);
                 let (state, progress) = if Some(entry.id) == active_id.as_deref() {
                     (DownloadState::Downloading, active_progress.unwrap_or(0.0))
                 } else if installed {
                     (DownloadState::Installed, 100.0)
-                } else if let Some(error) = inner.failures.get(entry.id) {
-                    let _ = error;
+                } else if failures.contains_key(entry.id) {
                     (DownloadState::Failed, 0.0)
                 } else {
                     (DownloadState::NotInstalled, 0.0)
@@ -155,10 +176,10 @@ impl ModelManager {
                     languages: entry.languages.to_string(),
                     dimensions: entry.dimensions,
                     disk_bytes: entry.disk_bytes,
-                    disk_used: model_store::disk_usage(&inner.data_dir, entry.id),
+                    disk_used: model_store::disk_usage(&data_dir, entry.id),
                     state,
                     progress,
-                    error: inner.failures.get(entry.id).cloned(),
+                    error: failures.get(entry.id).cloned(),
                     resources: entry.resources,
                 }
             })
@@ -187,8 +208,11 @@ impl ModelManager {
             bail!("'{id}' is already installed");
         }
         inner.failures.remove(id);
+        inner.generation += 1;
+        let token = inner.generation;
         let active = ActiveDownload {
             id: id.to_string(),
+            token,
             bytes_done: 0,
             // The progress meter must divide by what the worker actually
             // downloads (the runtime fetches a tarball, not the installed
@@ -206,18 +230,16 @@ impl ModelManager {
         let id_string = id.to_string();
         // One bounded background worker; the caller returns immediately.
         tokio::spawn(async move {
-            let result = manager.run_download(&id_string).await;
+            let result = manager.run_download(&id_string, token).await;
             if let Err(error) = result {
                 warn!(model = %id_string, error = %format!("{error:#}"), "model download failed");
                 // Record the failure only while this worker still owns the
-                // active slot. A cancelled or superseded worker must not
-                // clear a newer download's state or duplicate its events.
+                // active slot (same id and generation token). A cancelled or
+                // superseded worker must not clear a newer download's state
+                // or duplicate its events.
                 let owns_slot = {
                     let mut inner = manager.inner.lock().await;
-                    let owns = inner
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| active.id == id_string);
+                    let owns = inner.owns_active(&id_string, token);
                     if owns {
                         inner
                             .failures
@@ -273,10 +295,11 @@ impl ModelManager {
         {
             bail!("cannot delete '{id}' while it downloads");
         }
-        let data_dir = inner.data_dir.clone();
+        // Keep the guard held across the filesystem removal so a concurrent
+        // download() cannot be accepted mid-delete and race staging setup.
         inner.failures.remove(id);
+        let removed = model_store::remove_model(&inner.data_dir, id)?;
         drop(inner);
-        let removed = model_store::remove_model(&data_dir, id)?;
         if removed {
             self.record_event("model_deleted", id, json!({ "model": id }))
                 .await;
@@ -285,7 +308,7 @@ impl ModelManager {
     }
 
     /// The download body: staged fetch, verify, install, milestone event.
-    async fn run_download(&self, id: &str) -> Result<()> {
+    async fn run_download(&self, id: &str, token: u64) -> Result<()> {
         let entry = models::entry(id).context("unknown model id")?;
         let data_dir = self.inner.lock().await.data_dir.clone();
         let staging = model_store::reset_staging(&data_dir, id)?;
@@ -293,20 +316,19 @@ impl ModelManager {
 
         for file in entry.files {
             // Another worker may have taken over or been cancelled.
-            if !self.is_active(id).await {
+            if !self.is_active(id, token).await {
                 bail!("download cancelled");
             }
-            let url = file.url;
             let dest = staging.join(file.name);
-            self.fetch_verified(&http, url, file.sha256, file.bytes, &dest, id)
+            self.fetch_verified(&http, file, &dest, id, token)
                 .await
                 .with_context(|| format!("downloading {}", file.name))?;
-            self.add_progress(id, file.bytes).await;
+            self.add_progress(id, token, file.bytes).await;
         }
 
         // Re-check after the last file: a cancel may have landed while the
         // final bytes were verified. Never install what the user cancelled.
-        if !self.is_active(id).await {
+        if !self.is_active(id, token).await {
             bail!("download cancelled");
         }
 
@@ -333,7 +355,7 @@ impl ModelManager {
         // `completed` milestone after it would contradict `failed`.
         let owns_slot = {
             let mut inner = self.inner.lock().await;
-            let owns = inner.active.as_ref().is_some_and(|a| a.id == id);
+            let owns = inner.owns_active(id, token);
             if owns {
                 inner.active = None;
             }
@@ -354,22 +376,18 @@ impl ModelManager {
         Ok(())
     }
 
-    /// Whether `id` is still the active download.
-    async fn is_active(&self, id: &str) -> bool {
-        self.inner
-            .lock()
-            .await
-            .active
-            .as_ref()
-            .is_some_and(|active| active.id == id)
+    /// Whether this exact worker (id + token) is still the active download.
+    async fn is_active(&self, id: &str, token: u64) -> bool {
+        self.inner.lock().await.owns_active(id, token)
     }
 
-    /// Add one file's byte count to the active download's progress. The id
-    /// must match so a superseded worker cannot inflate another download.
-    async fn add_progress(&self, id: &str, bytes: u64) {
+    /// Add one file's byte count to the active download's progress. Both the
+    /// id and the generation token must match so a superseded worker cannot
+    /// inflate another download.
+    async fn add_progress(&self, id: &str, token: u64, bytes: u64) {
         let mut inner = self.inner.lock().await;
-        if let Some(active) = inner.active.as_mut()
-            && active.id == id
+        if inner.owns_active(id, token)
+            && let Some(active) = inner.active.as_mut()
         {
             active.bytes_done += bytes;
         }
@@ -382,12 +400,12 @@ impl ModelManager {
     async fn fetch_verified(
         &self,
         http: &reqwest::Client,
-        url: &str,
-        sha256: &str,
-        expected_bytes: u64,
+        file: &models::ModelFile,
         dest: &std::path::Path,
         model_id: &str,
+        token: u64,
     ) -> Result<()> {
+        let (url, sha256, expected_bytes) = (file.url, file.sha256, file.bytes);
         if !models::url_is_allowed(url) {
             bail!("catalog URL host is not allowlisted");
         }
@@ -414,7 +432,7 @@ impl ModelManager {
             .await
             .with_context(|| format!("reading body of {model_id}"))?
         {
-            if !self.is_active(model_id).await {
+            if !self.is_active(model_id, token).await {
                 bail!("download cancelled");
             }
             if out.len() as u64 + chunk.len() as u64 > MAX_FILE_BYTES {
@@ -540,5 +558,26 @@ mod tests {
                 .iter()
                 .all(|s| s.state == DownloadState::NotInstalled)
         );
+    }
+
+    #[tokio::test]
+    async fn stale_worker_token_cannot_own_a_newer_download() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        let mut inner = manager.inner.lock().await;
+        inner.generation = 2;
+        inner.active = Some(ActiveDownload {
+            id: "bge-small-en-v1.5".to_string(),
+            token: 2,
+            bytes_done: 0,
+            bytes_total: 100,
+        });
+        // A cancelled worker from generation 1 must not claim the slot that
+        // a fresh download of the same model id now owns.
+        assert!(!inner.owns_active("bge-small-en-v1.5", 1));
+        assert!(inner.owns_active("bge-small-en-v1.5", 2));
     }
 }
