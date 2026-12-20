@@ -191,13 +191,15 @@ pub fn dir_size(dir: &Path) -> u64 {
     };
     let mut total = 0u64;
     for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else {
+        // `DirEntry::metadata()` follows symlinks. Use `file_type()` so a
+        // symlink can never be counted or make this recursion loop.
+        let Ok(kind) = entry.file_type() else {
             continue;
         };
-        if meta.is_dir() {
+        if kind.is_dir() {
             total += dir_size(&entry.path());
-        } else if meta.is_file() {
-            total += meta.len();
+        } else if kind.is_file() {
+            total += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
         }
     }
     total
@@ -400,6 +402,20 @@ mod tests {
         std::fs::write(model.join("tokenizer.json"), vec![0u8; 50]).unwrap();
         assert_eq!(disk_usage(dir.path(), id), 1050);
         assert_eq!(disk_usage(dir.path(), "missing-model"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_usage_skips_symlinks_and_symlink_loops() {
+        use std::os::unix::fs::symlink;
+        let dir = tmp_dir();
+        let id = "bge-small-en-v1.5";
+        let model = model_dir(dir.path(), id);
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.onnx"), vec![0u8; 1000]).unwrap();
+        symlink(&model, model.join("loop")).unwrap();
+        symlink(dir.path(), model.join("outside")).unwrap();
+        assert_eq!(disk_usage(dir.path(), id), 1000);
     }
 
     #[test]

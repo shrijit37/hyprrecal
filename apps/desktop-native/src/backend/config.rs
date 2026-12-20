@@ -57,6 +57,7 @@ pub fn save_config_value_at(path: &Path, draft: &Value) -> Result<Value> {
     preserve_redacted_secret(&mut incoming, existing.as_ref());
     crate::daemon::config::preserve_legacy_providers(&mut incoming);
     let mut cfg: Config = serde_json::from_value(incoming).context("invalid config")?;
+    cfg.normalize_local_model_ids();
     if cfg.version == 0 {
         cfg.version = existing
             .as_ref()
@@ -249,6 +250,26 @@ mod tests {
             { "name": "local", "url": "http://127.0.0.1/mcp", "enabled": true, "api_key_env": "" }
         ]);
         assert!(save_config_value_at(&path, &bad).is_err());
+    }
+
+    #[test]
+    fn saving_an_empty_local_model_id_writes_the_catalog_default() {
+        let dir = temp_dir("empty-model-id");
+        let path = dir.join("config.json");
+        let mut draft = serde_json::to_value(Config::default()).unwrap();
+        draft["ocr"]["model_id"] = json!("");
+        draft["embeddings"]["model_id"] = json!("  ");
+        let saved = save_config_value_at(&path, &draft).unwrap();
+        assert_eq!(
+            saved["ocr"]["model_id"],
+            crate::daemon::models::DEFAULT_OCR_MODEL
+        );
+        assert_eq!(
+            saved["embeddings"]["model_id"],
+            crate::daemon::models::DEFAULT_EMBEDDING_MODEL
+        );
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.ocr.model_id, crate::daemon::models::DEFAULT_OCR_MODEL);
     }
 
     #[test]

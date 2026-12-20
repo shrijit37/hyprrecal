@@ -67,6 +67,8 @@ pub struct ModelStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PersistedState {
     downloading: Option<String>,
+    #[serde(default)]
+    failures: std::collections::HashMap<String, String>,
 }
 
 /// Mutable manager state guarded by one lock (downloads are rare and short).
@@ -77,6 +79,8 @@ struct Inner {
     failures: std::collections::HashMap<String, String>,
     state_path: PathBuf,
     data_dir: PathBuf,
+    /// Handle of the most recent download worker, joined on shutdown.
+    worker: Option<tokio::task::JoinHandle<()>>,
     /// Monotonic token source. Each accepted download gets a fresh token so
     /// a cancelled worker cannot claim a later download of the same id.
     generation: u64,
@@ -130,17 +134,55 @@ pub struct ModelManager {
 impl ModelManager {
     pub fn new(data_dir: PathBuf, store: SharedStore, clock: Arc<dyn Clock>) -> Self {
         let state_path = model_store::models_dir(&data_dir).join("state.json");
+        let restored = load_persisted_state(&state_path, &data_dir);
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 active: None,
-                failures: std::collections::HashMap::new(),
+                failures: restored.failures,
                 state_path,
                 data_dir,
+                worker: None,
                 generation: 0,
             })),
             store,
             clock,
         }
+    }
+
+    /// Stop any in-flight download and wait for its worker before the daemon
+    /// exits. A cancelled worker removes its staging directory; the timeout
+    /// covers a stalled network read, after which the task is aborted and the
+    /// same cleanup runs from here.
+    pub async fn shutdown(&self) {
+        let (worker, data_dir, active_id) = {
+            let mut inner = self.inner.lock().await;
+            if let Some(active) = inner.active.as_mut() {
+                active.cancelled = true;
+            }
+            (
+                inner.worker.take(),
+                inner.data_dir.clone(),
+                inner.active.as_ref().map(|active| active.id.clone()),
+            )
+        };
+        if let Some(mut worker) = worker
+            && tokio::time::timeout(Duration::from_secs(5), &mut worker)
+                .await
+                .is_err()
+        {
+            warn!("model download did not stop in time; aborting");
+            worker.abort();
+            let _ = worker.await;
+        }
+        if let Some(id) = active_id {
+            let _ = model_store::remove_model(&data_dir, &id);
+        }
+        {
+            let mut inner = self.inner.lock().await;
+            inner.active = None;
+            inner.worker = None;
+        }
+        self.persist_state_current().await;
     }
 
     /// Whether any download is running.
@@ -237,16 +279,11 @@ impl ModelManager {
             cancelled: false,
         };
         inner.active = Some(active);
-        drop(inner);
-
-        self.record_event("model_download_started", id, json!({ "model": id }))
-            .await;
-        self.persist_state_current().await;
-
         let manager = self.clone();
         let id_string = id.to_string();
-        // One bounded background worker; the caller returns immediately.
-        tokio::spawn(async move {
+        // One bounded background worker; the caller returns immediately. Keep
+        // its handle so shutdown can cancel and join it.
+        let worker = tokio::spawn(async move {
             let result = manager.run_download(&id_string, token).await;
             if let Err(error) = result {
                 let error_text = format!("{error:#}");
@@ -299,6 +336,12 @@ impl ModelManager {
                 }
             }
         });
+        inner.worker = Some(worker);
+        drop(inner);
+
+        self.record_event("model_download_started", id, json!({ "model": id }))
+            .await;
+        self.persist_state_current().await;
         Ok(())
     }
 
@@ -353,6 +396,7 @@ impl ModelManager {
             self.record_event("model_deleted", id, json!({ "model": id }))
                 .await;
         }
+        self.persist_state_current().await;
         Ok(())
     }
 
@@ -417,6 +461,9 @@ impl ModelManager {
             inner.active = None;
             return Ok(false);
         }
+        // The guard stays held through the synchronous install below, so
+        // cancel() cannot set the flag after this check. A racing cancel
+        // either wins here (nothing installs) or finds no active download.
         let install_dir = model_store::model_dir(&inner.data_dir, id);
         let result = (|| -> Result<()> {
             std::fs::create_dir_all(&install_dir)
@@ -588,6 +635,7 @@ impl ModelManager {
                 .as_ref()
                 .filter(|a| !a.cancelled)
                 .map(|a| a.id.clone()),
+            failures: inner.failures.clone(),
         };
         let path = inner.state_path.clone();
         if let Some(parent) = path.parent() {
@@ -605,6 +653,34 @@ impl ModelManager {
             warn!(event = %event_type, model = %id, error = %error, "could not record model event");
         }
     }
+}
+
+/// Restore failures and convert a download interrupted by the previous
+/// process into a failure. Partial staging is removed; a fully installed
+/// model (manifest present) stays installed.
+fn load_persisted_state(
+    state_path: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> PersistedState {
+    let mut state: PersistedState = std::fs::read(state_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default();
+    state.failures.retain(|id, _| models::entry(id).is_some());
+    if let Some(id) = state.downloading.take() {
+        let Some(entry) = models::entry(&id) else {
+            return state;
+        };
+        let _ = model_store::remove_staging(data_dir, &id);
+        if model_store::is_installed(data_dir, entry) {
+            state.failures.remove(&id);
+        } else {
+            state.failures.entry(id).or_insert_with(|| {
+                "download interrupted by daemon restart; press Download to retry".to_string()
+            });
+        }
+    }
+    state
 }
 
 /// Human-friendly byte formatting used by the UI layer too.
@@ -758,6 +834,76 @@ mod tests {
         assert!(!model_store::model_dir(dir.path(), id).exists());
         assert!(!staging.exists());
         assert!(!manager.is_downloading().await);
+    }
+
+    #[tokio::test]
+    async fn restores_persisted_failures_and_interrupted_downloads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let models = model_store::models_dir(dir.path());
+        std::fs::create_dir_all(&models).unwrap();
+        let interrupted = models::DEFAULT_EMBEDDING_MODEL;
+        let failed = models::DEFAULT_OCR_MODEL;
+        std::fs::write(
+            models.join("state.json"),
+            serde_json::json!({
+                "downloading": interrupted,
+                "failures": { failed: "boom" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let staging = model_store::reset_staging(dir.path(), interrupted).unwrap();
+        std::fs::write(staging.join("partial.part"), b"abc").unwrap();
+
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        let status = manager.status().await;
+        let interrupted = status.iter().find(|m| m.id == interrupted).unwrap();
+        assert_eq!(interrupted.state, DownloadState::Failed);
+        assert!(
+            interrupted
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("interrupted")),
+            "{:?}",
+            interrupted.error
+        );
+        assert!(!staging.exists());
+        let failed = status.iter().find(|m| m.id == failed).unwrap();
+        assert_eq!(failed.state, DownloadState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("boom"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_active_download_and_removes_partial_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        let id = models::DEFAULT_EMBEDDING_MODEL;
+        let staging = model_store::reset_staging(dir.path(), id).unwrap();
+        std::fs::write(staging.join("model.onnx"), b"partial").unwrap();
+        let install_dir = model_store::model_dir(dir.path(), id);
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(install_dir.join("model.onnx"), b"partial").unwrap();
+        {
+            let mut inner = manager.inner.lock().await;
+            inner.generation = 1;
+            inner.active = Some(ActiveDownload {
+                id: id.to_string(),
+                token: 1,
+                bytes_done: 0,
+                bytes_total: 100,
+                cancelled: false,
+            });
+        }
+        manager.shutdown().await;
+        assert!(!manager.is_downloading().await);
+        assert!(!install_dir.exists());
+        assert!(!staging.exists());
     }
 
     #[tokio::test]

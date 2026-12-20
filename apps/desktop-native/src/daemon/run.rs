@@ -228,6 +228,9 @@ pub fn run_with(
 
         engine.shutdown().await?;
         ipc_task.abort();
+        // No new model actions can arrive after the IPC task stops. Cancel
+        // and join any in-flight download before closing the store.
+        model_manager.shutdown().await;
         let _ = tokio::fs::remove_file(&ipc_path).await;
         store.append_now_json("daemon_stop", &serde_json::json!({"pid": std::process::id()})).await?;
         store.flush().await?;

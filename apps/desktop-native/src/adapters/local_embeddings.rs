@@ -297,31 +297,43 @@ impl EmbeddingClient for LocalEmbeddingClient {
         } = taken;
         let model_id = loaded_key.0.clone();
         let owned = texts.to_vec();
-        let (result, loaded) =
-            tokio::task::spawn_blocking(move || match Arc::try_unwrap(session) {
-                Ok(mut session) => {
-                    let result = session
-                        .embed(owned, None)
-                        .map_err(|e| anyhow::anyhow!("embedding inference failed: {e}"));
-                    (
-                        result,
-                        LoadedEmbedding {
-                            key: loaded_key,
-                            session: Arc::new(session),
-                        },
-                    )
-                }
-                Err(shared) => (
-                    Err(anyhow::anyhow!("embedding session is already in use")),
+        // Keep a clone so a panicked blocking task cannot permanently empty
+        // the slot; the next call can retry with the same session.
+        let restore = LoadedEmbedding {
+            key: loaded_key.clone(),
+            session: session.clone(),
+        };
+        let joined = tokio::task::spawn_blocking(move || match Arc::try_unwrap(session) {
+            Ok(mut session) => {
+                let result = session
+                    .embed(owned, None)
+                    .map_err(|e| anyhow::anyhow!("embedding inference failed: {e}"));
+                (
+                    result,
                     LoadedEmbedding {
                         key: loaded_key,
-                        session: shared,
+                        session: Arc::new(session),
                     },
-                ),
-            })
-            .await
-            .context("embedding task panicked")?;
-        // Put the session back for the next call.
+                )
+            }
+            Err(shared) => (
+                Err(anyhow::anyhow!("embedding session is already in use")),
+                LoadedEmbedding {
+                    key: loaded_key,
+                    session: shared,
+                },
+            ),
+        })
+        .await;
+        let (result, loaded) = match joined {
+            Ok(pair) => pair,
+            Err(error) => {
+                *self.session.lock().await = Some(restore);
+                return Err(error).context("embedding task panicked");
+            }
+        };
+        // Put the session back for the next call. Inference errors restore
+        // the session before the error is returned.
         *self.session.lock().await = Some(loaded);
         Ok(EmbeddingResponse {
             model_id,

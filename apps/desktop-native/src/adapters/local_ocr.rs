@@ -348,29 +348,41 @@ impl OcrClient for LocalOcrClient {
         let model_id = loaded_key.0.clone();
         let png = png_crop.to_vec();
         let language = language.to_string();
-        let (result, loaded) =
-            tokio::task::spawn_blocking(move || match Arc::try_unwrap(sessions) {
-                Ok(mut sessions) => {
-                    let result = run_ocr(&mut sessions, &png);
-                    (
-                        result,
-                        LoadedOcr {
-                            key: loaded_key,
-                            sessions: Arc::new(sessions),
-                        },
-                    )
-                }
-                Err(shared) => (
-                    Err(anyhow::anyhow!("OCR sessions are already in use")),
+        // Keep a clone so a panicked blocking task cannot permanently empty
+        // the slot; the next call can retry with the same sessions.
+        let restore = LoadedOcr {
+            key: loaded_key.clone(),
+            sessions: sessions.clone(),
+        };
+        let joined = tokio::task::spawn_blocking(move || match Arc::try_unwrap(sessions) {
+            Ok(mut sessions) => {
+                let result = run_ocr(&mut sessions, &png);
+                (
+                    result,
                     LoadedOcr {
                         key: loaded_key,
-                        sessions: shared,
+                        sessions: Arc::new(sessions),
                     },
-                ),
-            })
-            .await
-            .context("OCR task panicked")?;
-        // Put the sessions back for the next call.
+                )
+            }
+            Err(shared) => (
+                Err(anyhow::anyhow!("OCR sessions are already in use")),
+                LoadedOcr {
+                    key: loaded_key,
+                    sessions: shared,
+                },
+            ),
+        })
+        .await;
+        let (result, loaded) = match joined {
+            Ok(pair) => pair,
+            Err(error) => {
+                *self.sessions.lock().await = Some(restore);
+                return Err(error).context("OCR task panicked");
+            }
+        };
+        // Put the sessions back for the next call. Inference errors restore
+        // the sessions before the error is returned.
         *self.sessions.lock().await = Some(loaded);
         let (text, confidence) = result?;
         Ok(OcrResponse {

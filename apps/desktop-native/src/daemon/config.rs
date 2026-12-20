@@ -735,10 +735,23 @@ impl Config {
         let mut value: serde_json::Value = serde_json::from_str(&raw)
             .with_context(|| format!("parsing config {}", path.display()))?;
         preserve_legacy_providers(&mut value);
-        let cfg: Self = serde_json::from_value(value)
+        let mut cfg: Self = serde_json::from_value(value)
             .with_context(|| format!("parsing config {}", path.display()))?;
+        cfg.normalize_local_model_ids();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// An empty local model id means the catalog default, matching the
+    /// Settings UI's placeholder and notice. Normalize it before validation
+    /// so the saved config and the running daemon agree.
+    pub(crate) fn normalize_local_model_ids(&mut self) {
+        if self.ocr.provider == "local" && self.ocr.model_id.trim().is_empty() {
+            self.ocr.model_id = crate::daemon::models::DEFAULT_OCR_MODEL.to_string();
+        }
+        if self.embeddings.provider == "local" && self.embeddings.model_id.trim().is_empty() {
+            self.embeddings.model_id = crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string();
+        }
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self> {
@@ -1153,6 +1166,26 @@ mod tests {
         assert!(err.contains("ocr.threads"), "{err}");
         cfg.ocr.provider = "http".to_string();
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn empty_local_model_ids_normalize_to_the_catalog_defaults() {
+        let mut cfg = Config::default();
+        cfg.ocr.model_id.clear();
+        cfg.embeddings.model_id.clear();
+        cfg.normalize_local_model_ids();
+        assert_eq!(cfg.ocr.model_id, crate::daemon::models::DEFAULT_OCR_MODEL);
+        assert_eq!(
+            cfg.embeddings.model_id,
+            crate::daemon::models::DEFAULT_EMBEDDING_MODEL
+        );
+        assert!(cfg.validate().is_ok());
+
+        // The HTTP provider ignores model_id, so an empty value stays empty.
+        cfg.ocr.provider = "http".to_string();
+        cfg.ocr.model_id.clear();
+        cfg.normalize_local_model_ids();
+        assert!(cfg.ocr.model_id.is_empty());
     }
 
     #[test]
