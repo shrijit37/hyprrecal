@@ -835,7 +835,7 @@ impl Config {
             if !matches!(provider, "local" | "http") {
                 bail!("{section}.provider must be 'local' or 'http'");
             }
-            if threads == 0 {
+            if provider == "local" && threads == 0 {
                 bail!("{section}.threads must be >= 1");
             }
             if provider == "local" {
@@ -1112,6 +1112,14 @@ mod tests {
         assert!(err.contains("an embeddings model"), "{err}");
 
         cfg.embeddings.model_id = crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string();
+        assert!(cfg.validate().is_ok());
+
+        // Local threads must be >= 1, but the http provider ignores them.
+        cfg.ocr.provider = "local".to_string();
+        cfg.ocr.threads = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ocr.threads"), "{err}");
+        cfg.ocr.provider = "http".to_string();
         assert!(cfg.validate().is_ok());
     }
 }
