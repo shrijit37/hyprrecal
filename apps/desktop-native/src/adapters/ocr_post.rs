@@ -84,7 +84,6 @@ fn box_for_component(
     let mut min_x = width;
     let mut min_y = height;
     let mut max_x = 0usize;
-    let max_y = 0usize;
     let mut max_y_found = 0usize;
     for y in 0..height {
         for x in 0..width {
@@ -99,7 +98,6 @@ fn box_for_component(
     if min_x > max_x {
         return None;
     }
-    let _ = max_y;
     // Area and perimeter from the pixel mask: foreground pixel count is the
     // area; the bounding rect drives the unclip offset like RapidOCR does.
     let mut area = 0u64;
