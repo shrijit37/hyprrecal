@@ -117,6 +117,7 @@ pub fn run_with(
         })).await?;
 
         let (config_tx, config_rx) = tokio::sync::watch::channel(cfg.clone());
+        let ipc_config_rx = config_rx.clone();
         let api = Arc::new(
             ApiAdapters::new(
                 cfg.clone(),
@@ -182,7 +183,7 @@ pub fn run_with(
         let ipc_task = tokio::spawn(ipc::serve(
             ipc_listener,
             store.clone(),
-            Arc::new(cfg.clone()),
+            ipc_config_rx,
             clock.clone(),
             Some(job_commands),
             Some(model_manager.clone()),

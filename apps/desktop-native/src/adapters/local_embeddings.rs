@@ -296,13 +296,8 @@ impl EmbeddingClient for LocalEmbeddingClient {
             session,
         } = taken;
         let model_id = loaded_key.0.clone();
+        let restore_key = loaded_key.clone();
         let owned = texts.to_vec();
-        // Keep a clone so a panicked blocking task cannot permanently empty
-        // the slot; the next call can retry with the same session.
-        let restore = LoadedEmbedding {
-            key: loaded_key.clone(),
-            session: session.clone(),
-        };
         let joined = tokio::task::spawn_blocking(move || match Arc::try_unwrap(session) {
             Ok(mut session) => {
                 let result = session
@@ -328,7 +323,15 @@ impl EmbeddingClient for LocalEmbeddingClient {
         let (result, loaded) = match joined {
             Ok(pair) => pair,
             Err(error) => {
-                *self.session.lock().await = Some(restore);
+                // Rebuild the session for the key that was taken so a
+                // panicked task cannot leave the slot permanently empty.
+                let session = self
+                    .load_session(restore_key.0.clone(), restore_key.1)
+                    .await?;
+                *self.session.lock().await = Some(LoadedEmbedding {
+                    key: restore_key,
+                    session,
+                });
                 return Err(error).context("embedding task panicked");
             }
         };

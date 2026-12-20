@@ -262,9 +262,7 @@ impl ModelManager {
             }
             bail!("download of '{}' already in progress", active.id);
         }
-        if model_store::is_installed(&inner.data_dir, entry) {
-            bail!("'{id}' is already installed");
-        }
+        clear_failed_install(&inner, id, entry)?;
         inner.failures.remove(id);
         inner.generation += 1;
         let token = inner.generation;
@@ -575,6 +573,8 @@ impl ModelManager {
             .with_context(|| format!("creating {}", dest.display()))?;
         let mut hasher = sha2::Sha256::new();
         let mut total: u64 = 0;
+        let flush_every = CHUNK as u64 * 32;
+        let mut next_flush = flush_every;
         while let Some(chunk) = response
             .chunk()
             .await
@@ -592,8 +592,9 @@ impl ModelManager {
                 .await
                 .with_context(|| format!("writing {}", dest.display()))?;
             // Throttled flush; the state file is a UI hint, not truth.
-            if total.is_multiple_of(CHUNK as u64 * 32) {
+            if total >= next_flush {
                 self.flush_progress_if_due().await;
+                next_flush = total.saturating_add(flush_every);
             }
         }
         file.flush()
@@ -619,8 +620,8 @@ impl ModelManager {
 
     /// Flush progress to the state file if the last flush is stale.
     async fn flush_progress_if_due(&self) {
-        // Cheap interval check without a timer: every 32 chunks is bounded by
-        // the download rate itself, so just persist.
+        // Cheap interval check without a timer: one persist per flush_every
+        // received bytes bounds writes by the download rate itself.
         self.persist_state_current().await;
     }
 
@@ -653,6 +654,21 @@ impl ModelManager {
             warn!(event = %event_type, model = %id, error = %error, "could not record model event");
         }
     }
+}
+
+/// Reject a retry only for a healthy installed model. A recorded failure is
+/// authoritative: remove any stale files a failed rollback left so a fresh
+/// download can start.
+fn clear_failed_install(inner: &Inner, id: &str, entry: &models::ModelEntry) -> Result<()> {
+    if inner.failures.contains_key(id) {
+        model_store::remove_model(&inner.data_dir, id)
+            .with_context(|| format!("clearing failed install files for '{id}'"))?;
+        return Ok(());
+    }
+    if model_store::is_installed(&inner.data_dir, entry) {
+        bail!("'{id}' is already installed");
+    }
+    Ok(())
 }
 
 /// Restore failures and convert a download interrupted by the previous
@@ -837,6 +853,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_model_with_stale_install_files_can_be_retried() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        let id = models::DEFAULT_EMBEDDING_MODEL;
+        let entry = models::entry(id).unwrap();
+        let install_dir = model_store::model_dir(dir.path(), id);
+        std::fs::create_dir_all(&install_dir).unwrap();
+        for file in entry.files {
+            let path = install_dir.join(file.name);
+            std::fs::File::create(path)
+                .unwrap()
+                .set_len(file.bytes)
+                .unwrap();
+        }
+        model_store::write_manifest(dir.path(), entry, "2026-01-01T00:00:00Z").unwrap();
+        {
+            let mut inner = manager.inner.lock().await;
+            // A healthy installed model still blocks a duplicate download.
+            assert!(clear_failed_install(&inner, id, entry).is_err());
+            inner
+                .failures
+                .insert(id.to_string(), "rollback failed".to_string());
+            clear_failed_install(&inner, id, entry).unwrap();
+            assert!(!install_dir.exists());
+        }
+    }
+
+    #[tokio::test]
     async fn restores_persisted_failures_and_interrupted_downloads() {
         let dir = tempfile::TempDir::new().unwrap();
         let models = model_store::models_dir(dir.path());
@@ -917,6 +964,13 @@ mod tests {
         let entry = models::entry(id).unwrap();
         let install_dir = model_store::model_dir(dir.path(), id);
         std::fs::create_dir_all(&install_dir).unwrap();
+        for file in entry.files {
+            let path = install_dir.join(file.name);
+            std::fs::File::create(path)
+                .unwrap()
+                .set_len(file.bytes)
+                .unwrap();
+        }
         model_store::write_manifest(dir.path(), entry, "2026-01-01T00:00:00Z").unwrap();
         manager
             .inner

@@ -346,14 +346,9 @@ impl OcrClient for LocalOcrClient {
             sessions,
         } = taken;
         let model_id = loaded_key.0.clone();
+        let restore_key = loaded_key.clone();
         let png = png_crop.to_vec();
         let language = language.to_string();
-        // Keep a clone so a panicked blocking task cannot permanently empty
-        // the slot; the next call can retry with the same sessions.
-        let restore = LoadedOcr {
-            key: loaded_key.clone(),
-            sessions: sessions.clone(),
-        };
         let joined = tokio::task::spawn_blocking(move || match Arc::try_unwrap(sessions) {
             Ok(mut sessions) => {
                 let result = run_ocr(&mut sessions, &png);
@@ -377,7 +372,15 @@ impl OcrClient for LocalOcrClient {
         let (result, loaded) = match joined {
             Ok(pair) => pair,
             Err(error) => {
-                *self.sessions.lock().await = Some(restore);
+                // Rebuild the session for the key that was taken so a
+                // panicked task cannot leave the slot permanently empty.
+                let sessions = self
+                    .load_sessions(restore_key.0.clone(), restore_key.1)
+                    .await?;
+                *self.sessions.lock().await = Some(LoadedOcr {
+                    key: restore_key,
+                    sessions,
+                });
                 return Err(error).context("OCR task panicked");
             }
         };

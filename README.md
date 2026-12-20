@@ -105,7 +105,8 @@ HyprRecal is early but runnable.
     values, keeps redacted secrets, and signals a daemon reload. It includes
     capture mode, smart intervals, crop TTL, retention, summaries, memory, web
     search, and MCP controls. OCR and embeddings have a local/HTTP provider
-    picker, a local model id field, and thread controls. When the provider is
+    picker, a field for the local model id, and thread controls. When the
+    provider is
     local, the OCR section shows its OCR model card and the embeddings section
     shows one card per embedding model. A Local runtime section shows the
     shared ONNX Runtime card. Each card shows measured storage, RAM, CPU, GPU,
@@ -113,7 +114,8 @@ HyprRecal is early but runnable.
   - Privacy / Data: skip audit grouped by reason, rule cards, retention
     controls, export, and confirmed delete.
 - Local OCR and embeddings: models run on this device through the ONNX
-  Runtime. The app downloads models from allowlisted HTTPS sources, verifies
+  Runtime. The app downloads models from HTTPS sources on the approved list,
+  verifies
   sha256, and installs them under `models/`. The catalog records storage,
   RAM, CPU, GPU, and quality notes per model. The binary has no model files.
 - External MCP client over HTTPS and an exposed read-only stdio MCP server for
@@ -350,7 +352,8 @@ Artifacts go to `dist/`:
 - OCR and embeddings run fully on this device with the default `local`
   provider. Their HTTP variants, LLM, web search, and MCP stay off until you
   set their endpoints and enable flags. The daemon downloads models only from
-  allowlisted HTTPS hosts and verifies their sha256 hashes. Network calls are
+  HTTPS hosts on the approved list and verifies their sha256 hashes. Network
+  calls are
   explicit and bounded: timeouts, retries, and payload limits. Capture never
   waits for network or database work.
 - Web search sends only a bounded query text. It never forwards capture text or

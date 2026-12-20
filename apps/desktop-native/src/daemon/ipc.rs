@@ -17,7 +17,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::mpsc,
+    sync::{mpsc, watch},
 };
 
 use crate::daemon::{
@@ -67,7 +67,7 @@ pub fn bind(path: &Path) -> Result<(UnixListener, PathBuf)> {
 pub async fn serve(
     listener: UnixListener,
     store: SharedStore,
-    cfg: Arc<Config>,
+    cfg: watch::Receiver<Config>,
     clock: Arc<dyn Clock>,
     job_commands: Option<mpsc::Sender<JobCommand>>,
     model_manager: Option<Arc<ModelManager>>,
@@ -172,7 +172,7 @@ fn parse_model_body(body: &str) -> Result<(ModelAction, String)> {
 async fn handle_client(
     stream: &mut UnixStream,
     store: &SharedStore,
-    cfg: &Config,
+    cfg: &watch::Receiver<Config>,
     clock: &dyn Clock,
     job_commands: Option<&mpsc::Sender<JobCommand>>,
     model_manager: Option<&Arc<ModelManager>>,
@@ -209,9 +209,12 @@ async fn handle_client(
                 Some(manager) => manager.status().await,
                 None => Vec::new(),
             };
+            // Clone the current reload snapshot; never hold the watch borrow
+            // across an await.
+            let config = cfg.borrow().clone();
             let snapshot = Snapshot {
                 pid: std::process::id(),
-                config: cfg,
+                config: &config,
                 events: store.recent_events(limit).await,
                 activity: store.activity(clock.now_ms(), true).await,
                 models,

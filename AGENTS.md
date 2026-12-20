@@ -302,7 +302,7 @@ ONNX Runtime dylib and the model files on demand.
   cover storage, peak RAM, CPU threads, GPU use, and a quality note.
 - `apps/desktop-native/src/daemon/model_manager.rs` runs one download at a
   time. It stages the fetch, verifies the sha256, then installs atomically.
-  Downloads come only from allowlisted HTTPS hosts (huggingface.co,
+  Downloads come only from HTTPS hosts on the approved list (huggingface.co,
   github.com, and their CDN redirect hosts). The ONNX Runtime entry downloads
   a release tarball. The daemon extracts `libonnxruntime.so` from it.
 - `apps/desktop-native/src/adapters/model_store.rs` owns the `models/`
@@ -320,7 +320,7 @@ ONNX Runtime dylib and the model files on demand.
   share it through `local_embeddings::ort_environment`.
 - The Settings page shows one card per model. OCR models appear in the OCR
   section and embedding models appear in the embeddings section when that
-  provider is local. Each section has a local model id field. The shared ONNX
+  provider is local. Each section has a field for the local model id. The shared ONNX
   Runtime card appears in the Local runtime section. Each card shows measured
   disk use, estimated RAM, CPU threads, GPU note, and quality note, plus a
   Download, Cancel, or Delete button. Actions go through `POST /models`. When
