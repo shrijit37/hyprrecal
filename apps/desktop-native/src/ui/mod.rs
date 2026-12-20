@@ -292,13 +292,12 @@ fn top_bar(state: AppState, compact: Memo<bool>) -> impl IntoElement {
 
 fn render_page(state: AppState, page: Page) -> AnyElement {
     match page {
-        Page::Dashboard => pages::dashboard(state).into_element(),
         Page::Timeline => timeline::timeline(state).into_element(),
+        Page::Dashboard => pages::dashboard(state).into_element(),
         Page::Projects => pages::projects(state).into_element(),
         Page::Summaries => pages::summaries(state).into_element(),
-        Page::Chat => pages::chat(state).into_element(),
-        Page::Notes => pages::notes(state).into_element(),
-        Page::Settings => pages::settings(state).into_element(),
+        Page::Copilot => pages::copilot(state).into_element(),
         Page::Privacy => pages::privacy(state).into_element(),
+        Page::Settings => pages::settings(state).into_element(),
     }
 }

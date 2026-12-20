@@ -81,37 +81,50 @@ HyprRecal is early but runnable.
   width, navigation compacts into a header strip and pages reflow. In short
   windows the Timeline keeps its time bar pinned and scrolls the stage. One
   embedded daemon process:
-  - Dashboard: live snapshot and health, today's timeline, idle ratio, and
-    skipped windows.
+  - Timeline is the default landing page and first primary item. Dashboard:
+    live snapshot and health, today's timeline, idle ratio, and skipped
+    windows. Projects (`Inferred projects`, `Tracking rules`), Summaries
+    (`Summary events`, `Memory insights`, `Summary schedule`), Copilot (`Chat`,
+    `Notes`), Privacy / Data (`Privacy & retention`, `Skip audit`,
+    `Local data`), and Settings (`Capture & diff`, `Models & runtime`,
+    `Automations`, `Integrations`, `Desktop & daemon`) use shared in-page tabs
+    with arrow-key navigation, visible focus, and accessible names.
   - Timeline: selectable 24-hour activity bar with status blocks, keyboard
-    selection, and hover or focus tooltips. The screenshot stage shows the
-    selected run's full screenshot and draws changed regions as overlay blocks.
-    Hover or focus a region block to blur the background and show that region's
-    extracted OCR text and capture details. If the full screenshot was not
-    retained, the stage maps retained regions on the original frame geometry and
-    shows a retention notice. It does not show a crop as a separate fallback
-    image. An Enlarge full screenshot control opens a retained full frame. One
-    expandable activity section shows block status, run details, editable
-    descriptions, and bounded events.
-  - Projects: inferred projects with confidence and threshold meters, and
-    tracking rules.
-  - Summaries: summary cards with ranges, model, token metadata, curation
-    outcomes, and advisory memory insights.
-  - Chat: structured tool-call and tool-result cards, notes, capture search,
-    summaries, projects, memory insights, vector query, web search, and MCP
-    tools.
-  - Notes: local `notes.json` with create, edit, and delete.
+    selection, and hover or focus tooltips. The stage header has previous/next
+    day controls and a jump-to-date field. A collapsible capture history lists
+    captures for the selected day with app, project, status, changed-region,
+    and bounded OCR filters. The screenshot stage shows the selected run's full
+    screenshot and draws changed regions as overlay blocks. Hover or focus a
+    region block to blur the background and show that region's extracted OCR
+    text and capture details. If the full screenshot was not retained, the stage
+    maps retained regions on the original frame geometry and shows a retention
+    notice. It does not show a crop as a separate fallback image. An Enlarge
+    full screenshot control opens a retained full frame. One expandable
+    activity section shows block status, run details, editable descriptions,
+    and bounded events.
+  - Projects: virtualized inferred projects with confidence and threshold
+    meters, search, status filter, Load more, and tracking rules with save.
+  - Summaries: virtualized summary cards with period, date range, and search
+    filters; memory insights with confidence, date, and search filters grouped
+    by evidence run; and the summary schedule form.
+  - Copilot: Chat has structured tool-call and tool-result cards, saved
+    conversation sessions with search, archive, confirmed delete, older-message
+    paging, and active-session Clear. Notes has a virtualized list with search,
+    project and updated date filters, archive, confirmed delete, and an editor
+    (`notes.json`). Archived and deleted notes are excluded from chat tools.
   - Settings: typed controls bound to the real `config.json`. The page validates
-    values, keeps redacted secrets, and signals a daemon reload. It includes
-    capture mode, smart intervals, crop TTL, retention, summaries, memory, web
-    search, and MCP controls. OCR and embeddings have a local/HTTP provider
-    picker, a local model id field, and thread controls. When the provider is
-    local, the OCR section shows its OCR model card and the embeddings section
-    shows one card per embedding model. A Local runtime section shows the
-    shared ONNX Runtime card. Each card shows measured storage, RAM, CPU, GPU,
-    and quality notes with Download, Cancel, and Delete buttons.
-  - Privacy / Data: skip audit grouped by reason, rule cards, retention
-    controls, export, and confirmed delete.
+    values, keeps redacted secrets, and signals a daemon reload. Tabs hold
+    Capture & diff, Models & runtime, Automations (capture descriptions, memory
+    patterns, and links to the Projects and Summaries owners), Integrations,
+    and Desktop & daemon. OCR and embeddings have a local/HTTP provider picker,
+    a local model id field, and thread controls. When the provider is local,
+    the OCR section shows its OCR model card and the embeddings section shows
+    one card per embedding model. A Local runtime section shows the shared ONNX
+    Runtime card. Each card shows measured storage, RAM, CPU, GPU, and quality
+    notes with Download, Cancel, and Delete buttons.
+  - Privacy / Data: privacy and retention controls, rule cards, skip audit
+    grouped by reason, and local data export plus confirmed log delete. These
+    settings are not duplicated in Settings.
 - Local OCR and embeddings: models run on this device through the ONNX
   Runtime. The app downloads models from allowlisted HTTPS sources, verifies
   sha256, and installs them under `models/`. The catalog records storage,
@@ -306,7 +319,9 @@ Default data directory: `~/.local/share/hyprrecal/` (or
 - `models/<model_id>/`: downloaded model files with an `install.json`
   manifest. `models/state.json` tracks the active download.
 - `capture_descriptions.json`: editable capture descriptions.
-- `chat_history.json`: bounded chat transcript.
+- `chat_sessions.json`: saved conversation sessions.
+- `chat_history.json`: active transcript copy kept for compatibility, bounded
+  to 200 messages in model context.
 
 Retention cleanup removes expired events and artifacts according to
 `privacy.retention_days` (default 30). Crops use `privacy.crop_ttl_hours`

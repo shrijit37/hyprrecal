@@ -42,34 +42,59 @@ fn start(name: &str) -> (Headless, MutexGuard<'static, ()>) {
 fn every_page_renders_and_navigates() {
     let (mut app, _guard) = start("pages");
     app.wait_for("HyprRecal").unwrap();
-    app.wait_for("Dashboard").unwrap();
-
-    app.press("Timeline").unwrap();
+    // Timeline is the default landing page.
     app.wait_for("Screenshot stage").unwrap();
     app.wait_for("Last 24 hours").unwrap();
     app.wait_for("No capture run in this block").unwrap();
 
+    app.press("Dashboard").unwrap();
+    app.wait_for("Captures today").unwrap();
+
     app.press("Projects").unwrap();
     app.wait_for("Inferred projects").unwrap();
+    app.press("Tracking rules").unwrap();
+    app.wait_for("Project tracking settings").unwrap();
+    app.wait_for("Predefined rules").unwrap();
+    app.press("Inferred projects").unwrap();
+    app.wait_for("All").unwrap();
 
     app.press("Summaries").unwrap();
     app.wait_for("Summary events").unwrap();
+    app.press("Memory insights").unwrap();
+    app.wait_for("Search memory insights").unwrap();
+    app.press("Summary schedule").unwrap();
+    app.wait_for("Summary settings").unwrap();
+    app.press("Summary events").unwrap();
 
-    app.press("Chat").unwrap();
+    app.press("Copilot").unwrap();
     app.wait_for("Conversation").unwrap();
-
+    app.wait_for("Conversations").unwrap();
     app.press("Notes").unwrap();
     app.wait_for("Editor").unwrap();
     app.wait_for("New note").unwrap();
 
     app.press("Settings").unwrap();
     app.wait_for("Capture settings").unwrap();
-    app.wait_for("Retention mode").unwrap();
+    app.wait_for("Change detection").unwrap();
     app.wait_for("Save config").unwrap();
+    app.press("Models & runtime").unwrap();
+    app.wait_for("Local runtime").unwrap();
+    app.press("Automations").unwrap();
+    app.wait_for("Automation owners").unwrap();
+    app.press("Integrations").unwrap();
+    app.wait_for("Database").unwrap();
+    app.press("Desktop & daemon").unwrap();
+    app.wait_for("Desktop settings").unwrap();
+    app.wait_for("Daemon & diagnostics").unwrap();
 
     app.press("Privacy / Data").unwrap();
-    app.wait_for("Skip audit (recent events)").unwrap();
     app.wait_for("Privacy settings").unwrap();
+    app.wait_for("Retention mode").unwrap();
+    app.press("Skip audit").unwrap();
+    app.wait_for("Skip audit (recent events)").unwrap();
+    app.press("Local data").unwrap();
+    app.wait_for("Export snapshot").unwrap();
+    app.wait_for("Data directory").unwrap();
     assert_no_raw_dumps(&app);
 }
 
@@ -121,6 +146,8 @@ fn wait_until_log_readable(path: &std::path::Path) {
 fn notes_roundtrip_through_the_local_store() {
     let (mut app, _guard) = start("notes");
     app.wait_for("HyprRecal").unwrap();
+    app.press("Copilot").unwrap();
+    app.wait_for("Conversation").unwrap();
     app.press("Notes").unwrap();
     app.wait_for("New note").unwrap();
     app.press("New note").unwrap();
@@ -691,8 +718,7 @@ fn compact_window_reflows_shell_and_timeline() {
         "Dashboard",
         "Projects",
         "Summaries",
-        "Chat",
-        "Notes",
+        "Copilot",
         "Settings",
         "Privacy / Data",
         "Timeline",
@@ -1332,7 +1358,7 @@ fn chat_runs_a_tool_call_and_persists_the_transcript() {
 
     let mut app = Headless::start(EngineConfig::new(Root::of::<App>())).unwrap();
     app.wait_for("HyprRecal").unwrap();
-    app.press("Chat").unwrap();
+    app.press("Copilot").unwrap();
     app.wait_for("Conversation").unwrap();
     app.type_text(
         "text:Ask about your screen memory",
@@ -1504,6 +1530,7 @@ fn structured_pages_project_events_into_components() {
     app.wait_for("Editing the native timeline UI").unwrap();
     app.wait_for("Accepted · threshold 72%").unwrap();
     app.wait_for("Below threshold · 72%").unwrap();
+    app.press("Tracking rules").unwrap();
     app.wait_for("Project tracking settings").unwrap();
     assert_no_raw_dumps(&app);
 
@@ -1513,10 +1540,13 @@ fn structured_pages_project_events_into_components() {
         .unwrap();
     app.wait_for("Model gpt-4o-mini").unwrap();
     app.wait_for("321 tokens").unwrap();
+    app.press("Summary schedule").unwrap();
     app.wait_for("Summary settings").unwrap();
     assert_no_raw_dumps(&app);
 
     app.press("Privacy / Data").unwrap();
+    app.wait_for("Privacy settings").unwrap();
+    app.press("Skip audit").unwrap();
     app.wait_for("Skip audit (recent events)").unwrap();
     app.wait_for("Skipped observations").unwrap();
     app.wait_for("private browsing window").unwrap();
@@ -1568,6 +1598,7 @@ fn provider_sections_hold_their_local_model_cards() {
     app.wait_for("HyprRecal").unwrap();
     app.press("Settings").unwrap();
     app.wait_for("Capture settings").unwrap();
+    app.press("Models & runtime").unwrap();
     app.wait_for("Local runtime").unwrap();
     app.wait_for("Local OCR model").unwrap();
     app.wait_for("Local embedding models").unwrap();
@@ -1619,7 +1650,7 @@ fn failed_chat_send_rolls_back_dangling_user_turn() {
 
     let mut app = Headless::start(EngineConfig::new(Root::of::<App>())).unwrap();
     app.wait_for("HyprRecal").unwrap();
-    app.press("Chat").unwrap();
+    app.press("Copilot").unwrap();
     app.wait_for("Conversation").unwrap();
     app.type_text("text:Ask about your screen memory", "will this fail?")
         .unwrap();
@@ -2220,4 +2251,299 @@ fn timeline_explains_missing_originals_and_clamps_regions() {
     )
     .unwrap();
     assert_no_raw_dumps(&app);
+}
+
+#[test]
+fn shared_tabs_open_on_first_tab_and_move_with_arrow_keys() {
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{Clock, ColorScheme, Environment, Points, Size};
+    let (_guard, _dir) = isolate("tabs");
+    let mut config = EngineConfig::new(Root::of::<App>());
+    config.clock = Clock::manual(std::time::SystemTime::now());
+    config.viewport = Size::new(Points(1200.0), Points(800.0));
+    config.environment = Environment {
+        os: Os::Linux,
+        idiom: Idiom::Desktop,
+        color_scheme: ColorScheme::Light,
+        ..Environment::default()
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+
+    app.press("Projects").unwrap();
+    app.wait_for("Search inferred projects").unwrap();
+    // Tab focus enters the shared tab list at the selected tab; arrow keys
+    // move selection and activate the focused tab.
+    let mut moved = false;
+    for _ in 0..48 {
+        app.press_key("tab").unwrap();
+        app.press_key("right").unwrap();
+        if app.shows("Project tracking settings") {
+            moved = true;
+            break;
+        }
+    }
+    assert!(moved, "Right arrow on the tab list selects the next tab");
+    app.press_key("left").unwrap();
+    app.wait_for("Search inferred projects").unwrap();
+
+    app.press("Summaries").unwrap();
+    app.wait_for("Summary events").unwrap();
+    app.wait_for("label:Search summary events").unwrap();
+
+    app.press("Copilot").unwrap();
+    app.wait_for("Conversation").unwrap();
+    app.wait_for("Conversations").unwrap();
+
+    app.press("Privacy / Data").unwrap();
+    app.wait_for("Privacy settings").unwrap();
+    app.wait_for("Retention mode").unwrap();
+
+    app.press("Settings").unwrap();
+    app.wait_for("Capture settings").unwrap();
+    app.wait_for("Change detection").unwrap();
+}
+
+#[test]
+fn settings_no_longer_duplicate_owned_sections() {
+    let (mut app, _guard) = start("dedupe");
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Settings").unwrap();
+    app.wait_for("Capture settings").unwrap();
+    for (tab, expected) in [
+        ("Capture & diff", "Capture settings"),
+        ("Models & runtime", "Local runtime"),
+        ("Automations", "Automation owners"),
+        ("Integrations", "Database"),
+        ("Desktop & daemon", "Desktop settings"),
+    ] {
+        app.press(tab).unwrap();
+        app.wait_for(expected).unwrap();
+        let blob = screen_blob(&app);
+        for forbidden in [
+            "Retention mode",
+            "Project tracking enabled",
+            "Hourly summaries",
+            "Skip audit (recent events)",
+        ] {
+            assert!(
+                !blob.contains(forbidden),
+                "Settings → {tab} must not duplicate {forbidden:?}:\n{blob}"
+            );
+        }
+    }
+    assert_no_raw_dumps(&app);
+
+    app.press("Projects").unwrap();
+    app.press("Tracking rules").unwrap();
+    app.wait_for("Project tracking enabled").unwrap();
+    assert!(!screen_blob(&app).contains("Hourly summaries"));
+
+    app.press("Summaries").unwrap();
+    app.press("Summary schedule").unwrap();
+    app.wait_for("Hourly summaries").unwrap();
+    assert!(!screen_blob(&app).contains("Project tracking enabled"));
+
+    app.press("Privacy / Data").unwrap();
+    app.wait_for("Retention mode").unwrap();
+    let blob = screen_blob(&app);
+    assert!(!blob.contains("Hourly summaries"));
+    assert!(!blob.contains("Project tracking enabled"));
+}
+
+#[test]
+fn notes_archive_and_delete_require_confirmation() {
+    let (_guard, dir) = isolate("notes-archive");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("notes.json"),
+        serde_json::json!([
+            {
+                "id": "note_archived",
+                "title": "Archived note",
+                "content": "Old context",
+                "projectId": null,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "version": 1,
+                "source": "test",
+                "archived": true
+            },
+            {
+                "id": "note_active",
+                "title": "Active note",
+                "content": "Current context",
+                "projectId": null,
+                "createdAt": "2026-01-02T00:00:00Z",
+                "updatedAt": "2026-01-02T00:00:00Z",
+                "version": 1,
+                "source": "test",
+                "archived": false
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut app = Headless::start(EngineConfig::new(Root::of::<App>())).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Copilot").unwrap();
+    app.wait_for("Conversation").unwrap();
+    app.press("Notes").unwrap();
+    app.wait_for("Active note").unwrap();
+    assert!(
+        !screen_blob(&app).contains("Archived note"),
+        "archived notes stay hidden until requested"
+    );
+
+    // Search filters notes by title or content.
+    app.type_text("label:Search notes", "Current").unwrap();
+    app.wait_for("Showing 1 of 1 note").unwrap();
+    app.clear("label:Search notes").unwrap();
+
+    app.press("Show archived notes").unwrap();
+    app.wait_for("Archived note").unwrap();
+    app.press("Archived note").unwrap();
+    app.wait_for("Editor").unwrap();
+    app.press("Delete note").unwrap();
+    app.wait_for("Confirm delete note").unwrap();
+    app.press("Confirm delete note").unwrap();
+    app.wait_for("Note deleted.").unwrap();
+
+    for _ in 0..100 {
+        let raw = std::fs::read_to_string(data.join("notes.json")).unwrap();
+        let notes: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        if !raw.contains("note_archived") {
+            assert_eq!(notes.as_array().unwrap().len(), 1);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("deleted note still present in notes.json");
+}
+
+#[test]
+fn chat_sessions_are_listed_searched_and_cleared_individually() {
+    let (_guard, dir) = isolate("chat-sessions");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("chat_sessions.json"),
+        serde_json::json!([
+            {
+                "id": "s1",
+                "title": "First chat",
+                "updatedAt": "2026-01-02T00:00:00Z",
+                "archived": false,
+                "messages": [
+                    { "role": "user", "content": "alpha question" },
+                    { "role": "assistant", "content": "alpha answer" }
+                ]
+            },
+            {
+                "id": "s2",
+                "title": "Second chat",
+                "updatedAt": "2026-01-03T00:00:00Z",
+                "archived": false,
+                "messages": [
+                    { "role": "user", "content": "beta question" },
+                    { "role": "assistant", "content": "beta answer" }
+                ]
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut app = Headless::start(EngineConfig::new(Root::of::<App>())).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Copilot").unwrap();
+    app.wait_for("Conversation").unwrap();
+    app.wait_for("First chat").unwrap();
+    app.wait_for("Second chat").unwrap();
+    app.wait_for("2 conversations").unwrap();
+    app.wait_for("beta answer").unwrap();
+
+    // Search saved conversations by message text.
+    app.type_text("label:Search conversations", "alpha")
+        .unwrap();
+    app.wait_for("1 conversation").unwrap();
+    app.clear("label:Search conversations").unwrap();
+    app.wait_for("2 conversations").unwrap();
+
+    // Select the first session and delete it with confirmation.
+    app.press("First chat").unwrap();
+    app.wait_for("alpha answer").unwrap();
+    // Rows sort by updated time: Second chat is first, First chat second.
+    app.press("Delete >> nth=1").unwrap();
+    app.wait_for("Confirm delete").unwrap();
+    app.press("Confirm delete").unwrap();
+    app.wait_for("Conversation deleted.").unwrap();
+    app.wait_for("1 conversation").unwrap();
+
+    // Clear applies to the active session only.
+    app.press("Clear").unwrap();
+    app.wait_for("No messages yet").unwrap();
+    for _ in 0..100 {
+        if let Ok(raw) = std::fs::read_to_string(data.join("chat_sessions.json"))
+            && let Ok(sessions) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            let sessions = sessions.as_array().unwrap();
+            if sessions.len() == 1 {
+                assert_eq!(sessions[0]["id"], "s2");
+                assert!(
+                    sessions[0]["messages"].as_array().unwrap().is_empty(),
+                    "Clear removes only the active session transcript"
+                );
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("chat session changes were not persisted");
+}
+
+#[test]
+fn timeline_history_controls_change_day_and_validate_jump_date() {
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{Clock, ColorScheme, Environment, Points, Size};
+    let (_guard, _dir) = isolate("timeline-history");
+    let mut config = EngineConfig::new(Root::of::<App>());
+    config.clock = Clock::manual(std::time::SystemTime::now());
+    config.viewport = Size::new(Points(1200.0), Points(800.0));
+    config.environment = Environment {
+        os: Os::Linux,
+        idiom: Idiom::Desktop,
+        color_scheme: ColorScheme::Light,
+        ..Environment::default()
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.wait_for(r"text:/^Last snapshot:/").unwrap();
+    let today = chrono::Local::now().date_naive();
+    let yesterday = today.checked_sub_days(chrono::Days::new(1)).unwrap();
+    app.wait_for(&format!("text:History day: {}", today.format("%Y-%m-%d")))
+        .unwrap();
+
+    app.press("Previous day").unwrap();
+    app.wait_for(&format!(
+        "text:History day: {}",
+        yesterday.format("%Y-%m-%d")
+    ))
+    .unwrap();
+    app.settle();
+    app.press("Next day").unwrap();
+    app.wait_for(&format!("text:History day: {}", today.format("%Y-%m-%d")))
+        .unwrap();
+    app.settle();
+
+    app.type_text("label:Jump to date", "2026-13-99").unwrap();
+    app.press("Go to date").unwrap();
+    app.wait_for("Enter a date as YYYY-MM-DD.").unwrap();
+    app.settle();
+    app.clear("label:Jump to date").unwrap();
+    app.type_text("label:Jump to date", "2026-01-15").unwrap();
+    app.press("Go to date").unwrap();
+    app.wait_for("text:History day: 2026-01-15").unwrap();
 }

@@ -22,7 +22,7 @@
 //! - Screenshot viewer: existing modal overlay with immediate open and close.
 //! - Buttons and fields: existing hover, press and focus states.
 
-use nsh_base::theme;
+use nsh_base::{button, theme};
 use nsh_core::{element::ImageSrc, prelude::*};
 use serde_json::Value;
 
@@ -33,14 +33,122 @@ use crate::daemon::diff::Rect;
 use crate::ui::activity;
 use crate::ui::compact_window;
 use crate::ui::components::{
-    Icon, Tone, chip, disclosure, empty_state, field, icon_button, modal_overlay,
+    Icon, TabSpec, Tone, chip, disclosure, empty_state, field, icon_button, modal_overlay, muted,
     primary_button_enabled, secondary_button, section_title, status_banner, subtle_panel,
-    table_shell, tag,
+    table_shell, tabs_bar, tag, text_field,
 };
 use crate::ui::events::{
     event_tone, find_capture_run, kind as event_kind, kind_label, local_time, local_time_short,
     payload as event_payload, summarize_event, time as event_time, truncate,
 };
+
+const TIMELINE_STATUS_TABS: &[TabSpec] = &[
+    TabSpec {
+        key: "all",
+        label: "All statuses",
+    },
+    TabSpec {
+        key: "captured",
+        label: "Captured",
+    },
+    TabSpec {
+        key: "idle",
+        label: "Idle",
+    },
+    TabSpec {
+        key: "skipped",
+        label: "Skipped",
+    },
+    TabSpec {
+        key: "pending",
+        label: "Pending",
+    },
+];
+const TIMELINE_REGION_TABS: &[TabSpec] = &[
+    TabSpec {
+        key: "all",
+        label: "Any regions",
+    },
+    TabSpec {
+        key: "with",
+        label: "With changed regions",
+    },
+    TabSpec {
+        key: "without",
+        label: "Without changed regions",
+    },
+];
+
+fn local_day_bounds(raw: &str) -> Option<(i64, i64)> {
+    let date = chrono::NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok()?;
+    let start = date
+        .and_hms_opt(0, 0, 0)?
+        .and_local_timezone(chrono::Local)
+        .single()?
+        .timestamp_millis();
+    let next = date.checked_add_days(chrono::Days::new(1))?;
+    let end = next
+        .and_hms_opt(0, 0, 0)?
+        .and_local_timezone(chrono::Local)
+        .single()?
+        .timestamp_millis();
+    Some((start, end))
+}
+
+fn timeline_rows(state: &AppState) -> Option<Vec<selection::CaptureListRow>> {
+    let snapshot = state.snapshot.get().flatten()?;
+    let (day_start, day_end) = local_day_bounds(&state.timeline_day.get())?;
+    let app = state.timeline_app_filter.get().trim().to_lowercase();
+    let project = state.timeline_project_filter.get().trim().to_lowercase();
+    let status = state.timeline_status_filter.get();
+    let region = state.timeline_region_filter.get();
+    let ocr_query = state.timeline_ocr_query.get();
+    let ocr_query = ocr_query.trim();
+    let ocr_matches: Option<std::collections::HashSet<String>> = if ocr_query.is_empty() {
+        None
+    } else {
+        Some(
+            crate::daemon::insight::search_capture_events(&snapshot.events, ocr_query, 32)
+                .into_iter()
+                .filter_map(|item| {
+                    item.get("run_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect(),
+        )
+    };
+    let mut rows = selection::capture_list(&snapshot.events);
+    rows.retain(|row| {
+        if row.time_ms < day_start || row.time_ms >= day_end {
+            return false;
+        }
+        if !app.is_empty() {
+            let haystack = format!("{} {}", row.app_class, row.window_title).to_lowercase();
+            if !haystack.contains(&app) {
+                return false;
+            }
+        }
+        if !project.is_empty() && !row.project.to_lowercase().contains(&project) {
+            return false;
+        }
+        if status != "all" && row.status != status {
+            return false;
+        }
+        match region {
+            "with" if row.regions == 0 => return false,
+            "without" if row.regions != 0 => return false,
+            _ => {}
+        }
+        if let Some(matches) = &ocr_matches
+            && !matches.contains(&row.run_id)
+        {
+            return false;
+        }
+        true
+    });
+    Some(rows)
+}
 
 fn activity_tone(status: ActivityStatus) -> Tone {
     match status {
@@ -161,16 +269,22 @@ fn stage_header(state: AppState) -> AnyElement {
     snapshot_resource.with(move |value| {
         let Some(snapshot) = value.and_then(|inner| inner.as_ref()) else {
             return view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(section_title("Screenshot stage"))
+                .flex_col()
+                .gap(px(6.0))
                 .child(
-                    text("Waiting for local snapshot")
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(section_title("Screenshot stage"))
+                        .child(
+                            text("Waiting for local snapshot")
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
                 )
+                .child(timeline_history_bar(state))
                 .into_element();
         };
         let anchor = state.effective.get();
@@ -222,26 +336,32 @@ fn stage_header(state: AppState) -> AnyElement {
             .map(|run| run.run_id.clone());
 
         view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .flex_wrap()
+            .flex_col()
+            .gap(px(6.0))
             .child(
                 view()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .justify_between()
+                    .gap(px(8.0))
                     .flex_wrap()
-                    .children(meta),
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_wrap()
+                            .children(meta),
+                    )
+                    .child(stage_nav_controls(
+                        state.clone(),
+                        state.clone(),
+                        prev_target,
+                        next_target,
+                        position,
+                    )),
             )
-            .child(stage_nav_controls(
-                state.clone(),
-                state,
-                prev_target,
-                next_target,
-                position,
-            ))
+            .child(timeline_history_bar(state))
             .into_element()
     })
 }
@@ -1544,6 +1664,267 @@ fn stage_region_hint(
     })
 }
 
+fn history_time_label(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".into())
+}
+
+fn timeline_history_bar(state: AppState) -> AnyElement {
+    let day = state.timeline_day;
+    let date_error = state.timeline_date_error;
+    let prev = state.clone();
+    let next = state.clone();
+    let jump_state = state.clone();
+    view()
+        .flex_col()
+        .gap(px(4.0))
+        .flex_shrink_0()
+        .w_full()
+        .min_w(px(0.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .flex_wrap()
+                .w_full()
+                .min_w(px(0.0))
+                .child(secondary_button("Previous day", move || {
+                    prev.timeline_prev_day()
+                }))
+                .child(dynamic(move || {
+                    text(format!("History day: {}", day.get()))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground)
+                        .into_element()
+                }))
+                .child(secondary_button("Next day", move || {
+                    next.timeline_next_day()
+                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .child(
+                            field(state.timeline_jump_date, false)
+                                .label("Jump to date")
+                                .placeholder("YYYY-MM-DD"),
+                        )
+                        .child(secondary_button("Go to date", move || {
+                            jump_state.jump_timeline_date()
+                        })),
+                ),
+        )
+        .child(dynamic(move || match date_error.get() {
+            Some(error) => text(error)
+                .text_size(px(11.0))
+                .text_color(move || theme().destructive)
+                .into_element(),
+            None => view().into_element(),
+        }))
+        .into_element()
+}
+
+fn capture_history_row(state: &AppState, row: &selection::CaptureListRow) -> AnyElement {
+    let select_state = state.clone();
+    let run_id = row.run_id.clone();
+    let selected = state.effective.get().run_id.as_deref() == Some(row.run_id.as_str());
+    let (status_label, tone) = match row.status {
+        "captured" => ("Captured", Tone::Success),
+        "idle" => ("Idle", Tone::Neutral),
+        "skipped" => ("Skipped", Tone::Warning),
+        _ => ("Pending", Tone::Warning),
+    };
+    let when = history_time_label(row.time_ms);
+    let regions = format!(
+        "{} changed region{}",
+        row.regions,
+        if row.regions == 1 { "" } else { "s" }
+    );
+    let app = if row.app_class.is_empty() {
+        row.window_title.clone()
+    } else if row.window_title.is_empty() {
+        row.app_class.clone()
+    } else {
+        format!("{} · {}", row.app_class, row.window_title)
+    };
+    let mut chips = view()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .flex_wrap()
+        .child(chip(when))
+        .child(tag(status_label, tone))
+        .child(chip(truncate(&row.run_id, 22)))
+        .child(chip(regions));
+    if !row.project.is_empty() {
+        chips = chips.child(chip(format!("Project {}", truncate(&row.project, 22))));
+    }
+    let mut body = view()
+        .flex_col()
+        .items_start()
+        .gap(px(4.0))
+        .w_full()
+        .min_w(px(0.0))
+        .child(chips);
+    if !app.is_empty() {
+        body = body.child(
+            text(truncate(&app, 96))
+                .text_size(px(11.0))
+                .text_color(move || theme().foreground),
+        );
+    }
+    if !row.ocr_excerpt.is_empty() {
+        body = body.child(
+            text(truncate(&row.ocr_excerpt, 140))
+                .text_size(px(10.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    }
+    button()
+        .on_press(move || select_state.select_run(run_id.clone()))
+        .selected(move || selected)
+        .selected_style(|style| {
+            style
+                .bg(move || theme().muted)
+                .border_color(move || theme().primary)
+        })
+        .w_full()
+        .p(px(8.0))
+        .rounded(move || theme().radius)
+        .bg(move || theme().card)
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .hover(|style| style.bg(move || theme().muted.opacity(0.55)))
+        .focus_visible(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(body)
+        .into_element()
+}
+
+fn capture_history_body(state: AppState) -> AnyElement {
+    dynamic(move || {
+        let Some(rows) = timeline_rows(&state) else {
+            return empty_state(
+                "No snapshot yet",
+                "Waiting for the daemon snapshot or local event log.",
+            )
+            .into_element();
+        };
+        let total = rows.len();
+        if total == 0 {
+            return empty_state(
+                "No captures match",
+                "Adjust the history day, app, project, status, region or OCR filters.",
+            )
+            .into_element();
+        }
+        let limit = state.timeline_list_limit.get();
+        let shown = total.min(limit);
+        let day = state.timeline_day.get();
+        let rows = std::rc::Rc::new(rows);
+        let rows_count = rows.clone();
+        let rows_cells = rows.clone();
+        let limit_signal = state.timeline_list_limit;
+        let row_state = state.clone();
+        let capture_list = list(
+            move || rows_count.len().min(limit_signal.get()),
+            move |at| {
+                let rows = rows_cells.clone();
+                let row_state = row_state.clone();
+                dynamic(move || {
+                    let index = at.index();
+                    match rows.get(index) {
+                        Some(row) => view()
+                            .pb(px(6.0))
+                            .child(capture_history_row(&row_state, row))
+                            .into_element(),
+                        None => view().into_element(),
+                    }
+                })
+            },
+        )
+        .h(px(240.0))
+        .w_full()
+        .min_w(px(0.0));
+        let mut body = view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(muted(move || {
+                format!(
+                    "Showing {shown} of {total} capture{} on {day}",
+                    if total == 1 { "" } else { "s" }
+                )
+            }))
+            .child(capture_list);
+        if total > shown {
+            let load_state = state.clone();
+            body = body.child(secondary_button("Load more captures", move || {
+                load_state.timeline_list_limit.update(|limit| *limit += 10);
+            }));
+        }
+        body.into_element()
+    })
+}
+
+fn capture_history_section(state: AppState, open: Signal<Vec<SharedString>>) -> AnyElement {
+    let content_state = state.clone();
+    view()
+        .flex_shrink_0()
+        .child(disclosure(
+            "history",
+            "Capture history",
+            open,
+            view()
+                .flex_col()
+                .gap(px(8.0))
+                .pt(px(10.0))
+                .pr(px(4.0))
+                .min_w(px(0.0))
+                .child(text_field(
+                    state.timeline_app_filter,
+                    "Filter captures by app class",
+                    "App class or title",
+                ))
+                .child(text_field(
+                    state.timeline_project_filter,
+                    "Filter captures by project",
+                    "Project name",
+                ))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .min_w(px(0.0))
+                        .child(tabs_bar(
+                            state.timeline_status_filter,
+                            "Capture status filter",
+                            TIMELINE_STATUS_TABS,
+                        ))
+                        .child(tabs_bar(
+                            state.timeline_region_filter,
+                            "Changed region filter",
+                            TIMELINE_REGION_TABS,
+                        )),
+                )
+                .child(text_field(
+                    state.timeline_ocr_query,
+                    "Search capture OCR text",
+                    "OCR text search (bounded)",
+                ))
+                .child(capture_history_body(content_state)),
+        ))
+        .into_element()
+}
+
 fn activity_section(
     state: AppState,
     open: Signal<Vec<SharedString>>,
@@ -1893,7 +2274,7 @@ pub fn timeline(state: AppState) -> impl IntoElement {
     // page padding. Below it the stage scrolls while the bar stays pinned.
     let short_window = computed(move || {
         let activity_open = open.get().iter().any(|item| item.as_str() == "activity");
-        window().height.0 < if activity_open { 620.0 } else { 420.0 }
+        window().height.0 < if activity_open { 780.0 } else { 680.0 }
     });
     let body_state = state.clone();
     let body =
@@ -1932,7 +2313,8 @@ fn timeline_body(
     short_window: Memo<bool>,
 ) -> AnyElement {
     let stage_element = stage(state.clone(), lightbox, compact);
-    let activity_element = activity_section(state, open, compact);
+    let activity_element = activity_section(state.clone(), open, compact);
+    let history_element = capture_history_section(state, open);
     if short_window.get() {
         // A short window cannot fit the stage, activity, and time bar at
         // once. Keep the time bar pinned and let the stage scroll.
@@ -1953,10 +2335,11 @@ fn timeline_body(
                             .flex_col()
                             .w_full()
                             .min_w(px(0.0))
-                            .min_h(px(300.0))
+                            .min_h(px(420.0))
                             .child(stage_element),
                     )
-                    .child(activity_element),
+                    .child(activity_element)
+                    .child(history_element),
             )
             .into_element()
     } else {
@@ -1969,6 +2352,7 @@ fn timeline_body(
             .gap(px(12.0))
             .child(stage_element)
             .child(activity_element)
+            .child(history_element)
             .into_element()
     }
 }

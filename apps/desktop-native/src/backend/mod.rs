@@ -16,38 +16,36 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
-    Dashboard,
     Timeline,
+    Dashboard,
     Projects,
     Summaries,
-    Chat,
-    Notes,
-    Settings,
+    Copilot,
     Privacy,
+    Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 8] = [
-        Page::Dashboard,
+    /// Primary navigation order. Timeline is first and the default landing.
+    pub const ALL: [Page; 7] = [
         Page::Timeline,
+        Page::Dashboard,
         Page::Projects,
         Page::Summaries,
-        Page::Chat,
-        Page::Notes,
-        Page::Settings,
+        Page::Copilot,
         Page::Privacy,
+        Page::Settings,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Page::Dashboard => "Dashboard",
             Page::Timeline => "Timeline",
+            Page::Dashboard => "Dashboard",
             Page::Projects => "Projects",
             Page::Summaries => "Summaries",
-            Page::Chat => "Chat",
-            Page::Notes => "Notes",
-            Page::Settings => "Settings",
+            Page::Copilot => "Copilot",
             Page::Privacy => "Privacy / Data",
+            Page::Settings => "Settings",
         }
     }
 }
@@ -98,11 +96,55 @@ pub struct AppState {
     pub description_run_id: Signal<Option<String>>,
     /// Last saved value of the bound run, to detect a dirty draft.
     pub description_saved: Signal<String>,
+    /// Page-owned tab keys. Each page opens on its first tab.
+    pub projects_tab: Signal<&'static str>,
+    pub summaries_tab: Signal<&'static str>,
+    pub copilot_tab: Signal<&'static str>,
+    pub privacy_tab: Signal<&'static str>,
+    pub settings_tab: Signal<&'static str>,
+    /// Growth controls for Projects.
+    pub projects_query: Signal<String>,
+    pub projects_status: Signal<&'static str>,
+    pub projects_limit: Signal<usize>,
+    /// Growth controls for Summaries and memory insights.
+    pub summaries_query: Signal<String>,
+    pub summaries_period: Signal<&'static str>,
+    pub summaries_from: Signal<String>,
+    pub summaries_to: Signal<String>,
+    pub summaries_limit: Signal<usize>,
+    pub memory_query: Signal<String>,
+    pub memory_confidence: Signal<&'static str>,
+    pub memory_from: Signal<String>,
+    pub memory_to: Signal<String>,
+    pub memory_limit: Signal<usize>,
     pub chat_messages: Signal<Vec<chat::ChatMessage>>,
+    pub chat_sessions: Signal<Vec<chat::ChatSession>>,
+    pub active_session_id: Signal<Option<String>>,
+    pub chat_session_query: Signal<String>,
+    pub chat_show_archived: Signal<bool>,
+    pub chat_confirm_delete: Signal<Option<String>>,
+    pub chat_message_limit: Signal<usize>,
     pub chat_input: Signal<String>,
     pub chat_busy: Signal<bool>,
     pub chat_error: Signal<Option<String>>,
     pub confirm_delete: Signal<bool>,
+    /// Growth controls for Copilot notes.
+    pub notes_query: Signal<String>,
+    pub notes_project_filter: Signal<String>,
+    pub notes_from: Signal<String>,
+    pub notes_show_archived: Signal<bool>,
+    pub notes_limit: Signal<usize>,
+    pub note_confirm_delete: Signal<bool>,
+    /// Growth controls for Timeline history and capture filtering.
+    pub timeline_day: Signal<String>,
+    pub timeline_jump_date: Signal<String>,
+    pub timeline_date_error: Signal<Option<String>>,
+    pub timeline_app_filter: Signal<String>,
+    pub timeline_project_filter: Signal<String>,
+    pub timeline_status_filter: Signal<&'static str>,
+    pub timeline_region_filter: Signal<&'static str>,
+    pub timeline_ocr_query: Signal<String>,
+    pub timeline_list_limit: Signal<usize>,
     pub daemon_autostarted: Signal<bool>,
     /// The app root's owner: long-lived tasks are spawned under it so a page
     /// re-render never cancels them.
@@ -166,7 +208,7 @@ impl AppState {
     }
 
     pub fn new() -> Self {
-        let page = signal(Page::Dashboard);
+        let page = signal(Page::Timeline);
         let refresh_tick = signal(0_u64);
         let config_draft = signal(Value::Null);
         let config_loaded = signal(false);
@@ -175,6 +217,7 @@ impl AppState {
         let selected_run_id = signal(None::<String>);
         let selected_time_ms = signal(None::<i64>);
         let run_description = signal(String::new());
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let (snapshot, health, notes, descriptions) = Self::init_resources(refresh_tick);
         let effective = computed(move || {
             snapshot.with(|value| {
@@ -250,11 +293,50 @@ impl AppState {
             run_description,
             description_run_id,
             description_saved,
+            projects_tab: signal("inferred"),
+            summaries_tab: signal("list"),
+            copilot_tab: signal("chat"),
+            privacy_tab: signal("rules"),
+            settings_tab: signal("capture"),
+            projects_query: signal(String::new()),
+            projects_status: signal("all"),
+            projects_limit: signal(20_usize),
+            summaries_query: signal(String::new()),
+            summaries_period: signal("all"),
+            summaries_from: signal(String::new()),
+            summaries_to: signal(String::new()),
+            summaries_limit: signal(10_usize),
+            memory_query: signal(String::new()),
+            memory_confidence: signal("all"),
+            memory_from: signal(String::new()),
+            memory_to: signal(String::new()),
+            memory_limit: signal(10_usize),
             chat_messages: signal(Vec::new()),
+            chat_sessions: signal(Vec::new()),
+            active_session_id: signal(None),
+            chat_session_query: signal(String::new()),
+            chat_show_archived: signal(false),
+            chat_confirm_delete: signal(None),
+            chat_message_limit: signal(30_usize),
             chat_input: signal(String::new()),
             chat_busy: signal(false),
             chat_error: signal(None),
             confirm_delete: signal(false),
+            notes_query: signal(String::new()),
+            notes_project_filter: signal(String::new()),
+            notes_from: signal(String::new()),
+            notes_show_archived: signal(false),
+            notes_limit: signal(50_usize),
+            note_confirm_delete: signal(false),
+            timeline_day: signal(today),
+            timeline_jump_date: signal(String::new()),
+            timeline_date_error: signal(None),
+            timeline_app_filter: signal(String::new()),
+            timeline_project_filter: signal(String::new()),
+            timeline_status_filter: signal("all"),
+            timeline_region_filter: signal("all"),
+            timeline_ocr_query: signal(String::new()),
+            timeline_list_limit: signal(10_usize),
             daemon_autostarted: signal(false),
             root: Owner::current(),
         };
@@ -423,6 +505,7 @@ impl AppState {
         self.selected_note_id.set(None);
         self.note_title.set(String::new());
         self.note_content.set(String::new());
+        self.note_confirm_delete.set(false);
         self.save_status
             .set(Some(SaveStatus::ok("New note draft.")));
     }
@@ -431,7 +514,9 @@ impl AppState {
         self.selected_note_id.set(Some(note.id.clone()));
         self.note_title.set(note.title.clone());
         self.note_content.set(note.content.clone());
-        self.page.set(Page::Notes);
+        self.note_confirm_delete.set(false);
+        self.page.set(Page::Copilot);
+        self.copilot_tab.set("notes");
     }
 
     pub fn save_note(&self) {
@@ -439,6 +524,17 @@ impl AppState {
         let id = self.selected_note_id.get().unwrap_or_default();
         let title = self.note_title.get();
         let content = self.note_content.get();
+        let archived = self
+            .selected_note_id
+            .get()
+            .and_then(|selected| {
+                self.notes.get().and_then(|list| {
+                    list.into_iter()
+                        .find(|note| note.id == selected)
+                        .map(|note| note.archived)
+                })
+            })
+            .unwrap_or(false);
         self.spawn_app(async move {
             let note = notes::Note {
                 id,
@@ -449,10 +545,12 @@ impl AppState {
                 updated_at: String::new(),
                 version: 0,
                 source: "gui".into(),
+                archived,
             };
             match blocking(move || notes::upsert_note(note).map_err(|e| e.to_string())).await {
                 Ok(Ok(saved)) => {
                     this.selected_note_id.set(Some(saved.id));
+                    this.note_confirm_delete.set(false);
                     this.save_status.set(Some(SaveStatus::ok("Note saved.")));
                     this.refresh();
                 }
@@ -466,6 +564,42 @@ impl AppState {
         });
     }
 
+    /// Archive or restore the selected note. Archived notes stay in the local
+    /// store but are excluded from the copilot note tools.
+    pub fn set_note_archived(&self, archived: bool) {
+        let Some(id) = self.selected_note_id.get() else {
+            self.save_status
+                .set(Some(SaveStatus::err("No note selected.")));
+            return;
+        };
+        let this = self.clone();
+        self.spawn_app(async move {
+            match blocking(move || notes::set_archived(&id, archived).map_err(|e| e.to_string()))
+                .await
+            {
+                Ok(Ok(saved)) => {
+                    this.note_title.set(saved.title.clone());
+                    this.note_content.set(saved.content.clone());
+                    this.note_confirm_delete.set(false);
+                    this.save_status.set(Some(SaveStatus::ok(if archived {
+                        "Note archived."
+                    } else {
+                        "Note restored."
+                    })));
+                    this.refresh();
+                }
+                Ok(Err(e)) => this
+                    .save_status
+                    .set(Some(SaveStatus::err(format!("Archive failed: {e}")))),
+                Err(e) => this
+                    .save_status
+                    .set(Some(SaveStatus::err(format!("Archive task failed: {e}")))),
+            }
+        });
+    }
+
+    /// Ask for confirmation before deleting the selected note. A second call
+    /// while the confirmation is active deletes it.
     pub fn delete_note(&self) {
         let id = self.selected_note_id.get().unwrap_or_default();
         if id.is_empty() {
@@ -473,6 +607,14 @@ impl AppState {
                 .set(Some(SaveStatus::err("No note selected.")));
             return;
         }
+        if !self.note_confirm_delete.get() {
+            self.note_confirm_delete.set(true);
+            self.save_status.set(Some(SaveStatus::err(
+                "Press Confirm delete note to delete the selected note (irreversible).",
+            )));
+            return;
+        }
+        self.note_confirm_delete.set(false);
         let this = self.clone();
         self.spawn_app(async move {
             match blocking(move || notes::delete_note(&id).map_err(|e| e.to_string())).await {
@@ -491,6 +633,11 @@ impl AppState {
                     .set(Some(SaveStatus::err(format!("Delete task failed: {e}")))),
             }
         });
+    }
+
+    pub fn cancel_delete_note(&self) {
+        self.note_confirm_delete.set(false);
+        self.save_status.set(None);
     }
 
     /// Pick a capture run for the screenshot stage and update the selected
@@ -559,11 +706,156 @@ impl AppState {
     }
 
     fn load_chat_history(&self) {
+        let sessions_signal = self.chat_sessions;
+        let active = self.active_session_id;
         let messages = self.chat_messages;
         self.spawn_app(async move {
-            if let Ok(history) = blocking(chat::load_history).await {
-                messages.set(history);
+            if let Ok(sessions) = blocking(chat::load_sessions).await {
+                let chosen = sessions
+                    .iter()
+                    .filter(|session| !session.archived)
+                    .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+                    .or_else(|| {
+                        sessions
+                            .iter()
+                            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+                    })
+                    .cloned();
+                sessions_signal.set(sessions);
+                if let Some(session) = chosen {
+                    active.set(Some(session.id));
+                    messages.set(session.messages);
+                }
             }
+        });
+    }
+
+    fn ensure_active_chat_session(&self) {
+        if self.active_session_id.get().is_some() {
+            return;
+        }
+        let id = chat::new_session_id();
+        let now = chrono::Utc::now().to_rfc3339();
+        let session = chat::ChatSession::new(id.clone(), now);
+        self.chat_sessions
+            .update(|sessions| sessions.insert(0, session));
+        self.active_session_id.set(Some(id));
+        self.chat_message_limit.set(30);
+    }
+
+    /// Save the active transcript into its conversation session and write the
+    /// bounded session list plus the legacy single-transcript file.
+    fn sync_active_chat_session(&self) {
+        let Some(id) = self.active_session_id.get() else {
+            return;
+        };
+        let messages = self.chat_messages.get();
+        let stored_messages = messages.clone();
+        let title = chat::title_for_messages(&messages);
+        let now = chrono::Utc::now().to_rfc3339();
+        self.chat_sessions.update(|sessions| {
+            if let Some(session) = sessions.iter_mut().find(|session| session.id == id) {
+                session.messages.clone_from(&stored_messages);
+                session.updated_at.clone_from(&now);
+                if session.title.trim().is_empty() || session.title == "New chat" {
+                    session.title = title;
+                }
+            }
+        });
+        let snapshot = self.chat_sessions.get();
+        self.spawn_app(async move {
+            let _ = blocking(move || chat::save_sessions(&snapshot)).await;
+            let _ = blocking(move || chat::save_history(&messages)).await;
+        });
+    }
+
+    pub fn new_chat_session(&self) {
+        let id = chat::new_session_id();
+        let now = chrono::Utc::now().to_rfc3339();
+        let session = chat::ChatSession::new(id.clone(), now);
+        self.chat_sessions
+            .update(|sessions| sessions.insert(0, session));
+        self.active_session_id.set(Some(id));
+        self.chat_messages.set(Vec::new());
+        self.chat_error.set(None);
+        self.chat_confirm_delete.set(None);
+        self.chat_message_limit.set(30);
+        let snapshot = self.chat_sessions.get();
+        self.spawn_app(async move {
+            let _ = blocking(move || chat::save_sessions(&snapshot)).await;
+        });
+    }
+
+    pub fn select_chat_session(&self, id: &str) {
+        let session = self
+            .chat_sessions
+            .get()
+            .into_iter()
+            .find(|session| session.id == id);
+        if let Some(session) = session {
+            self.active_session_id.set(Some(session.id));
+            self.chat_messages.set(session.messages);
+            self.chat_error.set(None);
+            self.chat_confirm_delete.set(None);
+            self.chat_message_limit.set(30);
+        }
+    }
+
+    pub fn archive_chat_session(&self, id: &str) {
+        let mut next_archived = None;
+        self.chat_sessions.update(|sessions| {
+            if let Some(session) = sessions.iter_mut().find(|session| session.id == id) {
+                session.archived = !session.archived;
+                session.updated_at = chrono::Utc::now().to_rfc3339();
+                next_archived = Some(session.archived);
+            }
+        });
+        self.chat_confirm_delete.set(None);
+        if let Some(archived) = next_archived {
+            self.save_status.set(Some(SaveStatus::ok(if archived {
+                "Conversation archived."
+            } else {
+                "Conversation restored."
+            })));
+        }
+        let snapshot = self.chat_sessions.get();
+        self.spawn_app(async move {
+            let _ = blocking(move || chat::save_sessions(&snapshot)).await;
+        });
+    }
+
+    pub fn delete_chat_session(&self, id: &str) {
+        let removed_active = self.active_session_id.get().as_deref() == Some(id);
+        self.chat_sessions
+            .update(|sessions| sessions.retain(|session| session.id != id));
+        self.chat_confirm_delete.set(None);
+        if removed_active {
+            let next = self
+                .chat_sessions
+                .get()
+                .into_iter()
+                .filter(|session| !session.archived)
+                .max_by(|a, b| a.updated_at.cmp(&b.updated_at));
+            match next {
+                Some(session) => {
+                    self.active_session_id.set(Some(session.id));
+                    self.chat_messages.set(session.messages);
+                }
+                None => {
+                    self.active_session_id.set(None);
+                    self.chat_messages.set(Vec::new());
+                }
+            }
+            self.chat_message_limit.set(30);
+        }
+        self.chat_error.set(None);
+        self.save_status
+            .set(Some(SaveStatus::ok("Conversation deleted.")));
+        let snapshot = self.chat_sessions.get();
+        let messages = self.chat_messages.get();
+        self.spawn_app(async move {
+            let _ = blocking(move || chat::save_sessions(&snapshot)).await;
+            let _ = blocking(move || chat::save_history(&messages)).await;
         });
     }
 
@@ -577,6 +869,7 @@ impl AppState {
         if draft.trim().is_empty() {
             return;
         }
+        self.ensure_active_chat_session();
         let snapshot = self.snapshot.get().flatten();
         let context = chat::context_from_snapshot(snapshot.as_ref());
         let events = snapshot
@@ -600,12 +893,68 @@ impl AppState {
         ));
     }
 
+    /// Clear the active conversation only; other saved sessions stay intact.
     pub fn clear_chat(&self) {
         self.chat_messages.set(Vec::new());
         self.chat_error.set(None);
+        let active_id = self.active_session_id.get();
+        if let Some(id) = active_id.as_deref() {
+            self.chat_sessions.update(|sessions| {
+                if let Some(session) = sessions.iter_mut().find(|session| session.id == id) {
+                    session.messages.clear();
+                    session.title = "New chat".into();
+                    session.updated_at = chrono::Utc::now().to_rfc3339();
+                }
+            });
+        }
+        let snapshot = self.chat_sessions.get();
         self.spawn_app(async move {
+            if active_id.is_some() {
+                let _ = blocking(move || chat::save_sessions(&snapshot)).await;
+            }
             let _ = blocking(|| chat::save_history(&[])).await;
         });
+    }
+
+    fn set_timeline_day(&self, date: chrono::NaiveDate) {
+        self.timeline_day.set(date.format("%Y-%m-%d").to_string());
+        self.timeline_list_limit.set(10);
+        self.timeline_date_error.set(None);
+    }
+
+    pub fn timeline_prev_day(&self) {
+        let today = chrono::Local::now().date_naive();
+        let current = chrono::NaiveDate::parse_from_str(&self.timeline_day.get(), "%Y-%m-%d")
+            .unwrap_or(today);
+        if let Some(previous) = current.checked_sub_days(chrono::Days::new(1)) {
+            self.set_timeline_day(previous);
+        }
+    }
+
+    pub fn timeline_next_day(&self) {
+        let today = chrono::Local::now().date_naive();
+        let current = chrono::NaiveDate::parse_from_str(&self.timeline_day.get(), "%Y-%m-%d")
+            .unwrap_or(today);
+        if let Some(next) = current
+            .checked_add_days(chrono::Days::new(1))
+            .map(|next| next.min(today))
+        {
+            self.set_timeline_day(next);
+        }
+    }
+
+    pub fn jump_timeline_date(&self) {
+        let raw = self.timeline_jump_date.get();
+        let raw = raw.trim();
+        match chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+            Ok(date) => {
+                self.set_timeline_day(date);
+                self.timeline_jump_date.set(String::new());
+            }
+            Err(_) => self
+                .timeline_date_error
+                .set(Some("Enter a date as YYYY-MM-DD.".into())),
+        }
     }
 
     /// Export the current local snapshot (redacted config, events, health)
@@ -854,7 +1203,6 @@ async fn run_chat_turn(
             this.chat_input.set(draft);
         }
     }
-    let messages = this.chat_messages.get();
-    let _ = blocking(move || chat::save_history(&messages)).await;
+    this.sync_active_chat_session();
     this.chat_busy.set(false);
 }

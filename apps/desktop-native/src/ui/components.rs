@@ -12,7 +12,7 @@ use nsh_base::{
     dialog, input, progress, switch, tab, table, table_body, table_cell, table_head, table_header,
     table_row, tabs, theme,
 };
-use nsh_core::{element::ImageSrc, prelude::*};
+use nsh_core::{ScrollbarSetting, element::ImageSrc, geometry::Axis, prelude::*};
 use serde_json::Value;
 
 use crate::backend::SaveStatus;
@@ -752,6 +752,91 @@ pub fn segmented(
     row
 }
 
+/// One entry in the shared in-page tab bar. Keys are stable logical slugs;
+/// labels may be changed without changing the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+}
+
+/// Shared secondary navigation: a horizontally scrollable tab bar with
+/// stable keys, roving keyboard focus, arrow-key navigation (provided by the
+/// native `Tabs` behavior), visible focus, and accessible tab names.
+pub fn tabs_bar(
+    selected: Signal<&'static str>,
+    label: &'static str,
+    items: &'static [TabSpec],
+) -> impl IntoElement {
+    let mut row = tabs()
+        .orientation(Axis::Horizontal)
+        .accessibility_label(SharedString::from(label))
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(3.0))
+        .flex_shrink_0()
+        .rounded(move || theme().radius)
+        .bg(move || theme().muted.opacity(0.55))
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .indicator_style(|s| {
+            s.top(px(3.0))
+                .bottom(px(3.0))
+                .rounded(px(7.0))
+                .bg(move || theme().card)
+                .border(px(1.0))
+                .border_color(move || theme().border)
+        });
+    for item in items {
+        let key = item.key;
+        let is_selected = move || selected.get() == key;
+        let text_selected = is_selected;
+        row = row.child(
+            tab()
+                .selected(is_selected)
+                .on_press(move |_: &()| {
+                    if selected.get() != key {
+                        selected.set(key);
+                    }
+                })
+                .accessibility_label(Some(SharedString::from(item.label)))
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .focus_visible(|s| {
+                    s.outline(px(2.0))
+                        .outline_color(move || theme().ring)
+                        .outline_offset(px(1.0))
+                })
+                .child(
+                    text(item.label)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if text_selected() {
+                                theme().foreground
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                ),
+        );
+    }
+    scroll()
+        .horizontal()
+        .scrollbar(ScrollbarSetting::Hidden)
+        .w_full()
+        .min_w(px(0.0))
+        .child(row)
+}
+
+/// A single-line text field bound to a page-owned string signal.
+pub fn text_field(value: Signal<String>, label: &'static str, placeholder: &'static str) -> Input {
+    field(value, false).label(label).placeholder(placeholder)
+}
+
 /// A reactive banner for a save/action status. Hidden while there is none.
 pub fn status_banner(status: Signal<Option<SaveStatus>>) -> impl IntoElement {
     dynamic(move || match status.get() {
@@ -985,7 +1070,7 @@ pub fn draft_text(draft: Signal<Value>, path: &'static [&'static str], multiline
 /// draft changes from elsewhere (initial load, reload) the visible text follows
 /// it.
 pub fn draft_number(draft: Signal<Value>, path: &'static [&'static str], integer: bool) -> Input {
-    let text = signal(json_str(&draft.get(), path));
+    let text = signal(json_str(&draft.get_untracked(), path));
     let draft_text = computed(move || json_str(&draft.get(), path));
     let own_write = Rc::new(std::cell::RefCell::new(None::<String>));
     let own_effect = own_write.clone();

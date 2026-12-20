@@ -262,6 +262,202 @@ pub fn capture_runs(events: &[Value]) -> Vec<CaptureRun> {
     runs
 }
 
+/// One row in the Timeline capture history list. Built from the bounded
+/// event tail so filtering and paging never widen the stage's media load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureListRow {
+    pub run_id: String,
+    pub time_ms: i64,
+    /// Normalized filter status: captured, idle, skipped or pending.
+    pub status: &'static str,
+    pub raw_status: String,
+    pub app_class: String,
+    pub window_title: String,
+    pub project: String,
+    pub regions: usize,
+    pub ocr_excerpt: String,
+}
+
+fn project_name_from_event(payload: &Value) -> String {
+    payload
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            payload
+                .get("project")
+                .and_then(|project| project.get("name").and_then(Value::as_str))
+        })
+        .or_else(|| payload.get("project").and_then(Value::as_str))
+        .or_else(|| payload.get("project_id").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn diff_region_count(payload: &Value) -> usize {
+    let Some(diff) = payload.get("diff") else {
+        return 0;
+    };
+    match diff.get("regions") {
+        Some(Value::Array(regions)) => regions.len(),
+        Some(Value::Number(number)) => number.as_u64().unwrap_or(0) as usize,
+        _ => diff.get("components").and_then(Value::as_u64).unwrap_or(0) as usize,
+    }
+}
+
+/// Project capture runs for the Timeline history list. Joins manifests and
+/// OCR once, maps project inference evidence runs to names, and normalizes
+/// the capture status used by the status filter.
+pub fn capture_list(events: &[Value]) -> Vec<CaptureListRow> {
+    use std::collections::HashSet;
+
+    let joined = records::join_capture_records(events);
+    let mut records_by_run: HashMap<String, records::CaptureRecord> = HashMap::new();
+    for record in joined {
+        records_by_run.insert(record.manifest.run_id.clone(), record);
+    }
+
+    let mut completed: HashSet<String> = HashSet::new();
+    let mut payloads_by_run: HashMap<String, Value> = HashMap::new();
+    let mut projects_by_run: HashMap<String, String> = HashMap::new();
+    for event in events {
+        let kind = event
+            .get("event_type")
+            .or_else(|| event.get("eventType"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let payload = event_payload(event);
+        match kind {
+            "capture_processed" => {
+                let run_id = payload
+                    .get("run_id")
+                    .or_else(|| payload.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !run_id.is_empty()
+                    && matches!(
+                        payload.get("outcome").and_then(Value::as_str),
+                        Some("processed" | "complete")
+                    )
+                {
+                    completed.insert(run_id.to_string());
+                }
+            }
+            "capture_run" => {
+                if let Some(run_id) = payload
+                    .get("run_id")
+                    .or_else(|| payload.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    payloads_by_run.insert(run_id.to_string(), payload.clone());
+                    let project = project_name_from_event(payload);
+                    if !project.is_empty() {
+                        projects_by_run.insert(run_id.to_string(), project);
+                    }
+                }
+            }
+            "project_inference" => {
+                let project = project_name_from_event(payload);
+                if project.is_empty() {
+                    continue;
+                }
+                if let Some(runs) = payload.get("evidence_run_ids").and_then(Value::as_array) {
+                    for run_id in runs.iter().filter_map(Value::as_str) {
+                        projects_by_run.insert(run_id.to_string(), project.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    capture_runs(events)
+        .into_iter()
+        .map(|run| {
+            let payload = payloads_by_run
+                .get(&run.run_id)
+                .cloned()
+                .unwrap_or(Value::Null);
+            let raw_status = payload
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or(run.status.as_str())
+                .to_string();
+            let is_idle = payload
+                .get("is_idle")
+                .or_else(|| payload.get("isIdle"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let status = if raw_status == "skipped" {
+                "skipped"
+            } else if raw_status == "idle" || is_idle {
+                "idle"
+            } else if completed.contains(&run.run_id)
+                || matches!(raw_status.as_str(), "captured" | "processed" | "complete")
+            {
+                "captured"
+            } else if raw_status == "changed" {
+                "pending"
+            } else {
+                "captured"
+            };
+
+            let record = records_by_run.get(&run.run_id);
+            let visible = record.is_some_and(records::CaptureRecord::is_visible);
+            let app_class = record
+                .filter(|_| visible)
+                .map(|record| record.manifest.focus.class.clone())
+                .unwrap_or_default();
+            let window_title = record
+                .filter(|_| visible)
+                .map(|record| record.manifest.focus.title.clone())
+                .unwrap_or_default();
+            let manifest_regions = record
+                .filter(|_| visible)
+                .map(|record| {
+                    let ocr_regions = record
+                        .ocr
+                        .iter()
+                        .filter(|entry| entry.region.is_some())
+                        .count();
+                    record
+                        .manifest
+                        .diff
+                        .regions
+                        .len()
+                        .max(record.manifest.crops.len())
+                        .max(ocr_regions)
+                })
+                .unwrap_or(0);
+            let regions = manifest_regions.max(diff_region_count(&payload));
+            let mut ocr_excerpt = record
+                .filter(|_| visible)
+                .map(records::CaptureRecord::ocr_text)
+                .unwrap_or_default();
+            if ocr_excerpt.chars().count() > 180 {
+                ocr_excerpt = ocr_excerpt.chars().take(180).collect::<String>() + "…";
+            }
+            let project = projects_by_run
+                .get(&run.run_id)
+                .cloned()
+                .unwrap_or_else(|| project_name_from_event(&payload));
+
+            CaptureListRow {
+                run_id: run.run_id,
+                time_ms: run.time_ms,
+                status,
+                raw_status,
+                app_class,
+                window_title,
+                project,
+                regions,
+                ocr_excerpt,
+            }
+        })
+        .collect()
+}
+
 /// Whether `time_ms` falls inside `block`. Interior boundaries are
 /// half-open, so adjacent blocks never both match. The final window edge
 /// belongs to the block that ends there: a selection at exactly

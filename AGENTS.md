@@ -279,8 +279,12 @@ Data directory contents:
   tombstones.
 - `vectors/<collection>.jsonl`: local vector records when the local adapter is
   enabled.
-- `notes.json`: GUI notes. `capture_descriptions.json`: editable capture
-  descriptions. `chat_history.json`: bounded chat transcript.
+- `notes.json`: GUI notes, versioned on save, with an archive flag that hides
+  archived notes from chat tools. `capture_descriptions.json`: editable capture
+  descriptions. `chat_sessions.json`: saved conversations with titles, updated
+  times, archive flags, and messages. `chat_history.json`: active transcript
+  copy kept for backward compatibility, bounded to 200 messages in model
+  context.
 
 Retention cleanup runs every 15 minutes and at startup. It deletes events older than
 `privacy.retention_days` from LevelDB in bounded batches. It also deletes
@@ -388,19 +392,42 @@ external daemon reloads on SIGUSR2.
 - Keep pages structured. Show records, config, chat tools, health, and audits
   with cards, tables, badges, meters, tabs, and typed form fields. Do not show
   raw JSON or event payloads, or plain text logs in the UI.
-- Pages: Dashboard, Timeline, Projects, Summaries, Chat, Notes, Settings, and
-  Privacy / Data. Timeline has a dominant screenshot stage, one expandable
-  activity section, and a selectable 24-hour time bar at the bottom. The
-  screenshot stage shows the selected run's full screenshot with
-  changed-region overlay blocks. Hover or focus a region block to blur the
-  background and show that region's extracted OCR text and capture details. If
-  the full screenshot was not retained, map retained regions on the original
-  frame geometry and show a retention notice. Do not show a crop as a separate
-  fallback image. Settings
-  edits the real `config.json` with validation and secret hiding. It includes
-  capture mode, smart intervals, crop TTL, retention modes, summary schedules
-  and curation, memory patterns, web search, and MCP servers. Privacy / Data
-  has retention controls, skip audit, export, and confirmed local log deletion.
+- Primary navigation has seven items in order: Timeline (default), Dashboard,
+  Projects, Summaries, Copilot, Privacy / Data, and Settings. Secondary tabs
+  use the shared `Tabs` component: Projects (`Inferred projects`, `Tracking
+  rules`), Summaries (`Summary events`, `Memory insights`, `Summary schedule`),
+  Copilot (`Chat`, `Notes`), Privacy / Data (`Privacy & retention`, `Skip
+  audit`, `Local data`), and Settings (`Capture & diff`, `Models & runtime`,
+  `Automations`, `Integrations`, `Desktop & daemon`). Each page opens on its
+  first tab. Tab bars scroll horizontally and support arrow keys, visible focus,
+  and accessible role and name.
+- Every setting has one owner. Project tracking rules live only in Projects →
+  Tracking rules. Summary schedules and curation live only in Summaries →
+  Summary schedule. Privacy, retention, skip rules, allow rules, and skip audit
+  live only in Privacy / Data. Settings → Automations shows capture descriptions,
+  memory pattern parameters, and links to the Project and Summary owners.
+  Settings keeps its heading, status banner, config note, and Save config,
+  Reload, and Refresh snapshot row above the tabs. The app edits the real
+  `config.json` with validation and secret hiding.
+- Timeline has a dominant screenshot stage, one expandable activity section,
+  and a selectable 24-hour time bar at the bottom. The screenshot stage header
+  holds previous/next day controls and a jump-to-date field. A collapsible
+  capture history lists captures for the selected day with filters for app
+  class, project, status (`captured`, `idle`, `skipped`, `pending`), changed
+  regions, and bounded OCR search through the `search_captures` path. The stage
+  shows the selected run's full screenshot with changed-region overlay blocks.
+  Hover or focus a region block to blur the background and show that region's
+  extracted OCR text and capture details. If the full screenshot was not
+  retained, map retained regions on the original frame geometry and show a
+  retention notice. Do not show a crop as a separate fallback image.
+- Growth lists are bounded and explicit. Projects and Summaries use virtualized
+  lists with search, filters, and Load more controls. Copilot Chat keeps saved
+  conversation sessions with a virtualized session list, search, older-message
+  paging, archive, confirmed delete, and a Clear action that clears only the
+  active session. Copilot Notes replaces the fixed 100-item slice with a
+  virtualized incremental list, search by title or content, project and updated
+  date filters, archive, and confirmed delete. Deleted and archived notes are
+  excluded from chat tool results.
 - Backend modules in `apps/desktop-native/src/backend/` read IPC snapshots and
   local config, notes, and capture artifacts. They also run chat tools. Keep
   blocking file I/O off the UI thread.

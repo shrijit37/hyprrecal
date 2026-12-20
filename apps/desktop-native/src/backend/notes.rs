@@ -19,6 +19,10 @@ pub struct Note {
     pub updated_at: String,
     pub version: u64,
     pub source: String,
+    /// Archived notes stay in the local store but are hidden from the chat
+    /// tools and from the active notes list.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 /// Serializes every read-modify-write of `notes.json` in this process (GUI
@@ -135,6 +139,23 @@ pub fn update_note(
     Ok(updated)
 }
 
+pub fn set_archived(id: &str, archived: bool) -> Result<Note> {
+    let _guard = lock();
+    let mut notes = load_notes_unlocked()?;
+    let existing = notes
+        .iter()
+        .find(|note| note.id == id)
+        .with_context(|| format!("no note with id '{id}'"))?;
+    let mut updated = existing.clone();
+    updated.archived = archived;
+    updated.version = existing.version + 1;
+    updated.updated_at = chrono::Utc::now().to_rfc3339();
+    notes.retain(|note| note.id != updated.id);
+    notes.insert(0, updated.clone());
+    save_notes_unlocked(&notes)?;
+    Ok(updated)
+}
+
 pub fn delete_note(id: &str) -> Result<()> {
     let _guard = lock();
     let mut notes = load_notes_unlocked()?;
@@ -187,6 +208,7 @@ mod tests {
             updated_at: String::new(),
             version: 1,
             source: "gui".into(),
+            archived: false,
         }
     }
 
@@ -231,6 +253,24 @@ mod tests {
                 .to_string();
             assert!(error.contains("invalid notes.json"), "{error}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
+        });
+    }
+
+    #[test]
+    fn archiving_hides_a_note_without_deleting_it() {
+        with_data_dir("archive", || {
+            upsert_note(new_note("n1")).unwrap();
+            let archived = set_archived("n1", true).unwrap();
+            assert!(archived.archived);
+            assert_eq!(archived.version, 2);
+            let notes = load_notes().unwrap();
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].archived);
+            let restored = set_archived("n1", false).unwrap();
+            assert!(!restored.archived);
+            assert_eq!(restored.version, 3);
+            delete_note("n1").unwrap();
+            assert!(load_notes().unwrap().is_empty());
         });
     }
 

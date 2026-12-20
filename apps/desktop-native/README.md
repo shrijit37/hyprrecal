@@ -58,37 +58,54 @@ All pages show real data and config through structured components: cards,
 tables, badges, meters, toggles, and typed inputs. The app does not show raw text
 or JSON dumps.
 
-- Dashboard: live snapshot, health badges, today's timeline, idle ratio, and
-  skip counts.
+Primary navigation has seven items in order: Timeline (default), Dashboard,
+Projects, Summaries, Copilot, Privacy / Data, and Settings. Pages with more
+than one working surface use shared tabs that scroll horizontally and support
+arrow-key navigation, visible focus, and accessible names.
+
 - Timeline: selectable 24-hour activity bar with colored status blocks,
-  keyboard selection, and hover or focus tooltips. The screenshot stage shows
-  the selected run's full screenshot and draws changed regions as overlay
-  blocks. Hover or focus a region block to blur the background and show that
-  region's extracted OCR text and capture details. If the full screenshot was
-  not retained, the stage maps retained regions on the original frame geometry
-  and shows a retention notice. It does not show a crop as a separate fallback
+  keyboard selection, and hover or focus tooltips. The stage header has
+  previous/next day controls and a jump-to-date field. A collapsible capture
+  history lists captures for the selected day with app class, project, status,
+  changed-region, and bounded OCR filters. The screenshot stage shows the
+  selected run's full screenshot and draws changed regions as overlay blocks.
+  Hover or focus a region block to blur the background and show that region's
+  extracted OCR text and capture details. If the full screenshot was not
+  retained, the stage maps retained regions on the original frame geometry and
+  shows a retention notice. It does not show a crop as a separate fallback
   image. An Enlarge full screenshot control opens a retained full frame. One
   expandable activity section shows block status, run details, editable
   descriptions, and bounded events.
-- Projects: inferred projects with confidence and thresholds, and tracking
-  rules.
-- Summaries: hourly, daily, weekly, and custom summary cards with model, token,
-  curation, and activity metadata. The page also shows advisory memory insights.
-- Chat: conversation with structured tool-call and tool-result cards. Local
-  tools cover notes, capture search, summaries, projects, memory insights, and
-  vector query. Optional web search and MCP tools appear when configured.
-- Notes: local notes list and editor (`notes.json`).
+- Dashboard: live snapshot, health badges, today's timeline, idle ratio, and
+  skip counts.
+- Projects: tabs for Inferred projects (virtualized cards with confidence and
+  thresholds, search, status filter, and Load more) and Tracking rules.
+- Summaries: tabs for Summary events (virtualized cards with period, date, and
+  search filters), Memory insights (confidence, date, and search filters grouped
+  by evidence run), and Summary schedule. Cards show model, token, curation, and
+  activity metadata.
+- Copilot: Chat has structured tool-call and tool-result cards, saved
+  conversation sessions with search, archive, confirmed delete, older-message
+  paging, and active-session Clear. Local tools cover notes, capture search,
+  summaries, projects, memory insights, and vector query. Optional web search
+  and MCP tools appear when configured. Notes has a virtualized list (`notes.json`)
+  with search, project and updated date filters, archive, confirmed delete, and
+  an editor.
+- Privacy / Data: tabs for Privacy & retention, Skip audit grouped by reason,
+  and Local data export plus confirmed delete. Privacy and retention settings
+  live only here.
 - Settings: typed form bound to `config.json`. The page validates values and
-  hides secrets. It includes capture mode, smart intervals, crop TTL, retention
-  days, summaries, memory patterns, endpoints, web search, and MCP servers.
-  OCR and embeddings pick a local or HTTP provider and a local model id. When
-  the provider is local, the OCR section shows its OCR model card and the
-  embeddings section shows one card per embedding model. A Local runtime
-  section shows the shared ONNX Runtime card. Each card shows measured
-  storage, RAM, CPU, GPU, and quality notes plus Download, Cancel, and Delete
-  buttons.
-- Privacy / Data: retention and privacy settings, skip audit grouped by reason,
-  rule cards, export, and delete.
+  hides secrets. Tabs hold Capture & diff, Models & runtime, Automations
+  (capture descriptions, memory patterns, and links to the Projects and
+  Summaries owners), Integrations (database, LLM, chat tools, MCP servers, web
+  search), and Desktop & daemon. OCR and embeddings pick a local or HTTP
+  provider and a local model id. When the provider is local, the OCR section
+  shows its OCR model card and the embeddings section shows one card per
+  embedding model. A Local runtime section shows the shared ONNX Runtime card.
+  Each card shows measured storage, RAM, CPU, GPU, and quality notes plus
+  Download, Cancel, and Delete buttons. Save config, Reload, and Refresh
+  snapshot stay above the tabs. Project tracking and summary schedules are not
+  duplicated here.
 
 Below 760 px window width, the sidebar hides and navigation moves to a compact
 header strip. Secondary status copy hides. Pages reflow, and tables and
