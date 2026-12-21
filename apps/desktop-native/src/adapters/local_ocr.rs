@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::warn;
 
-use crate::adapters::local_embeddings::LocalModelReadiness;
+use crate::adapters::local_embeddings::{ConfigSection, LocalModelReadiness};
 use crate::adapters::ocr_post::{
     TextBox, boxes_from_probmap, crop_rgba_box, ctc_decode, rgba_to_chw_normalized,
 };
@@ -308,8 +308,8 @@ fn resize_rgba_div32(
 impl OcrClient for LocalOcrClient {
     fn ocr_enabled(&self) -> bool {
         // Cheap metadata check so a missing model reads as disabled instead of
-        // failing every capture.
-        self.readiness.ready(ModelKind::Ocr)
+        // failing every capture. The live config flag gates the provider.
+        self.readiness.enabled(ConfigSection::Ocr) && self.readiness.ready(ModelKind::Ocr)
     }
 
     fn model_id(&self) -> String {

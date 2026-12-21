@@ -123,6 +123,15 @@ impl LocalModelReadiness {
         models::entry(&id).filter(|entry| entry.kind == kind)
     }
 
+    /// Whether the config section that owns this adapter is enabled.
+    pub fn enabled(&self, section: ConfigSection) -> bool {
+        let cfg = self.cfg();
+        match section {
+            ConfigSection::Ocr => cfg.ocr.enabled,
+            ConfigSection::Embeddings => cfg.embeddings.enabled,
+        }
+    }
+
     /// True when the configured model is installed and the runtime dylib is
     /// present.
     pub fn ready(&self, kind: ModelKind) -> bool {
@@ -246,10 +255,12 @@ fn quantization_for(model_id: &str) -> QuantizationMode {
 #[async_trait]
 impl EmbeddingClient for LocalEmbeddingClient {
     fn embeddings_enabled(&self) -> bool {
-        // Cheap per-call check (metadata reads only). A missing model reports
-        // disabled so the pipeline treats the run as complete instead of
-        // failing every capture with model errors.
-        self.readiness.ready(ModelKind::Embeddings)
+        // Cheap per-call check (metadata reads only). The live config flag
+        // gates the provider; a missing model reports disabled so the
+        // pipeline treats the run as complete instead of failing every
+        // capture with model errors.
+        self.readiness.enabled(ConfigSection::Embeddings)
+            && self.readiness.ready(ModelKind::Embeddings)
     }
 
     fn model_id(&self) -> String {
@@ -345,6 +356,19 @@ impl EmbeddingClient for LocalEmbeddingClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enabled_reads_live_config_flags() {
+        let (tx, rx) = watch::channel(Config::default());
+        let readiness = LocalModelReadiness::new(PathBuf::new(), ConfigSection::Ocr, rx);
+        assert!(!readiness.enabled(ConfigSection::Ocr));
+        assert!(!readiness.enabled(ConfigSection::Embeddings));
+        let mut cfg = Config::default();
+        cfg.ocr.enabled = true;
+        tx.send(cfg).unwrap();
+        assert!(readiness.enabled(ConfigSection::Ocr));
+        assert!(!readiness.enabled(ConfigSection::Embeddings));
+    }
 
     #[test]
     fn ort_environment_reports_missing_dylib() {
