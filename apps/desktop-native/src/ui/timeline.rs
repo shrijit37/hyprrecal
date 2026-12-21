@@ -311,7 +311,6 @@ fn stage_header(state: AppState) -> AnyElement {
                 )
                 .into_element(),
             );
-            meta.push(chip(activity::block_range(block)));
         }
 
         let position = match &block {
@@ -338,6 +337,9 @@ fn stage_header(state: AppState) -> AnyElement {
         view()
             .flex_col()
             .gap(px(6.0))
+            .flex_shrink_0()
+            .w_full()
+            .min_w(px(0.0))
             .child(
                 view()
                     .flex_row()
@@ -345,6 +347,8 @@ fn stage_header(state: AppState) -> AnyElement {
                     .justify_between()
                     .gap(px(8.0))
                     .flex_wrap()
+                    .w_full()
+                    .min_w(px(0.0))
                     .child(
                         view()
                             .flex_row()
@@ -1054,9 +1058,19 @@ struct StageMeta {
     tone: Tone,
     run_id: String,
     when: String,
+    range: Option<String>,
 }
 
 impl StageMeta {
+    fn chips(&self) -> Vec<AnyElement> {
+        let mut chips: Vec<AnyElement> =
+            vec![chip(truncate(&self.run_id, 22)), chip(self.when.clone())];
+        if let Some(range) = &self.range {
+            chips.push(chip(range.clone()));
+        }
+        chips
+    }
+
     fn row(&self, extra: Vec<AnyElement>) -> AnyElement {
         view()
             .flex_row()
@@ -1064,8 +1078,18 @@ impl StageMeta {
             .gap(px(6.0))
             .flex_wrap()
             .child(tag(&self.status, self.tone))
-            .child(chip(truncate(&self.run_id, 22)))
-            .child(chip(self.when.clone()))
+            .children(self.chips())
+            .children(extra)
+            .into_element()
+    }
+
+    fn detail_row(&self, extra: Vec<AnyElement>) -> AnyElement {
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_wrap()
+            .children(self.chips())
             .children(extra)
             .into_element()
     }
@@ -1147,11 +1171,16 @@ fn stage_body(
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
+    let range = anchor
+        .time_ms
+        .and_then(|time_ms| selection::block_for_time(&snapshot.activity, time_ms))
+        .map(activity::block_range);
     let meta = StageMeta {
         status: status.to_string(),
         tone: event_tone("capture_run", payload),
         run_id,
         when: local_time(event_time(event)),
+        range,
     };
     let signals = StageSignals {
         lightbox,
@@ -1263,6 +1292,7 @@ fn stage_ready_content(
         );
     }
 
+    let show_region_hint = stage_view.frame.is_some() && !stage_view.regions.is_empty();
     let retention_note = stage_view
         .frame
         .is_none()
@@ -1273,7 +1303,7 @@ fn stage_ready_content(
         .min_h(px(0.0))
         .min_w(px(0.0))
         .gap(px(8.0))
-        .child(meta.row(extra));
+        .child(meta.detail_row(extra));
     if let Some(note) = retention_note {
         body = body.child(
             text(note)
@@ -1289,7 +1319,7 @@ fn stage_ready_content(
     let panel_focused = signals.panel_focused;
     let canvas_area = signals.canvas_area;
     let stage_ref = signals.stage_ref;
-    body.child(
+    let mut content = body.child(
         view()
             .element_ref(&stage_ref)
             .test_id("stage-wrapper")
@@ -1330,8 +1360,15 @@ fn stage_ready_content(
                     canvas_area,
                 )
             })),
-    )
-    .into_element()
+    );
+    if show_region_hint {
+        content = content.child(
+            text("Hover or focus a changed region to inspect extracted text.")
+                .text_size(px(10.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    }
+    content.into_element()
 }
 
 fn stage_canvas(
@@ -1345,7 +1382,13 @@ fn stage_canvas(
     let max_h = (available_h - 8.0).max(60.0);
     let (disp_w, disp_h) = fit_dims(stage.width, stage.height, max_w, max_h);
     let run_key: SharedString = stage.run_id.clone().into();
-    let backdrop = stage_backdrop(&stage, &run_key, hover_region, focus_region);
+    let backdrop = stage_backdrop(
+        &stage,
+        &run_key,
+        (disp_w, disp_h),
+        hover_region,
+        focus_region,
+    );
     let scrim = stage_scrim(
         &run_key,
         hover_region,
@@ -1376,31 +1419,39 @@ fn stage_canvas(
             focus_region,
         ));
     }
-    canvas
-        .child(stage_region_hint(
-            disp_w,
-            stage.regions.len(),
-            region_rects(&stage.regions),
-            run_key,
-            hover_region,
-            focus_region,
-        ))
-        .into_element()
+    canvas.into_element()
+}
+
+fn region_display_rect(
+    region: &StageRegion,
+    stage: &StageView,
+    disp: (f32, f32),
+) -> (f32, f32, f32, f32) {
+    let (disp_w, disp_h) = disp;
+    let sx = (region.region.x as f32 / stage.width as f32 * disp_w).clamp(0.0, disp_w);
+    let sy = (region.region.y as f32 / stage.height as f32 * disp_h).clamp(0.0, disp_h);
+    let sw = (region.region.width as f32 / stage.width as f32 * disp_w)
+        .max(14.0)
+        .min((disp_w - sx).max(1.0));
+    let sh = (region.region.height as f32 / stage.height as f32 * disp_h)
+        .max(14.0)
+        .min((disp_h - sy).max(1.0));
+    (sx, sy, sw, sh)
 }
 
 fn stage_backdrop(
     stage: &StageView,
     run_key: &SharedString,
+    disp: (f32, f32),
     hover_region: Signal<Option<StageFocus>>,
     focus_region: Signal<Option<StageFocus>>,
 ) -> impl IntoElement {
-    let region_count = stage.regions.len();
     let regions = region_rects(&stage.regions);
     let background_run = run_key.clone();
     let background_active = move || {
         active_region_index(hover_region, focus_region, &background_run, &regions).is_some()
     };
-    let mut backdrop = view().absolute().inset_0();
+    let mut backdrop = view().absolute().inset_0().overflow_hidden();
     if let Some(frame) = &stage.frame {
         backdrop = backdrop.child(
             image(ImageSrc::from(frame.path.clone()))
@@ -1415,25 +1466,28 @@ fn stage_backdrop(
     } else {
         backdrop = backdrop.child(
             view()
-                .size_full()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(4.0))
-                .bg(move || theme().muted.opacity(0.55))
-                .child(tag("Full frame not retained", Tone::Neutral))
-                .child(
-                    text(format!(
-                        "{} changed region{} mapped on the original {}×{} frame",
-                        region_count,
-                        if region_count == 1 { "" } else { "s" },
-                        stage.width,
-                        stage.height
-                    ))
-                    .text_size(px(10.0))
-                    .text_color(move || theme().muted_foreground),
-                ),
+                .absolute()
+                .inset_0()
+                .bg(move || theme().muted.opacity(0.24)),
         );
+        for (index, region) in stage.regions.iter().enumerate() {
+            let Some(path) = region.crop_path.clone() else {
+                continue;
+            };
+            let (sx, sy, sw, sh) = region_display_rect(region, stage, disp);
+            backdrop = backdrop.child(
+                image(ImageSrc::from(path))
+                    .absolute()
+                    .left(px(sx))
+                    .top(px(sy))
+                    .w(px(sw))
+                    .h(px(sh))
+                    .object_fit(ResizeMode::Contain)
+                    .pointer_events(PointerEvents::None)
+                    .test_id(&format!("stage-crop-image-{index}"))
+                    .label(format!("Retained crop preview for region {}", index + 1)),
+            );
+        }
     }
     let backdrop = backdrop.test_id("stage-backdrop").style_with(move |s| {
         if background_active() {
@@ -1501,15 +1555,7 @@ fn stage_region_block(
     hover_region: Signal<Option<StageFocus>>,
     focus_region: Signal<Option<StageFocus>>,
 ) -> AnyElement {
-    let (disp_w, disp_h) = disp;
-    let sx = (region.region.x as f32 / stage.width as f32 * disp_w).clamp(0.0, disp_w);
-    let sy = (region.region.y as f32 / stage.height as f32 * disp_h).clamp(0.0, disp_h);
-    let sw = (region.region.width as f32 / stage.width as f32 * disp_w)
-        .max(14.0)
-        .min((disp_w - sx).max(1.0));
-    let sh = (region.region.height as f32 / stage.height as f32 * disp_h)
-        .max(14.0)
-        .min((disp_h - sy).max(1.0));
+    let (sx, sy, sw, sh) = region_display_rect(region, stage, disp);
     let label = stage_region_label(region, index, stage.regions.len());
     let bg_run = run_key.clone();
     let border_width_run = run_key.clone();
@@ -1565,9 +1611,9 @@ fn stage_region_block(
         })
         .bg(move || {
             if region_focused(hover_region, focus_region, &bg_run, &bg_region) {
-                theme().primary.opacity(0.30)
+                theme().primary.opacity(0.24)
             } else {
-                theme().primary.opacity(0.15)
+                theme().primary.opacity(0.06)
             }
         })
         .focus_visible(|style| {
@@ -1598,72 +1644,6 @@ fn stage_region_block(
     }
 }
 
-fn stage_region_hint(
-    disp_w: f32,
-    region_count: usize,
-    regions: Vec<Rect>,
-    run_key: SharedString,
-    hover_region: Signal<Option<StageFocus>>,
-    focus_region: Signal<Option<StageFocus>>,
-) -> AnyElement {
-    let hint_label = if disp_w >= 300.0 {
-        format!(
-            "{} changed region{} · hover or focus for details",
-            region_count,
-            if region_count == 1 { "" } else { "s" }
-        )
-    } else if disp_w >= 150.0 {
-        format!(
-            "{} region{} · hover for details",
-            region_count,
-            if region_count == 1 { "" } else { "s" }
-        )
-    } else {
-        format!(
-            "{} region{}",
-            region_count,
-            if region_count == 1 { "" } else { "s" }
-        )
-    };
-    let hint_w = (disp_w - 12.0).max(0.0);
-    dynamic(move || {
-        if region_count == 0
-            || hint_w < 24.0
-            || active_region_index(hover_region, focus_region, &run_key, &regions).is_some()
-        {
-            return view().into_element();
-        }
-        view()
-            .absolute()
-            .left(px(6.0))
-            .bottom(px(6.0))
-            .w(px(hint_w))
-            .min_w(px(0.0))
-            .pointer_events(PointerEvents::None)
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .w_full()
-                    .min_w(px(0.0))
-                    .px(px(6.0))
-                    .py(px(3.0))
-                    .rounded(move || theme().radius)
-                    .bg(move || theme().popover)
-                    .border(px(1.0))
-                    .border_color(move || theme().border)
-                    .child(
-                        text(hint_label.clone())
-                            .text_size(px(10.0))
-                            .text_color(move || theme().muted_foreground)
-                            .truncate(),
-                    ),
-            )
-            .into_element()
-    })
-}
-
 fn history_time_label(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|at| {
@@ -1690,13 +1670,16 @@ fn timeline_history_bar(state: AppState) -> AnyElement {
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .flex_wrap()
                 .w_full()
                 .min_w(px(0.0))
-                .child(secondary_button("Previous day", move || {
-                    prev.timeline_prev_day()
-                }))
+                .child(icon_button(
+                    "Previous day",
+                    Icon::ChevronLeft,
+                    || true,
+                    move || prev.timeline_prev_day(),
+                ))
                 .child(dynamic(move || {
                     text(format!("History day: {}", day.get()))
                         .text_size(px(11.0))
@@ -1704,20 +1687,25 @@ fn timeline_history_bar(state: AppState) -> AnyElement {
                         .text_color(move || theme().foreground)
                         .into_element()
                 }))
-                .child(secondary_button("Next day", move || {
-                    next.timeline_next_day()
-                }))
+                .child(icon_button(
+                    "Next day",
+                    Icon::ChevronRight,
+                    || true,
+                    move || next.timeline_next_day(),
+                ))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
                         .flex_1()
-                        .min_w(px(200.0))
+                        .min_w(px(170.0))
                         .child(
-                            field(state.timeline_jump_date, false)
-                                .label("Jump to date")
-                                .placeholder("YYYY-MM-DD"),
+                            view().flex_1().min_w(px(0.0)).child(
+                                field(state.timeline_jump_date, false)
+                                    .label("Jump to date")
+                                    .placeholder("YYYY-MM-DD"),
+                            ),
                         )
                         .child(secondary_button("Go to date", move || {
                             jump_state.jump_timeline_date()

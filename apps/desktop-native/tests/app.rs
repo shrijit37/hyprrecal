@@ -1322,6 +1322,79 @@ fn mock_failing_llm_server() -> String {
     format!("http://{addr}/v1/chat/completions")
 }
 
+/// A minimal chat endpoint that signals when a request arrives and waits
+/// for release before answering, so a test can act while a turn is in flight.
+fn mock_blocking_llm_server() -> (
+    String,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = 0usize;
+            loop {
+                let Ok(n) = stream.read(&mut buf) else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            if header_end == 0 {
+                continue;
+            }
+            let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+            let length: usize = head
+                .lines()
+                .find_map(|line| {
+                    line.to_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse().ok())
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + length {
+                let Ok(n) = stream.read(&mut buf) else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let _ = seen_tx.send(());
+            let _ = release_rx.recv();
+            let body = serde_json::json!({
+                "choices": [{ "message": { "role": "assistant", "content": "Delayed answer." } }]
+            })
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (
+        format!("http://{addr}/v1/chat/completions"),
+        seen_rx,
+        release_tx,
+    )
+}
+
 /// The whole tool loop without credentials: mock LLM returns a tool call,
 /// the app runs `read_note` locally, feeds the result back, gets a final
 /// answer and persists the transcript.
@@ -1613,6 +1686,102 @@ fn provider_sections_hold_their_local_model_cards() {
     app.type_text(field, "bge-small-en-v1.5-q").unwrap();
     app.wait_for(r"text:/Local model 'bge-small-en-v1\.5-q' outputs 384-dimension vectors/")
         .unwrap();
+}
+
+#[test]
+fn provider_dropdowns_switch_builtin_and_custom_fields() {
+    let (mut app, _guard) = start("provider-fields");
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Settings").unwrap();
+    app.wait_for("Capture settings").unwrap();
+    app.press("Models & runtime").unwrap();
+    app.wait_for("label:OCR provider").unwrap();
+    assert!(!screen_blob(&app).contains("OCR endpoint"));
+
+    app.press("label:OCR provider").unwrap();
+    app.wait_for("Custom URL").unwrap();
+    app.press("Custom URL").unwrap();
+    app.wait_for("OCR endpoint").unwrap();
+    assert_eq!(
+        app.screen()
+            .input_text("label:OCR API key env var")
+            .unwrap(),
+        Some("HYPRRECAL_OCR_API_KEY")
+    );
+
+    app.press("label:Embedding provider").unwrap();
+    app.type_text("label:Search Embedding provider", "OpenAI")
+        .unwrap();
+    app.wait_for("role:option[OpenAI]").unwrap();
+    app.press("role:option[OpenAI]").unwrap();
+    app.wait_for(r"text:/1536 dimensions/").unwrap();
+    let blob = screen_blob(&app);
+    assert!(!blob.contains("Embedding endpoint"), "{blob}");
+    assert!(blob.contains("text-embedding-3-small"), "{blob}");
+    assert!(blob.contains("1536 dimensions"), "{blob}");
+    assert_eq!(
+        app.screen()
+            .input_text("label:Embedding API key env var")
+            .unwrap(),
+        Some("OPENAI_API_KEY")
+    );
+
+    // The LLM defaults to the custom URL provider, so its endpoint field is
+    // visible; built-in LLM ids are offered in the same dropdown.
+    app.wait_for("LLM endpoint").unwrap();
+    app.press("label:LLM provider").unwrap();
+    app.type_text("label:Search LLM provider", "OpenRouter")
+        .unwrap();
+    app.wait_for("role:option[OpenRouter]").unwrap();
+    app.press("role:option[OpenRouter]").unwrap();
+    app.wait_for(r"text:/openrouter/auto/").unwrap();
+    let blob = screen_blob(&app);
+    assert!(!blob.contains("LLM endpoint"), "{blob}");
+    assert!(blob.contains("openrouter/auto"), "{blob}");
+    assert_eq!(
+        app.screen()
+            .input_text("label:LLM API key env var")
+            .unwrap(),
+        Some("OPENROUTER_API_KEY")
+    );
+}
+
+#[test]
+fn local_model_sections_render_only_the_selected_card() {
+    let (mut app, _guard) = start("model-picker");
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Settings").unwrap();
+    app.wait_for("Capture settings").unwrap();
+    app.press("Models & runtime").unwrap();
+    app.wait_for("Local runtime").unwrap();
+    app.wait_for("PP-OCR English (mobile)").unwrap();
+    app.wait_for("BGE small English v1.5").unwrap();
+    let blob = screen_blob(&app);
+    assert!(
+        !blob.contains("Refresh models"),
+        "model sections use a picker instead of refresh buttons:\n{blob}"
+    );
+    assert!(
+        !blob.contains("Paraphrase multilingual MiniLM"),
+        "unselected embedding cards must not render:\n{blob}"
+    );
+    assert!(
+        !blob.contains("BGE small English v1.5 (quantized)"),
+        "unselected embedding cards must not render:\n{blob}"
+    );
+}
+
+#[test]
+fn llm_settings_live_under_models_and_runtime() {
+    let (mut app, _guard) = start("llm-models-tab");
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Settings").unwrap();
+    app.wait_for("Capture settings").unwrap();
+    app.press("Models & runtime").unwrap();
+    app.wait_for("LLM endpoint").unwrap();
+    app.press("Integrations").unwrap();
+    app.wait_for("Database").unwrap();
+    assert!(!screen_blob(&app).contains("LLM endpoint"));
 }
 
 #[test]
@@ -2546,4 +2715,124 @@ fn timeline_history_controls_change_day_and_validate_jump_date() {
     app.type_text("label:Jump to date", "2026-01-15").unwrap();
     app.press("Go to date").unwrap();
     app.wait_for("text:History day: 2026-01-15").unwrap();
+    app.settle();
+
+    // Next day advances from a future jumped-to date instead of clamping back.
+    app.clear("label:Jump to date").unwrap();
+    app.type_text("label:Jump to date", "2099-01-01").unwrap();
+    app.press("Go to date").unwrap();
+    app.wait_for("text:History day: 2099-01-01").unwrap();
+    app.settle();
+    app.press("Next day").unwrap();
+    app.wait_for("text:History day: 2099-01-02").unwrap();
+}
+
+#[test]
+fn corrupt_chat_sessions_report_an_error_and_are_not_overwritten() {
+    let (_guard, dir) = isolate("chat-sessions-corrupt");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("chat_history.json"),
+        serde_json::json!([{ "role": "user", "content": "legacy question" }]).to_string(),
+    )
+    .unwrap();
+    std::fs::write(data.join("chat_sessions.json"), "{not valid json").unwrap();
+
+    let mut app = Headless::start(EngineConfig::new(Root::of::<App>())).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Copilot").unwrap();
+    app.wait_for("Conversation").unwrap();
+    app.wait_for("text:/Saved conversations could not be loaded/")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(data.join("chat_sessions.json")).unwrap(),
+        "{not valid json"
+    );
+
+    app.press("New chat").unwrap();
+    app.wait_for("text:/Conversation save failed/").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(data.join("chat_sessions.json")).unwrap(),
+        "{not valid json",
+        "a corrupt session store is left untouched for recovery"
+    );
+}
+
+#[test]
+fn in_flight_chat_turn_commits_to_its_originating_session() {
+    let (_guard, dir) = isolate("chat-in-flight");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let sessions = serde_json::json!([
+        {
+            "id": "s1",
+            "title": "First chat",
+            "updatedAt": "2026-01-03T00:00:00Z",
+            "archived": false,
+            "messages": [
+                { "role": "user", "content": "first question" },
+                { "role": "assistant", "content": "first answer" }
+            ]
+        },
+        {
+            "id": "s2",
+            "title": "Second chat",
+            "updatedAt": "2026-01-02T00:00:00Z",
+            "archived": false,
+            "messages": [
+                { "role": "user", "content": "second question" },
+                { "role": "assistant", "content": "second answer" }
+            ]
+        }
+    ]);
+    std::fs::write(data.join("chat_sessions.json"), sessions.to_string()).unwrap();
+    let (endpoint, seen, release) = mock_blocking_llm_server();
+    let mut config = hyprrecal_desktop_native::daemon::config::Config::default();
+    config.llm.endpoint = endpoint;
+    config.llm.api_key_env = String::new();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let mut app = Headless::start(EngineConfig::new(Root::of::<App>())).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Copilot").unwrap();
+    app.wait_for("Conversation").unwrap();
+    app.wait_for("first answer").unwrap();
+    app.type_text("text:Ask about your screen memory", "pending question")
+        .unwrap();
+    app.press("Send").unwrap();
+    seen.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    // Session actions are disabled while the turn is in flight.
+    let _ = app.press("New chat");
+    let _ = app.press("Second chat");
+    let _ = app.press("Clear");
+    release.send(()).unwrap();
+    app.wait_for("Delayed answer.").unwrap();
+
+    for _ in 0..100 {
+        if let Ok(raw) = std::fs::read_to_string(data.join("chat_sessions.json"))
+            && let Ok(sessions) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            let list = sessions.as_array().unwrap();
+            if list.len() == 2 {
+                let first = list.iter().find(|s| s["id"] == "s1").unwrap();
+                let second = list.iter().find(|s| s["id"] == "s2").unwrap();
+                let first_text = first["messages"].to_string();
+                if first_text.contains("Delayed answer.") {
+                    assert!(first_text.contains("pending question"));
+                    assert!(second["messages"].to_string().contains("second answer"));
+                    assert!(!second["messages"].to_string().contains("Delayed answer."));
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("delayed chat answer did not persist in its originating session");
 }

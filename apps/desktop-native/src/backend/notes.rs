@@ -100,10 +100,11 @@ pub fn upsert_note(mut note: Note) -> Result<Note> {
     Ok(note)
 }
 
-/// Apply an optimistic-concurrency update: load, verify the expected version,
-/// apply the provided fields, increment the version, and save while holding
-/// the notes lock so no concurrent GUI/tool edit slips between check and write.
-pub fn update_note(
+/// Apply an optimistic-concurrency update for the chat tool: load, reject an
+/// archived note, verify the expected version, apply the provided fields,
+/// increment the version, and save while holding the notes lock so no
+/// concurrent GUI/tool edit slips between check and write.
+pub fn update_note_for_chat(
     id: &str,
     expected_version: u64,
     title: Option<&str>,
@@ -115,6 +116,9 @@ pub fn update_note(
         .iter()
         .find(|note| note.id == id)
         .with_context(|| format!("no note with id '{id}'"))?;
+    if existing.archived {
+        bail!("note '{id}' is archived");
+    }
     if existing.version != expected_version {
         bail!(
             "note version changed (model saw {expected_version}, current is {})",
@@ -167,13 +171,10 @@ pub fn delete_note(id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// Run `f` with `HYPRRECAL_DATA_DIR` pointing at a fresh temp directory.
     fn with_data_dir<T>(name: &str, f: impl FnOnce() -> T) -> T {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::backend::test_env::lock();
         let dir = std::env::temp_dir().join(format!(
             "hyprrecal-notes-test-{name}-{}",
             std::process::id()
@@ -218,12 +219,12 @@ mod tests {
             let created = upsert_note(new_note("n1")).unwrap();
             assert_eq!(created.version, 1);
 
-            let updated = update_note("n1", 1, Some("v2"), Some("two")).unwrap();
+            let updated = update_note_for_chat("n1", 1, Some("v2"), Some("two")).unwrap();
             assert_eq!(updated.version, 2);
             assert_eq!(updated.title, "v2");
             assert_eq!(updated.content, "two");
 
-            let stale = update_note("n1", 1, Some("stale"), None)
+            let stale = update_note_for_chat("n1", 1, Some("stale"), None)
                 .unwrap_err()
                 .to_string();
             assert!(stale.contains("version changed"), "{stale}");
@@ -248,7 +249,7 @@ mod tests {
             assert!(error.contains("invalid notes.json"), "{error}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
 
-            let error = update_note("n1", 1, Some("v2"), None)
+            let error = update_note_for_chat("n1", 1, Some("v2"), None)
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("invalid notes.json"), "{error}");
@@ -281,7 +282,7 @@ mod tests {
             let handles: Vec<_> = (0..4)
                 .map(|i| {
                     std::thread::spawn(move || {
-                        update_note("n1", 1, Some(&format!("edit-{i}")), None)
+                        update_note_for_chat("n1", 1, Some(&format!("edit-{i}")), None)
                     })
                 })
                 .collect();
@@ -289,6 +290,22 @@ mod tests {
             assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
             assert_eq!(results.iter().filter(|r| r.is_err()).count(), 3);
             assert_eq!(load_notes().unwrap()[0].version, 2);
+        });
+    }
+
+    #[test]
+    fn chat_updates_reject_archived_notes() {
+        with_data_dir("chat-archived", || {
+            upsert_note(new_note("n1")).unwrap();
+            set_archived("n1", true).unwrap();
+            let error = update_note_for_chat("n1", 2, Some("changed"), None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("archived"), "{error}");
+            let notes = load_notes().unwrap();
+            assert_eq!(notes[0].title, "v1");
+            assert_eq!(notes[0].version, 2);
+            assert!(notes[0].archived);
         });
     }
 }

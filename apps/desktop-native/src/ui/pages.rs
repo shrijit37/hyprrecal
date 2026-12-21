@@ -6,26 +6,29 @@
 
 use std::collections::BTreeMap;
 
-use nsh_base::{button, theme};
+use nsh_base::{SelectItem, button, theme};
 use nsh_core::prelude::*;
 use serde_json::Value;
 
 use crate::backend::SaveStatus;
 use crate::backend::health::HealthLevel;
 use crate::backend::models::UiModelStatus;
+use crate::backend::providers as backend_providers;
 use crate::backend::{AppState, Page};
-use crate::ui::compact_window;
+use crate::daemon::providers::{self as provider_catalog, Category};
 use crate::ui::components::{
-    TabSpec, Tone, caption, chip, danger_button, danger_button_dyn, draft_field, draft_list_field,
-    draft_number_field, draft_segmented, draft_toggle, empty_state, field, form_field, heading,
-    info_row, json_bool, json_get, json_str, kv_row, meter, muted, panel, primary_button,
-    secondary_button, section_title, stat_tile, status_banner, subtle_panel, table_shell, tabs_bar,
-    tag, tag_dyn, text_field, toggle_row,
+    TabSpec, Tone, caption, chip, danger_button, danger_button_dyn, danger_button_enabled,
+    disclosure, draft_field, draft_list_field, draft_number_field, draft_segmented, draft_toggle,
+    empty_state, field, form_field, heading, info_row, json_bool, json_get, json_set, json_str,
+    kv_row, meter, muted, panel, primary_button, primary_button_enabled, secondary_button,
+    secondary_button_enabled, section_title, select_control, stat_tile, status_banner,
+    subtle_panel, table_shell, tabs_bar, tag, tag_dyn, text_field, toggle_row,
 };
 use crate::ui::events::{
     event_tone, kind as event_kind, kind_label, llm_text, local_time, payload as event_payload,
     project_fields, skipped_reason, summarize_event, summary_text, time as event_time, truncate,
 };
+use crate::ui::two_column_layout;
 
 const KIND_ADAPTER: &[(&str, &str)] = &[("local", "Local"), ("http", "HTTP")];
 
@@ -1998,6 +2001,7 @@ fn filtered_sessions(state: &AppState) -> Vec<crate::backend::chat::ChatSession>
 fn chat_session_row(state: &AppState, session: &crate::backend::chat::ChatSession) -> AnyElement {
     let id = session.id.clone();
     let active = state.active_session_id.get().as_deref() == Some(id.as_str());
+    let busy = state.chat_busy;
     let archived = session.archived;
     let confirming = state.chat_confirm_delete.get().as_deref() == Some(id.as_str());
     let title = if session.title.trim().is_empty() {
@@ -2015,6 +2019,8 @@ fn chat_session_row(state: &AppState, session: &crate::backend::chat::ChatSessio
     let select_id = id.clone();
     let select_button = button()
         .on_press(move || select_state.select_chat_session(&select_id))
+        .disabled(move || busy.get())
+        .disabled_style(|style| style.opacity(0.55))
         .selected(move || active)
         .selected_style(|style| {
             style
@@ -2050,10 +2056,11 @@ fn chat_session_row(state: &AppState, session: &crate::backend::chat::ChatSessio
         );
     let archive_state = state.clone();
     let archive_id = id.clone();
-    let archive_button =
-        secondary_button(if archived { "Unarchive" } else { "Archive" }, move || {
-            archive_state.archive_chat_session(&archive_id)
-        });
+    let archive_button = secondary_button_enabled(
+        if archived { "Unarchive" } else { "Archive" },
+        move || !busy.get(),
+        move || archive_state.archive_chat_session(&archive_id),
+    );
     let delete_slot = state.chat_confirm_delete;
     let delete_id = id;
     let delete_control = if confirming {
@@ -2062,13 +2069,20 @@ fn chat_session_row(state: &AppState, session: &crate::backend::chat::ChatSessio
             .flex_row()
             .gap(px(4.0))
             .flex_wrap()
-            .child(danger_button("Confirm delete", move || {
-                delete_state.delete_chat_session(&delete_id)
-            }))
+            .child(danger_button_enabled(
+                "Confirm delete",
+                move || !busy.get(),
+                move || delete_state.delete_chat_session(&delete_id),
+            ))
             .child(secondary_button("Cancel", move || delete_slot.set(None)))
             .into_element()
     } else {
-        danger_button("Delete", move || delete_slot.set(Some(delete_id.clone()))).into_element()
+        danger_button_enabled(
+            "Delete",
+            move || !busy.get(),
+            move || delete_slot.set(Some(delete_id.clone())),
+        )
+        .into_element()
     };
     subtle_panel(
         view().flex_col().gap(px(6.0)).child(select_button).child(
@@ -2084,7 +2098,7 @@ fn chat_session_row(state: &AppState, session: &crate::backend::chat::ChatSessio
 }
 
 fn chat_sessions_panel(state: AppState) -> AnyElement {
-    let compact = compact_window();
+    let busy = state.chat_busy;
     let new_state = state.clone();
     let show_signal = state.chat_show_archived;
     let rows_state = state.clone();
@@ -2093,18 +2107,14 @@ fn chat_sessions_panel(state: AppState) -> AnyElement {
         view()
             .flex_col()
             .gap(px(8.0))
+            .w_full()
             .min_w(px(0.0))
-            .style_with(move |style| {
-                if compact.get() {
-                    style.w_full()
-                } else {
-                    style.w(px(300.0)).flex_shrink_0()
-                }
-            })
             .child(section_title("Conversations"))
-            .child(primary_button("New chat", move || {
-                new_state.new_chat_session()
-            }))
+            .child(primary_button_enabled(
+                "New chat",
+                move || !busy.get(),
+                move || new_state.new_chat_session(),
+            ))
             .child(text_field(
                 state.chat_session_query,
                 "Search conversations",
@@ -2276,8 +2286,16 @@ fn conversation_panel(state: AppState) -> AnyElement {
                     .gap(px(8.0))
                     .items_center()
                     .flex_wrap()
-                    .child(primary_button("Send", move || send.send_chat()))
-                    .child(secondary_button("Clear", move || clear.clear_chat()))
+                    .child(primary_button_enabled(
+                        "Send",
+                        move || !busy.get(),
+                        move || send.send_chat(),
+                    ))
+                    .child(secondary_button_enabled(
+                        "Clear",
+                        move || !busy.get(),
+                        move || clear.clear_chat(),
+                    ))
                     .child(muted(move || {
                         if busy.get() {
                             "Waiting for the model…".into()
@@ -2291,16 +2309,31 @@ fn conversation_panel(state: AppState) -> AnyElement {
 }
 
 fn chat_tab(state: AppState) -> AnyElement {
-    let compact = compact_window();
-    let sessions = chat_sessions_panel(state.clone());
-    let conversation = conversation_panel(state);
+    let two_column = two_column_layout();
+    let sessions = view()
+        .style_with(move |style| {
+            if two_column.get() {
+                style.w(px(300.0)).flex_shrink_0()
+            } else {
+                style.w_full()
+            }
+        })
+        .child(chat_sessions_panel(state.clone()));
+    let conversation = view()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .w_full()
+        .child(conversation_panel(state));
     view()
+        .flex_1()
+        .min_w(px(0.0))
         .gap(px(12.0))
         .style_with(move |style| {
-            if compact.get() {
-                style.flex_col().items_stretch()
-            } else {
+            if two_column.get() {
                 style.flex_row().items_start()
+            } else {
+                style.flex_col().items_stretch()
             }
         })
         .child(sessions)
@@ -2392,7 +2425,6 @@ fn note_row(state: &AppState, note: &crate::backend::notes::Note) -> AnyElement 
 }
 
 fn notes_list_panel(state: AppState) -> AnyElement {
-    let compact = compact_window();
     let new_state = state.clone();
     let show_signal = state.notes_show_archived;
     let rows_state = state.clone();
@@ -2401,14 +2433,8 @@ fn notes_list_panel(state: AppState) -> AnyElement {
         view()
             .flex_col()
             .gap(px(8.0))
+            .w_full()
             .min_w(px(0.0))
-            .style_with(move |style| {
-                if compact.get() {
-                    style.w_full()
-                } else {
-                    style.w(px(320.0)).flex_shrink_0()
-                }
-            })
             .child(
                 view()
                     .flex_row()
@@ -2626,16 +2652,31 @@ fn notes_editor_panel(state: AppState) -> AnyElement {
 }
 
 fn notes_tab(state: AppState) -> AnyElement {
-    let compact = compact_window();
-    let list = notes_list_panel(state.clone());
-    let editor = notes_editor_panel(state);
+    let two_column = two_column_layout();
+    let list = view()
+        .style_with(move |style| {
+            if two_column.get() {
+                style.w(px(320.0)).flex_shrink_0()
+            } else {
+                style.w_full()
+            }
+        })
+        .child(notes_list_panel(state.clone()));
+    let editor = view()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .w_full()
+        .child(notes_editor_panel(state));
     view()
+        .flex_1()
+        .min_w(px(0.0))
         .gap(px(12.0))
         .style_with(move |style| {
-            if compact.get() {
-                style.flex_col().items_stretch()
-            } else {
+            if two_column.get() {
                 style.flex_row().items_start()
+            } else {
+                style.flex_col().items_stretch()
             }
         })
         .child(list)
@@ -2814,8 +2855,8 @@ fn model_state_label(state: &str) -> &'static str {
 /// The shared ONNX Runtime section. OCR and embedding models live in their
 /// own provider sections.
 fn runtime_section(state: AppState) -> AnyElement {
-    let refresh = state.clone();
     let status = state.save_status;
+    let selected = signal(None::<String>);
     panel(
         view()
             .flex_col()
@@ -2828,79 +2869,153 @@ fn runtime_section(state: AppState) -> AnyElement {
                     .flex_wrap()
                     .gap(px(8.0))
                     .child(section_title("Local runtime"))
-                    .child(secondary_button("Refresh", move || refresh.refresh())),
+                    .child(
+                        view().w(px(260.0)).min_w(px(0.0)).child(model_select(
+                            state.clone(),
+                            "runtime",
+                            "Local runtime model",
+                            move || selected.get(),
+                            move |id| selected.set(Some(id)),
+                        )),
+                    ),
             )
             .child(status_banner(status))
             .child(caption(
                 "ONNX Runtime runs every local OCR and embedding model. Storage is measured from disk. RAM and CPU notes are estimates.",
             ))
-            .child(model_cards_by_kind(&state, "runtime")),
+            .child(selected_model_card(state, "runtime", move || selected.get())),
     )
     .into_element()
 }
 
-/// Local-model cards embedded in a provider section. Shows the catalog
-/// entries for that provider's model kind when the provider is local.
+/// Local-model card embedded in a provider section. A dropdown picks the
+/// model, so one card renders instead of every catalog entry of the kind.
 fn local_models_subsection(
     state: AppState,
     draft: Signal<Value>,
-    provider_path: &'static [&'static str],
     kind: &'static str,
     title: &'static str,
     caption_text: &'static str,
 ) -> AnyElement {
-    dynamic(move || {
-        if json_str(&draft.get(), provider_path) != "local" {
-            return view().into_element();
-        }
-        let refresh = state.clone();
-        let state_for_cards = state.clone();
-        subtle_panel(
-            view()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(section_title(title))
-                        .child(secondary_button("Refresh models", move || {
-                            refresh.refresh()
-                        })),
-                )
-                .child(caption(caption_text))
-                .child(model_cards_by_kind(&state_for_cards, kind)),
-        )
-        .into_element()
-    })
-}
-
-/// One card per catalog entry of `kind`, read live from the snapshot.
-fn model_cards_by_kind(state: &AppState, kind: &'static str) -> AnyElement {
-    let card_state = state.clone();
-    dynamic(move || {
-        let models = card_state
-            .snapshot
-            .get()
-            .flatten()
-            .map(|snapshot| snapshot.models)
-            .unwrap_or_default();
-        let matching: Vec<_> = models.into_iter().filter(|m| m.kind == kind).collect();
-        if matching.is_empty() {
-            return empty_state(
-                "No model status",
-                "Start the daemon or refresh to load model status.",
-            )
-            .into_element();
-        }
+    let picker_label = if kind == "ocr" {
+        "OCR model"
+    } else {
+        "Embedding model"
+    };
+    let model_path: &'static [&'static str] = if kind == "ocr" {
+        &["ocr", "model_id"]
+    } else {
+        &["embeddings", "model_id"]
+    };
+    let default_id = if kind == "ocr" {
+        crate::daemon::models::DEFAULT_OCR_MODEL
+    } else {
+        crate::daemon::models::DEFAULT_EMBEDDING_MODEL
+    };
+    let selected = move || {
+        let id = json_str(&draft.get(), model_path);
+        Some(if id.is_empty() {
+            default_id.to_string()
+        } else {
+            id
+        })
+    };
+    let selected_for_card = selected;
+    subtle_panel(
         view()
             .flex_col()
             .gap(px(8.0))
-            .children(matching.iter().map(|model| model_card(&card_state, model)))
-            .into_element()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(section_title(title))
+                    .child(view().w(px(260.0)).min_w(px(0.0)).child(model_select(
+                        state.clone(),
+                        kind,
+                        picker_label,
+                        selected,
+                        move |id| json_set(draft, model_path, Value::String(id)),
+                    ))),
+            )
+            .child(caption(caption_text))
+            .child(selected_model_card(state, kind, selected_for_card)),
+    )
+    .into_element()
+}
+
+/// Catalog models of `kind` from the current snapshot.
+fn catalog_models(state: &AppState, kind: &'static str) -> Vec<UiModelStatus> {
+    state
+        .snapshot
+        .get()
+        .flatten()
+        .map(|snapshot| snapshot.models)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|model| model.kind == kind)
+        .collect()
+}
+
+/// A model dropdown bound to a selected model id.
+fn model_select(
+    state: AppState,
+    kind: &'static str,
+    label: &'static str,
+    selected: impl Fn() -> Option<String> + Clone + 'static,
+    on_select: impl Fn(String) + 'static,
+) -> AnyElement {
+    let items_state = state.clone();
+    let display_state = state;
+    let display_selected = selected.clone();
+    select_control(
+        label,
+        move || {
+            catalog_models(&items_state, kind)
+                .into_iter()
+                .map(|model| SelectItem::new(model.id, model.name))
+                .collect()
+        },
+        selected,
+        move || {
+            let selected_id = display_selected();
+            let models = catalog_models(&display_state, kind);
+            let chosen = selected_id
+                .as_deref()
+                .and_then(|id| models.iter().find(|model| model.id == id))
+                .or_else(|| models.first());
+            chosen.map(|model| model.name.clone()).unwrap_or_default()
+        },
+        on_select,
+    )
+    .into_element()
+}
+
+/// One card for the selected model of `kind`.
+fn selected_model_card(
+    state: AppState,
+    kind: &'static str,
+    selected: impl Fn() -> Option<String> + 'static,
+) -> AnyElement {
+    let card_state = state;
+    dynamic(move || {
+        let models = catalog_models(&card_state, kind);
+        let selected_id = selected();
+        let chosen = selected_id
+            .as_deref()
+            .and_then(|id| models.iter().find(|model| model.id == id))
+            .or_else(|| models.first());
+        let Some(model) = chosen else {
+            return empty_state(
+                "No model status",
+                "Start the daemon or refresh the snapshot to load model status.",
+            )
+            .into_element();
+        };
+        model_card(&card_state, model)
     })
 }
 
@@ -3076,15 +3191,119 @@ fn model_card(state: &AppState, model: &UiModelStatus) -> AnyElement {
 }
 
 fn ocr_section(draft: Signal<Value>, state: AppState) -> AnyElement {
-    let provider = draft_segmented(
+    let provider = provider_select(
+        state.clone(),
         draft,
+        "ocr",
+        Category::Ocr,
         &["ocr", "provider"],
         "OCR provider",
-        Some(
-            "The local provider runs an on-device PP-OCR model. The HTTP provider sends cropped diffs to a remote endpoint.",
-        ),
-        PROVIDER_OPTIONS,
+        "Local runs an app-managed PP-OCR model on this device. Built-in providers call their own API; Custom URL uses the configured URL.",
     );
+    let state_for_local = state.clone();
+    let local = provider_fields(draft, &["ocr", "provider"], "local", move || {
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(draft_field(
+                draft,
+                &["ocr", "model_id"],
+                "Local OCR model id",
+                Some("Catalog id of the local OCR model. Default: ppocr-en-mobile."),
+                false,
+            ))
+            .child(local_models_subsection(
+                state_for_local.clone(),
+                draft,
+                "ocr",
+                "Local OCR model",
+                "Runs on this device. Storage is measured from disk. RAM, CPU, GPU and quality notes are estimates.",
+            ))
+            .child(optional_fields(
+                "ocr-local-extra",
+                draft_number_field(
+                    draft,
+                    &["ocr", "threads"],
+                    "Local threads",
+                    Some("Intra-op threads for the local ONNX session."),
+                    true,
+                ),
+            ))
+            .into_element()
+    });
+    let remote_state = state;
+    let remote = provider_not_local(draft, &["ocr", "provider"], move || {
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(custom_provider_fields(
+                draft,
+                &["ocr", "provider"],
+                move || {
+                    draft_field(
+                        draft,
+                        &["ocr", "endpoint"],
+                        "OCR endpoint",
+                        Some("Only cropped diff images are sent."),
+                        false,
+                    )
+                    .into_element()
+                },
+            ))
+            .child(field_row(
+                view().child(draft_field(
+                    draft,
+                    &["ocr", "api_key_env"],
+                    "OCR API key env var",
+                    Some("Name of the env var holding the key."),
+                    false,
+                )),
+            ))
+            .child(remote_model_picker(
+                remote_state.clone(),
+                draft,
+                "ocr",
+                Category::Ocr,
+                &["ocr", "model"],
+                &["ocr", "provider"],
+                "OCR model",
+            ))
+            .child(optional_fields(
+                "ocr-http-extra",
+                field_row(
+                    view()
+                        .child(draft_field(
+                            draft,
+                            &["ocr", "model"],
+                            "Model name override",
+                            Some("Optional manual model id; the dropdown lists fetched and suggested models."),
+                            false,
+                        ))
+                        .child(draft_field(
+                            draft,
+                            &["ocr", "language"],
+                            "Language",
+                            Some("e.g. eng"),
+                            false,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["ocr", "timeout_ms"],
+                            "Timeout (ms)",
+                            None,
+                            true,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["ocr", "max_retries"],
+                            "Max retries",
+                            None,
+                            true,
+                        )),
+                ),
+            ))
+            .into_element()
+    });
     panel(
         view()
             .flex_col()
@@ -3097,90 +3316,127 @@ fn ocr_section(draft: Signal<Value>, state: AppState) -> AnyElement {
                 Some("Run OCR on cropped changed regions."),
             ))
             .child(provider)
-            .child(draft_field(
-                draft,
-                &["ocr", "model_id"],
-                "Local OCR model id",
-                Some("Catalog id of the local OCR model. Default: ppocr-en-mobile."),
-                false,
-            ))
-            .child(local_models_subsection(
-                state,
-                draft,
-                &["ocr", "provider"],
-                "ocr",
-                "Local OCR model",
-                "Runs on this device. Storage is measured from disk. RAM, CPU, GPU and quality notes are estimates.",
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .gap(px(10.0))
-                    .flex_wrap()
-                    .child(draft_field(
-                        draft,
-                        &["ocr", "endpoint"],
-                        "OCR endpoint (http provider)",
-                        Some("Only cropped diff images are sent."),
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["ocr", "api_key_env"],
-                        "API key environment variable",
-                        Some("Name of the env var holding the key."),
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["ocr", "model"],
-                        "HTTP model name",
-                        None,
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["ocr", "language"],
-                        "Language",
-                        Some("e.g. eng"),
-                        false,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["ocr", "threads"],
-                        "Local threads",
-                        Some("Intra-op threads for the local ONNX session."),
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["ocr", "timeout_ms"],
-                        "Timeout (ms)",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["ocr", "max_retries"],
-                        "Max retries",
-                        None,
-                        true,
-                    )),
-            ),
+            .child(local)
+            .child(remote),
     )
     .into_element()
 }
 
 fn embeddings_section(draft: Signal<Value>, state: AppState) -> AnyElement {
-    let provider = draft_segmented(
+    let provider = provider_select(
+        state.clone(),
         draft,
+        "embeddings",
+        Category::Embeddings,
         &["embeddings", "provider"],
         "Embedding provider",
-        Some(
-            "The local provider runs an on-device model. The HTTP provider sends text to a remote endpoint.",
-        ),
-        PROVIDER_OPTIONS,
+        "Local runs an app-managed model on this device. Built-in providers call their own API; Custom URL uses the configured URL.",
     );
+    let state_for_local = state.clone();
+    let local = provider_fields(draft, &["embeddings", "provider"], "local", move || {
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(draft_field(
+                draft,
+                &["embeddings", "model_id"],
+                "Local embedding model id",
+                Some("Catalog id of the local embedding model. Default: bge-small-en-v1.5."),
+                false,
+            ))
+            .child(local_models_subsection(
+                state_for_local.clone(),
+                draft,
+                "embeddings",
+                "Local embedding models",
+                "Run on this device. Storage is measured from disk. RAM, CPU, GPU and quality notes are estimates.",
+            ))
+            .child(embedding_model_notice(state_for_local.clone(), draft))
+            .child(optional_fields(
+                "embeddings-local-extra",
+                draft_number_field(
+                    draft,
+                    &["embeddings", "threads"],
+                    "Local threads",
+                    Some("Intra-op threads for the local ONNX session."),
+                    true,
+                ),
+            ))
+            .into_element()
+    });
+    let remote_state = state;
+    let remote = provider_not_local(draft, &["embeddings", "provider"], move || {
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(custom_provider_fields(
+                draft,
+                &["embeddings", "provider"],
+                move || {
+                    draft_field(
+                        draft,
+                        &["embeddings", "endpoint"],
+                        "Embedding endpoint",
+                        None,
+                        false,
+                    )
+                    .into_element()
+                },
+            ))
+            .child(field_row(
+                view().child(draft_field(
+                    draft,
+                    &["embeddings", "api_key_env"],
+                    "Embedding API key env var",
+                    Some("Name of the env var holding the key."),
+                    false,
+                )),
+            ))
+            .child(remote_model_picker(
+                remote_state.clone(),
+                draft,
+                "embeddings",
+                Category::Embeddings,
+                &["embeddings", "model"],
+                &["embeddings", "provider"],
+                "Embedding model",
+            ))
+            .child(optional_fields(
+                "embeddings-http-extra",
+                field_row(
+                    view()
+                        .child(draft_field(
+                            draft,
+                            &["embeddings", "model"],
+                            "Model name override",
+                            Some("Optional manual model id; the dropdown lists fetched and suggested models."),
+                            false,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["embeddings", "dimensions"],
+                            "Dimensions",
+                            Some("0 uses the provider default."),
+                            true,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["embeddings", "timeout_ms"],
+                            "Timeout (ms)",
+                            None,
+                            true,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["embeddings", "max_retries"],
+                            "Max retries",
+                            None,
+                            true,
+                        )),
+                ),
+            ))
+            .into_element()
+    });
     panel(
         view()
             .flex_col()
@@ -3193,84 +3449,386 @@ fn embeddings_section(draft: Signal<Value>, state: AppState) -> AnyElement {
                 Some("Embed OCR text plus structured context."),
             ))
             .child(provider)
-            .child(draft_field(
-                draft,
-                &["embeddings", "model_id"],
-                "Local embedding model id",
-                Some("Catalog id of the local embedding model. Default: bge-small-en-v1.5."),
-                false,
-            ))
-            .child(local_models_subsection(
-                state.clone(),
-                draft,
-                &["embeddings", "provider"],
-                "embeddings",
-                "Local embedding models",
-                "Run on this device. Storage is measured from disk. RAM, CPU, GPU and quality notes are estimates.",
-            ))
-            .child(embedding_model_notice(state, draft))
-            .child(
-                view()
-                    .flex_row()
-                    .gap(px(10.0))
-                    .flex_wrap()
-                    .child(draft_field(
-                        draft,
-                        &["embeddings", "endpoint"],
-                        "Embedding endpoint (http provider)",
-                        None,
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["embeddings", "api_key_env"],
-                        "API key environment variable",
-                        None,
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["embeddings", "model"],
-                        "HTTP model name",
-                        None,
-                        false,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["embeddings", "dimensions"],
-                        "HTTP dimensions",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["embeddings", "threads"],
-                        "Local threads",
-                        Some("Intra-op threads for the local ONNX session."),
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["embeddings", "timeout_ms"],
-                        "Timeout (ms)",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["embeddings", "max_retries"],
-                        "Max retries",
-                        None,
-                        true,
-                    )),
-            ),
+            .child(local)
+            .child(remote),
     )
     .into_element()
 }
 
-/// Provider options shared by the OCR and embedding sections.
-const PROVIDER_OPTIONS: &[(&str, &str)] =
-    &[("local", "Local (on-device)"), ("http", "HTTP endpoint")];
+/// Renders `body` only while the provider at `path` equals `want`.
+fn provider_fields(
+    draft: Signal<Value>,
+    path: &'static [&'static str],
+    want: &'static str,
+    body: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
+    // Depend on the provider value only, so typing in a field does not rebuild
+    // the control and drop focus.
+    let active = computed(move || {
+        let raw = json_str(&draft.get(), path);
+        let provider = if raw.trim().is_empty() {
+            "local".to_string()
+        } else {
+            provider_catalog::normalized_provider(&raw).to_string()
+        };
+        provider == want
+    });
+    dynamic(move || {
+        if !active.get() {
+            return view().into_element();
+        }
+        body()
+    })
+}
+
+/// Renders `body` for every remote (non-local) provider.
+fn provider_not_local(
+    draft: Signal<Value>,
+    path: &'static [&'static str],
+    body: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
+    let active = computed(move || {
+        let raw = json_str(&draft.get(), path);
+        let provider = if raw.trim().is_empty() {
+            "local".to_string()
+        } else {
+            provider_catalog::normalized_provider(&raw).to_string()
+        };
+        provider != "local"
+    });
+    dynamic(move || {
+        if !active.get() {
+            return view().into_element();
+        }
+        body()
+    })
+}
+
+/// Renders `body` only for the custom URL provider.
+fn custom_provider_fields(
+    draft: Signal<Value>,
+    path: &'static [&'static str],
+    body: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
+    let active = computed(move || provider_catalog::is_custom(&json_str(&draft.get(), path)));
+    dynamic(move || {
+        if !active.get() {
+            return view().into_element();
+        }
+        body()
+    })
+}
+
+/// Render one provider/models.dev catalog status row above the runtime panels.
+fn provider_catalog_section(state: AppState) -> AnyElement {
+    let status_state = state.clone();
+    let refresh_state = state;
+    subtle_panel(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .flex_wrap()
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(section_title("Provider catalog"))
+                    .child(dynamic(move || {
+                        let status = status_state.provider_catalog_status.get();
+                        if status.loading {
+                            return muted(|| "Refreshing provider metadata from models.dev…".to_string())
+                                .into_element();
+                        }
+                        if let Some(error) = status.error {
+                            return muted(move || {
+                                format!(
+                                    "models.dev refresh failed: {error}. Using cached or bundled metadata."
+                                )
+                            })
+                            .into_element();
+                        }
+                        muted(|| {
+                            "Provider and model metadata comes from models.dev. Cached refreshes are used before the bundled offline snapshot."
+                                .to_string()
+                        })
+                        .into_element()
+                    })),
+            )
+            .child(secondary_button("Refresh catalog", move || {
+                refresh_state.refresh_provider_catalog()
+            })),
+    )
+    .into_element()
+}
+
+/// Resolve the provider id shown in Settings with its section default.
+fn resolved_provider(category: Category, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if category == Category::Llm {
+            provider_catalog::CUSTOM_PROVIDER
+        } else {
+            "local"
+        }
+        .to_string();
+    }
+    provider_catalog::normalized_provider(trimmed).to_string()
+}
+
+/// Provider dropdown shared by OCR, embeddings, and LLM. The catalog options
+/// come from models.dev metadata; selecting a provider applies its default
+/// API-key env var, model, and embedding dimensions.
+fn provider_select(
+    state: AppState,
+    draft: Signal<Value>,
+    section: &'static str,
+    category: Category,
+    path: &'static [&'static str],
+    label: &'static str,
+    hint: &'static str,
+) -> impl IntoElement {
+    let items_state = state.clone();
+    let display_state = state.clone();
+    let change_state = state.clone();
+    let current = move || resolved_provider(category, &json_str(&draft.get(), path));
+    let current_display = current;
+    let control = select_control(
+        label,
+        move || {
+            items_state
+                .provider_catalog
+                .get()
+                .options(category)
+                .iter()
+                .map(|option| SelectItem::new(option.id.clone(), option.label.clone()))
+                .collect()
+        },
+        move || Some(current()),
+        move || {
+            let selected = current_display();
+            display_state
+                .provider_catalog
+                .get()
+                .options(category)
+                .iter()
+                .find(|option| option.id == selected)
+                .map(|option| option.label.clone())
+                .unwrap_or(selected)
+        },
+        move |next| {
+            let provider = provider_catalog::normalized_provider(&next).to_string();
+            json_set(draft, path, Value::String(provider.clone()));
+            change_state.apply_provider_defaults(section, category, &provider);
+        },
+    );
+    // Load cached or bundled models.dev models once per provider when the
+    // section appears or the provider changes. Fetch models refreshes the
+    // provider shard from models.dev on demand.
+    let effect_state = state;
+    let effect_current = current;
+    effect(move || {
+        let provider = effect_current();
+        if provider == "local" || provider_catalog::is_custom(&provider) {
+            return;
+        }
+        let key = format!("{section}:{provider}");
+        if !effect_state.provider_models.get().contains_key(&key) {
+            effect_state.ensure_provider_models(section);
+        }
+    });
+    form_field(label, Some(hint), control)
+}
+
+/// Remote model dropdown backed by models.dev metadata, with a Fetch models
+/// button, selected-model details, and load/refresh status.
+fn remote_model_picker(
+    state: AppState,
+    draft: Signal<Value>,
+    section: &'static str,
+    category: Category,
+    model_path: &'static [&'static str],
+    provider_path: &'static [&'static str],
+    label: &'static str,
+) -> impl IntoElement {
+    let items_state = state.clone();
+    let display_state = state.clone();
+    let status_state = state.clone();
+    let meta_state = state.clone();
+    let change_state = state.clone();
+    let visible_state = state;
+    let items = move || {
+        let value = draft.get();
+        let provider = resolved_provider(category, &json_str(&value, provider_path));
+        let current = json_str(&value, model_path);
+        let models = items_state
+            .provider_models
+            .get()
+            .get(&format!("{section}:{provider}"))
+            .filter(|entry| entry.provider == provider)
+            .map(|entry| entry.models.clone())
+            .unwrap_or_default();
+        backend_providers::merge_models(models, &current)
+            .into_iter()
+            .map(|model| SelectItem::new(model.id, model.label))
+            .collect()
+    };
+    let value = move || {
+        let current = json_str(&draft.get(), model_path);
+        (!current.trim().is_empty()).then_some(current)
+    };
+    let display = move || {
+        let value = draft.get();
+        let provider = resolved_provider(category, &json_str(&value, provider_path));
+        let current = json_str(&value, model_path);
+        if current.trim().is_empty() {
+            return "Choose model".to_string();
+        }
+        let models = display_state
+            .provider_models
+            .get()
+            .get(&format!("{section}:{provider}"))
+            .filter(|entry| entry.provider == provider)
+            .map(|entry| entry.models.clone())
+            .unwrap_or_default();
+        backend_providers::merge_models(models, &current)
+            .into_iter()
+            .find(|model| model.id == current)
+            .map(|model| model.label)
+            .unwrap_or(current)
+    };
+    let control = select_control(label, items, value, display, move |next| {
+        json_set(draft, model_path, Value::String(next.clone()));
+        if category == Category::Embeddings {
+            let value = draft.get();
+            let provider = resolved_provider(category, &json_str(&value, provider_path));
+            let map = change_state.provider_models.get();
+            let output = map
+                .get(&format!("{section}:{provider}"))
+                .filter(|entry| entry.provider == provider)
+                .and_then(|entry| entry.models.iter().find(|model| model.id == next))
+                .and_then(|model| model.output);
+            if let Some(output) = output {
+                json_set(
+                    draft,
+                    &["embeddings", "dimensions"],
+                    Value::Number(output.into()),
+                );
+            }
+        }
+    });
+    let metadata = dynamic(move || {
+        let value = draft.get();
+        let provider = resolved_provider(category, &json_str(&value, provider_path));
+        let current = json_str(&value, model_path);
+        if current.trim().is_empty() {
+            return view().into_element();
+        }
+        let models = meta_state
+            .provider_models
+            .get()
+            .get(&format!("{section}:{provider}"))
+            .filter(|entry| entry.provider == provider)
+            .map(|entry| entry.models.clone())
+            .unwrap_or_default();
+        let Some(model) = backend_providers::merge_models(models, &current)
+            .into_iter()
+            .find(|model| model.id == current)
+        else {
+            return view().into_element();
+        };
+        let mut parts = vec![model.id.clone()];
+        if let Some(context) = model.context {
+            parts.push(format!("{context} context"));
+        }
+        if let Some(output) = model.output {
+            if category == Category::Embeddings {
+                parts.push(format!("{output} dimensions"));
+            } else {
+                parts.push(format!("{output} max output"));
+            }
+        }
+        if model.vision {
+            parts.push("vision".into());
+        }
+        if model.tools {
+            parts.push("tools".into());
+        }
+        if let Some(status) = model.status {
+            parts.push(status);
+        }
+        let summary = parts.join(" · ");
+        muted(move || summary.clone()).into_element()
+    });
+    let status = dynamic(move || {
+        let value = status_state.config_draft.get();
+        let provider = resolved_provider(category, &json_str(&value, provider_path));
+        let map = status_state.provider_models.get();
+        let Some(entry) = map
+            .get(&format!("{section}:{provider}"))
+            .filter(|entry| entry.provider == provider)
+        else {
+            return view().into_element();
+        };
+        if entry.loading {
+            return muted(|| "Loading models…".to_string()).into_element();
+        }
+        if let Some(error) = entry.error.clone() {
+            return muted(move || format!("Model list error: {error}")).into_element();
+        }
+        let count = entry.models.len();
+        if count > 0 {
+            return muted(move || format!("{count} models from models.dev")).into_element();
+        }
+        view().into_element()
+    });
+    let fetch_button = dynamic(move || {
+        let value = draft.get();
+        let provider = resolved_provider(category, &json_str(&value, provider_path));
+        if provider == "local" || provider_catalog::is_custom(&provider) {
+            return view().into_element();
+        }
+        let fetch_state = visible_state.clone();
+        secondary_button("Fetch models", move || {
+            fetch_state.fetch_provider_models(section)
+        })
+        .into_element()
+    });
+    view()
+        .flex_col()
+        .gap(px(4.0))
+        .child(form_field(
+            label,
+            None,
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(view().flex_1().min_w(px(180.0)).child(control))
+                .child(fetch_button),
+        ))
+        .child(metadata)
+        .child(status)
+}
+
+/// Wrapping row for form fields.
+fn field_row(children: impl IntoElement) -> impl IntoElement {
+    view().flex_row().gap(px(10.0)).flex_wrap().child(children)
+}
+
+/// Optional provider fields, collapsed by default so setup stays short.
+fn optional_fields(id: &'static str, body: impl IntoElement + 'static) -> impl IntoElement {
+    let open = signal(Vec::<SharedString>::new());
+    disclosure(
+        id,
+        "Additional fields",
+        open,
+        view().flex_col().gap(px(8.0)).pt(px(8.0)).child(body),
+    )
+}
 
 /// Which model id each provider section uses, so its notice names the exact
 /// model the section will run.
@@ -3399,61 +3957,92 @@ fn database_section(draft: Signal<Value>) -> AnyElement {
     ).into_element()
 }
 
-fn llm_section(draft: Signal<Value>) -> AnyElement {
+fn llm_section(draft: Signal<Value>, state: AppState) -> AnyElement {
+    let provider = provider_select(
+        state.clone(),
+        draft,
+        "llm",
+        Category::Llm,
+        &["llm", "provider"],
+        "LLM provider",
+        "Built-in providers call their own API. Custom URL uses an OpenAI-compatible chat completions endpoint.",
+    );
+    let custom = custom_provider_fields(draft, &["llm", "provider"], move || {
+        draft_field(
+            draft,
+            &["llm", "endpoint"],
+            "LLM endpoint",
+            Some("OpenAI-compatible chat completions endpoint."),
+            false,
+        )
+        .into_element()
+    });
     panel(
         view()
             .flex_col()
             .gap(px(8.0))
             .child(section_title("LLM"))
-            .child(
-                view()
-                    .flex_row()
-                    .gap(px(10.0))
-                    .flex_wrap()
-                    .child(draft_field(
-                        draft,
-                        &["llm", "endpoint"],
-                        "LLM endpoint",
-                        Some("OpenAI-compatible chat completions endpoint."),
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["llm", "api_key_env"],
-                        "API key environment variable",
-                        None,
-                        false,
-                    ))
-                    .child(draft_field(draft, &["llm", "model"], "Model", None, false))
-                    .child(draft_number_field(
-                        draft,
-                        &["llm", "timeout_ms"],
-                        "Timeout (ms)",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["llm", "max_retries"],
-                        "Max retries",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["llm", "max_tokens"],
-                        "Max tokens",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["llm", "temperature"],
-                        "Temperature",
-                        None,
-                        false,
-                    )),
-            ),
+            .child(provider)
+            .child(custom)
+            .child(field_row(
+                view().child(draft_field(
+                    draft,
+                    &["llm", "api_key_env"],
+                    "LLM API key env var",
+                    Some("Name of the env var holding the key."),
+                    false,
+                )),
+            ))
+            .child(remote_model_picker(
+                state,
+                draft,
+                "llm",
+                Category::Llm,
+                &["llm", "model"],
+                &["llm", "provider"],
+                "LLM model",
+            ))
+            .child(optional_fields(
+                "llm-http-extra",
+                field_row(
+                    view()
+                        .child(draft_field(
+                            draft,
+                            &["llm", "model"],
+                            "Model name override",
+                            Some("Optional manual model id; the dropdown lists fetched and suggested models."),
+                            false,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["llm", "timeout_ms"],
+                            "Timeout (ms)",
+                            None,
+                            true,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["llm", "max_retries"],
+                            "Max retries",
+                            None,
+                            true,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["llm", "max_tokens"],
+                            "Max tokens",
+                            None,
+                            true,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["llm", "temperature"],
+                            "Temperature",
+                            None,
+                            false,
+                        )),
+                ),
+            )),
     )
     .into_element()
 }
@@ -4091,10 +4680,12 @@ pub fn settings(state: AppState) -> impl IntoElement {
                 "models" => view()
                     .flex_col()
                     .gap(px(12.0))
+                    .child(provider_catalog_section(content_state.clone()))
                     .child(runtime_section(content_state.clone()))
                     .child(ocr_section(draft, content_state.clone()))
                     .child(embeddings_section(draft, content_state.clone()))
                     .child(vector_section(draft))
+                    .child(llm_section(draft, content_state.clone()))
                     .into_element(),
                 "automations" => view()
                     .flex_col()
@@ -4107,7 +4698,6 @@ pub fn settings(state: AppState) -> impl IntoElement {
                     .flex_col()
                     .gap(px(12.0))
                     .child(database_section(draft))
-                    .child(llm_section(draft))
                     .child(chat_config_section(draft))
                     .child(mcp_section(draft))
                     .child(web_search_section(draft))

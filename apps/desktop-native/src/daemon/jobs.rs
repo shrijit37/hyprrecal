@@ -97,8 +97,8 @@ impl JobScheduler {
                         match command {
                             JobCommand::Summarize { minutes, reason } => {
                                 let c = cfg.lock().await.clone();
-                                if c.llm.endpoint.trim().is_empty() {
-                                    warn!(reason, minutes, "custom summary ignored: llm endpoint not configured");
+                                if !crate::daemon::providers::llm_configured(&c.llm) {
+                                    warn!(reason, minutes, "custom summary ignored: llm provider not configured");
                                     continue;
                                 }
                                 info!(reason, minutes, "custom summary triggered");
@@ -222,7 +222,7 @@ fn spawn_summary_job(
             tokio::select! {
                 _ = tokio::time::sleep(SUMMARY_TICK) => {
                     let c = cfg.lock().await.clone();
-                    if c.llm.endpoint.trim().is_empty() { continue; }
+                    if !crate::daemon::providers::llm_configured(&c.llm) { continue; }
                     let now_ms = deps.clock.now_ms();
                     let now = chrono::DateTime::from_timestamp_millis(now_ms)
                         .unwrap_or(chrono::DateTime::UNIX_EPOCH);
@@ -308,7 +308,7 @@ fn spawn_description_job(
                     // Re-read after the sleep; a Settings toggle during a
                     // disabled 60s wake must be honored immediately.
                     let c = cfg.lock().await.clone();
-                    if !c.capture_descriptions.enabled || c.llm.endpoint.is_empty() {
+                    if !c.capture_descriptions.enabled || !crate::daemon::providers::llm_configured(&c.llm) {
                         continue;
                     }
                     if let Err(e) =
@@ -397,7 +397,8 @@ async fn record_job_error(
 fn project_job_active(cfg: &Config) -> bool {
     cfg.project_tracking.enabled
         && (!cfg.project_tracking.predefined_rules.is_empty()
-            || (cfg.project_tracking.ai_enabled && !cfg.llm.endpoint.trim().is_empty()))
+            || (cfg.project_tracking.ai_enabled
+                && crate::daemon::providers::llm_configured(&cfg.llm)))
 }
 
 /// Longest sleep for a disabled job. Keeps config reloads responsive without
@@ -649,7 +650,7 @@ async fn run_project_inference(
         return Ok(());
     }
 
-    if !(cfg.project_tracking.ai_enabled && !cfg.llm.endpoint.trim().is_empty()) {
+    if !(cfg.project_tracking.ai_enabled && crate::daemon::providers::llm_configured(&cfg.llm)) {
         return Ok(());
     }
     let context = insight::project_prompt_context(&events, start_ms, now_ms, |run| {

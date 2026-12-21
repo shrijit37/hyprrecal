@@ -189,20 +189,26 @@ Key settings are in nested `config.json` groups (see `apps/desktop-native/src/da
 - `diff`: `algorithm` (`absdiff` or `xor`), `pixel_threshold`,
   `min_component_pixels`, `region_padding`, `idle_changed_ratio`, and
   `grayscale`.
-- `ocr`, `embeddings`: `enabled` (OCR), `provider` (`local` default or
-  `http`), `model_id`, `model`, `threads`, `endpoint`, `api_key_env`,
-  timeouts, and bounded retries. `model_id` is the catalog id for the local
-  provider. `model` is the remote name for `http`. `threads` is the local
-  thread count (default 2). `validate_local_models` rejects a `local`
-  provider with an unknown `model_id` and `threads` below 1.
+- `ocr`, `embeddings`: `enabled` (OCR), `provider` (`local` default, `http`,
+  `custom`, or a models.dev provider id), `model_id`, `model`, `threads`,
+  `endpoint`, `api_key_env`, timeouts, and bounded retries. `model_id` is the
+  catalog id for the local provider. `model` is the remote model id for
+  remote providers. `threads` is the local thread count (default 2).
+  `validate_local_models` rejects a `local` provider with an unknown
+  `model_id` and `threads` below 1. Built-in provider ids, API-key env vars,
+  default models, and model capabilities come from models.dev metadata. The
+  bundled snapshot works offline; refreshed metadata is cached under
+  `<data_dir>/models_dev/`. `http` and `custom` keep the configured endpoint.
 - `vector_store`: `enabled`, endpoint, API key env, model and collection
   settings, timeouts, and bounded retries.
   `vector_store.adapter` is `local` (default, JSONL under the data directory) or
   `http` (configured endpoint).
 - `database`: PostgreSQL `uri` (or env override, default env var
   `DATABASE_URL`), schema, pool size, and connect timeout.
-- `llm`: endpoint, `api_key_env`, model, timeout, retries, max tokens, and
-  temperature.
+- `llm`: `provider` (`http` default, `custom`, or a models.dev provider id),
+  `endpoint` (custom provider only), `api_key_env`, `model`, timeout, retries,
+  max tokens, and temperature. Built-in LLM providers and default models come
+  from models.dev metadata. Legacy configs without `llm.provider` keep `http`.
 - `project_tracking`: enable flags, thresholds, schedule, and predefined
   project rules.
 - `summaries`: hourly, daily, and weekly enable flags and cron expressions,
@@ -228,8 +234,32 @@ Environment overrides:
 - `DATABASE_URL`: database URI override.
 - API key environment names: `HYPRRECAL_OCR_API_KEY`,
   `HYPRRECAL_EMBEDDING_API_KEY`, `HYPRRECAL_VECTOR_API_KEY`,
-  `HYPRRECAL_LLM_API_KEY`, and `HYPRRECAL_WEB_SEARCH_API_KEY` by default. Each
-  MCP server also has a key environment name.
+  `HYPRRECAL_LLM_API_KEY`, and `HYPRRECAL_WEB_SEARCH_API_KEY` for custom URLs
+  and HTTP adapters. Built-in provider env vars come from models.dev provider
+  metadata (for example `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+  `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`, `COHERE_API_KEY`,
+  `XAI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `FIREWORKS_API_KEY`,
+  `TOGETHER_API_KEY`, and `CEREBRAS_API_KEY`). Each MCP server also has a key
+  environment name.
+
+Provider and model metadata comes from `https://models.dev` (MIT licensed).
+The bundled offline snapshot lives in
+`apps/desktop-native/assets/models_dev_seed.jsonl.gz` with its license in
+`assets/models_dev.LICENSE`. `scripts/update-models-dev.py` regenerates the
+snapshot. `apps/desktop-native/src/daemon/models_dev.rs` loads the snapshot and
+prefers refreshed cache files under `<data_dir>/models_dev/`.
+
+The shared provider registry lives in
+`apps/desktop-native/src/daemon/providers.rs`. It resolves provider choices,
+base URL templates, auth headers, wire formats, request builders, and response
+parsers for OCR, embeddings, and LLM from models.dev metadata. Built-in
+providers use their models.dev base URL and ignore `endpoint`. `http` and its
+alias `custom` use the configured `endpoint`. The registry translates
+OpenAI-compatible chat and embeddings, Anthropic Messages, Gemini
+`generateContent`, Mistral OCR, and custom HTTP contracts to the internal
+OpenAI-shaped chat contract. Config load and save normalize `custom` to `http`
+and fill empty provider ids with `local` for OCR and embeddings or `http` for
+the LLM. `voyage` and `jina` are not in models.dev; use Custom URL for them.
 
 Validate the config at startup. Give clear errors. Never log or export secret
 values.
@@ -277,6 +307,9 @@ Data directory contents:
 - `frames/<run_id>.png`: original screenshots in `curated` and `full_frame`
   modes. Summaries can delete curated originals and write `capture_deleted`
   tombstones.
+- `models_dev/index.json` and `models_dev/providers/<provider_id>.json`:
+  refreshed models.dev provider index and shards cached under the data
+  directory. The app prefers valid cached files over the bundled snapshot.
 - `vectors/<collection>.jsonl`: local vector records when the local adapter is
   enabled.
 - `notes.json`: GUI notes, versioned on save, with an archive flag that hides
@@ -316,19 +349,31 @@ ONNX Runtime dylib and the model files on demand.
   provider paths once. The routing adapters in
   `apps/desktop-native/src/adapters/provider.rs` read `ocr.provider` and
   `embeddings.provider` from the live config on every call. A reload can flip
-  local or http, change `model_id`, or change `threads` without a restart.
+  local, custom, or a built-in provider, change `model_id`, `model`, or
+  `threads` without a restart.
   When a local model is missing, the adapter reports
   itself disabled. The pipeline then treats the run as complete instead of a
   failure on every capture.
 - One ONNX Runtime environment exists per process. OCR sessions and fastembed
   share it through `local_embeddings::ort_environment`.
-- The Settings page shows one card per model. OCR models appear in the OCR
-  section and embedding models appear in the embeddings section when that
-  provider is local. Each section has a local model id field. The shared ONNX
-  Runtime card appears in the Local runtime section. Each card shows measured
-  disk use, estimated RAM, CPU threads, GPU note, and quality note, plus a
-  Download, Cancel, or Delete button. Actions go through `POST /models`. When
-  the daemon is down, the GUI measures the `models/` directory itself.
+- The Settings page shows one card for the selected model in each local
+  section. OCR models appear in the OCR section and embedding models appear in
+  the embeddings section when that provider is local. Each section has a local
+  model dropdown and a local model id field. Remote sections show a
+  models.dev model dropdown with a Fetch models button. The dropdown merges
+  cached or bundled models.dev models with the current model id and shows the
+  selected model's context, output or dimensions, vision, tools, and status
+  metadata. A manual model field stays under Additional fields. Choosing a
+  built-in provider applies its default API-key env var, model, and embedding
+  dimensions from models.dev metadata. The section loads cached or bundled
+  metadata off the UI thread; Fetch models refreshes that provider's shard
+  from `https://models.dev` over HTTPS and keeps cached or bundled models when
+  offline. Models & runtime also has a Provider catalog row with a Refresh
+  catalog button for the models.dev provider index. The shared ONNX Runtime
+  card appears in the Local runtime section. Each card shows measured disk
+  use, estimated RAM, CPU threads, GPU note, and quality note, plus a Download,
+  Cancel, or Delete button. Actions go through `POST /models`. When the daemon
+  is down, the GUI measures the `models/` directory itself.
 - `ocr_result` and `embedding` events record the model id that produced them.
 
 ## PostgreSQL and migrations
@@ -357,6 +402,13 @@ ONNX Runtime dylib and the model files on demand.
   They write `memory_insight` events with confidence, evidence run ids, and
   suggestions. They are advisory only and never change config, projects, notes,
   or capture behavior.
+- Remote OCR, embedding, and LLM calls use the shared provider registry for
+  request building and response parsing. Daemon adapters and GUI chat use the
+  same wire formats. Provider requests read the API key from the env var named
+  by `api_key_env`. Models.dev metadata refreshes fetch only public JSON from
+  `https://models.dev` over HTTPS with a host allowlist, no redirects, and a
+  bounded response size; they never send API keys. Refreshes never save or log
+  key values.
 - Chat uses a bounded number of tool rounds. Local tools are
   `read_note`, `update_note`, `search_captures`, `get_capture`,
   `list_summaries`, `list_projects`, `memory_insights`, `vector_query`, and
@@ -406,9 +458,19 @@ external daemon reloads on SIGUSR2.
   Summary schedule. Privacy, retention, skip rules, allow rules, and skip audit
   live only in Privacy / Data. Settings → Automations shows capture descriptions,
   memory pattern parameters, and links to the Project and Summary owners.
-  Settings keeps its heading, status banner, config note, and Save config,
-  Reload, and Refresh snapshot row above the tabs. The app edits the real
-  `config.json` with validation and secret hiding.
+  Settings → Models & runtime holds the LLM, OCR, embeddings, and vector-store
+  settings. OCR, embeddings, and LLM each have a provider dropdown: local
+  models for OCR and embeddings, models.dev built-in providers, or Custom URL.
+  Built-in providers show their API-key env var and model dropdown. Custom URL
+  adds the endpoint field. Local providers show the local model dropdown and
+  card. Optional fields stay collapsed under Additional fields. A model
+  dropdown lists cached or bundled models.dev models plus the current model id.
+  A Fetch models button refreshes the provider shard from models.dev, and a
+  Refresh catalog button refreshes the provider index; both run off the UI
+  thread and keep cached or bundled metadata when offline. Settings keeps its
+  heading, status banner, config note, and Save config, Reload, and Refresh
+  snapshot row above the tabs. The app edits the real `config.json` with
+  validation and secret hiding.
 - Timeline has a dominant screenshot stage, one expandable activity section,
   and a selectable 24-hour time bar at the bottom. The screenshot stage header
   holds previous/next day controls and a jump-to-date field. A collapsible
@@ -491,8 +553,9 @@ The full guides are authoritative. These rules are the minimum:
   approval dialog.
 - The exposed MCP server is read-only.
 - Memory patterns are heuristics, not trained models.
-- Live integration tests against real PostgreSQL, vector, LLM, search, and MCP
-  endpoints are not in CI. Local test doubles cover parsing and client behavior.
+- Live integration tests against real PostgreSQL, vector, LLM, search, MCP,
+  and models.dev metadata endpoints are not in CI. Local test doubles cover
+  parsing, caching, URL guards, and client behavior.
 
 ## Development conventions
 

@@ -18,6 +18,12 @@ pub(crate) fn compact_window() -> Memo<bool> {
     computed(|| window().width.0 < COMPACT_BREAKPOINT)
 }
 
+/// Side-by-side panels (Copilot Chat and Notes) need enough width for both
+/// a list and a detail pane after the sidebar and page padding are removed.
+pub(crate) fn two_column_layout() -> Memo<bool> {
+    computed(|| window().width.0 >= 940.0)
+}
+
 pub fn app_shell(state: AppState) -> impl IntoElement {
     let compact = compact_window();
     let sidebar = sidebar(state.clone(), compact);

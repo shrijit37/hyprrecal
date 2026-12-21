@@ -16,7 +16,14 @@ use crate::daemon::config::Config;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::VecDeque, io::Read, path::PathBuf, time::Duration};
+use std::{
+    collections::VecDeque,
+    fs,
+    io::Read,
+    path::PathBuf,
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
 
 /// How many model/tool rounds one user message may take.
 pub const MAX_TOOL_ROUNDS: usize = 4;
@@ -220,16 +227,61 @@ fn sessions_path() -> PathBuf {
         .join("chat_sessions.json")
 }
 
-pub fn load_history() -> Vec<ChatMessage> {
-    let path = history_path();
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<VecDeque<ChatMessage>>(&raw).ok())
-        .map(|history| history.into_iter().collect())
-        .unwrap_or_default()
+/// Serializes every read-modify-write of `chat_sessions.json` and
+/// `chat_history.json` in this process.
+static SESSIONS_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_sessions() -> MutexGuard<'static, ()> {
+    SESSIONS_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
 }
 
-pub fn save_history(history: &[ChatMessage]) -> Result<()> {
+fn read_sessions_unlocked() -> Result<Option<Vec<ChatSession>>> {
+    let path = sessions_path();
+    match fs::read_to_string(&path) {
+        Ok(raw) => {
+            let sessions: Vec<ChatSession> = serde_json::from_str(&raw)
+                .with_context(|| format!("invalid chat_sessions.json at {}", path.display()))?;
+            Ok(Some(sessions))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn legacy_history_session_unlocked() -> Result<Option<ChatSession>> {
+    let path = history_path();
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let history: VecDeque<ChatMessage> = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid chat_history.json at {}", path.display()))?;
+    let history: Vec<ChatMessage> = history.into_iter().collect();
+    if history.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ChatSession {
+        id: new_session_id(),
+        title: title_for_messages(&history),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+        archived: false,
+        messages: history,
+    }))
+}
+
+fn write_sessions_unlocked(sessions: &[ChatSession]) -> Result<()> {
+    // Refuse to replace an existing store that cannot be read or parsed. The
+    // file is the only copy of the saved conversations until recovery.
+    let _ = read_sessions_unlocked()?;
+    let path = sessions_path();
+    let serialized = serde_json::to_vec_pretty(sessions)?;
+    private_fs::write_atomic(&path, &serialized)
+}
+
+fn write_history_unlocked(history: &[ChatMessage]) -> Result<()> {
     let path = history_path();
     let start = history.len().saturating_sub(MAX_HISTORY);
     let bounded: VecDeque<&ChatMessage> = history[start..].iter().collect();
@@ -238,32 +290,31 @@ pub fn save_history(history: &[ChatMessage]) -> Result<()> {
 }
 
 /// Load saved conversations. Older installs only have `chat_history.json`:
-/// migrate that transcript into one session on first read.
-pub fn load_sessions() -> Vec<ChatSession> {
-    let path = sessions_path();
-    if let Ok(raw) = std::fs::read_to_string(&path)
-        && let Ok(sessions) = serde_json::from_str::<Vec<ChatSession>>(&raw)
-    {
-        return sessions;
+/// migrate that transcript into one session on first read, but only when
+/// `chat_sessions.json` is genuinely absent. A corrupt store is reported and
+/// left untouched.
+pub fn load_sessions() -> Result<Vec<ChatSession>> {
+    let _guard = lock_sessions();
+    if let Some(sessions) = read_sessions_unlocked()? {
+        return Ok(sessions);
     }
-    let history = load_history();
-    if history.is_empty() {
-        return Vec::new();
-    }
-    let session = ChatSession {
-        id: new_session_id(),
-        title: title_for_messages(&history),
-        updated_at: chrono::Utc::now().to_rfc3339(),
-        archived: false,
-        messages: history,
+    let Some(session) = legacy_history_session_unlocked()? else {
+        return Ok(Vec::new());
     };
-    vec![session]
+    let sessions = vec![session];
+    write_sessions_unlocked(&sessions)?;
+    Ok(sessions)
 }
 
-pub fn save_sessions(sessions: &[ChatSession]) -> Result<()> {
-    let path = sessions_path();
-    let serialized = serde_json::to_vec_pretty(sessions)?;
-    private_fs::write_atomic(&path, &serialized)
+/// Persist the session list and optional legacy active transcript under one
+/// lock. An existing corrupt store is never overwritten.
+pub fn persist_sessions(sessions: &[ChatSession], history: Option<&[ChatMessage]>) -> Result<()> {
+    let _guard = lock_sessions();
+    write_sessions_unlocked(sessions)?;
+    if let Some(history) = history {
+        write_history_unlocked(history)?;
+    }
+    Ok(())
 }
 
 fn config() -> Result<Config> {
@@ -438,8 +489,8 @@ pub fn send(history: &[ChatMessage], context: &str, tools: &[ToolSpec]) -> Resul
     if !cfg.chat.enabled {
         bail!("chat is disabled in config");
     }
-    if cfg.llm.endpoint.trim().is_empty() {
-        bail!("no LLM endpoint configured (llm.endpoint in config.json)");
+    if !crate::daemon::providers::llm_configured(&cfg.llm) {
+        bail!("no LLM provider configured (set llm.provider or llm.endpoint in config.json)");
     }
     let max_context = cfg.chat.max_context_chars.max(1_000);
     let mut context = context.to_string();
@@ -454,23 +505,23 @@ pub fn send(history: &[ChatMessage], context: &str, tools: &[ToolSpec]) -> Resul
     for message in &history[start..] {
         messages.push(message.to_json());
     }
-    let mut payload = json!({
-        "model": cfg.llm.model,
-        "messages": messages,
-        "max_tokens": cfg.llm.max_tokens,
-        "temperature": cfg.llm.temperature,
-    });
-    if !tools.is_empty() {
-        payload["tools"] = Value::Array(tools.iter().map(ToolSpec::to_json).collect());
-    }
-
-    let value = post_json(
-        &cfg.llm.endpoint,
-        &cfg.llm.api_key_env,
-        &payload,
-        cfg.llm.timeout_ms,
-    )
-    .context("calling the LLM endpoint")?;
+    let tool_values: Vec<Value> = tools.iter().map(ToolSpec::to_json).collect();
+    let secrets: &dyn crate::daemon::ports::SecretSource = &crate::adapters::runtime::EnvSecrets;
+    let key = secrets
+        .get(&cfg.llm.api_key_env)
+        .filter(|key| !key.is_empty());
+    let data_dir = crate::adapters::runtime::paths_from_env().data_dir;
+    let spec = crate::daemon::providers::build_llm_request(
+        &cfg.llm,
+        key.as_deref(),
+        messages,
+        tool_values,
+        &data_dir,
+    )?;
+    let wire = spec.wire;
+    let value =
+        post_provider_spec(&spec, cfg.llm.timeout_ms).context("calling the LLM provider")?;
+    let value = crate::daemon::providers::parse_llm_response(wire, value)?;
     let message = value
         .get("choices")
         .and_then(Value::as_array)
@@ -682,13 +733,7 @@ fn update_note(args: &Value) -> Result<String> {
         .context("update_note needs the note version it is editing")?;
     let title = args.get("title").and_then(Value::as_str);
     let content = args.get("content").and_then(Value::as_str);
-    let notes = notes::load_notes()?;
-    if let Some(note) = notes.iter().find(|note| note.id == id)
-        && note.archived
-    {
-        bail!("note '{id}' is archived");
-    }
-    let saved = notes::update_note(id, version, title, content)?;
+    let saved = notes::update_note_for_chat(id, version, title, content)?;
     Ok(serde_json::to_string(&saved)?)
 }
 
@@ -750,6 +795,50 @@ fn vector_query(args: &Value) -> Result<String> {
 /// Hard cap for chat/embedding/vector endpoint responses so a compromised
 /// endpoint cannot exhaust GUI memory.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn post_provider_spec(
+    spec: &crate::daemon::providers::RequestSpec,
+    timeout_ms: u64,
+) -> Result<Value> {
+    if spec.url.trim().is_empty() {
+        bail!("endpoint is not configured");
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(timeout_ms.max(1_000)))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("building HTTP client")?;
+    let body = serde_json::to_vec(spec.body.as_ref().unwrap_or(&Value::Null))?;
+    let mut request = client.post(&spec.url).body(body);
+    for (name, value) in &spec.headers {
+        request = request.header(name, value);
+    }
+    let mut response = request.send().context("sending the request")?;
+    let status = response.status();
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+    {
+        bail!("endpoint response exceeds {MAX_RESPONSE_BYTES} bytes");
+    }
+    let mut bytes = Vec::new();
+    response
+        .by_ref()
+        .take(MAX_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("reading the response")?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        bail!("endpoint response exceeds {MAX_RESPONSE_BYTES} bytes");
+    }
+    let body = String::from_utf8_lossy(&bytes);
+    if !status.is_success() {
+        bail!(
+            "endpoint returned {status}: {}",
+            body.chars().take(300).collect::<String>()
+        );
+    }
+    serde_json::from_str(&body).context("endpoint returned invalid JSON")
+}
 
 fn post_json(endpoint: &str, api_key_env: &str, payload: &Value, timeout_ms: u64) -> Result<Value> {
     if endpoint.trim().is_empty() {
@@ -1046,5 +1135,96 @@ mod tests {
         assert!(
             execute_local_tool("read_note", "not json", &["read_note".to_string()], &[]).is_err()
         );
+    }
+
+    fn with_chat_data_dir<T>(name: &str, f: impl FnOnce(&PathBuf) -> T) -> T {
+        let _guard = crate::backend::test_env::lock();
+        let dir =
+            std::env::temp_dir().join(format!("hyprrecal-chat-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let previous = std::env::var_os("HYPRRECAL_DATA_DIR");
+        // SAFETY: test_env::lock serializes env mutation within this test binary.
+        unsafe { std::env::set_var("HYPRRECAL_DATA_DIR", &dir) };
+        let result = f(&dir);
+        match previous {
+            Some(value) => {
+                // SAFETY: test_env::lock is still held.
+                unsafe { std::env::set_var("HYPRRECAL_DATA_DIR", value) };
+            }
+            None => {
+                // SAFETY: test_env::lock is still held.
+                unsafe { std::env::remove_var("HYPRRECAL_DATA_DIR") };
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn corrupt_session_store_is_reported_and_not_overwritten() {
+        with_chat_data_dir("corrupt", |dir| {
+            fs::write(
+                dir.join("chat_history.json"),
+                serde_json::to_string(&vec![ChatMessage::user("legacy")]).unwrap(),
+            )
+            .unwrap();
+            fs::write(dir.join("chat_sessions.json"), "{not valid json").unwrap();
+
+            let error = load_sessions().unwrap_err().to_string();
+            assert!(error.contains("invalid chat_sessions.json"), "{error}");
+            assert_eq!(
+                fs::read_to_string(dir.join("chat_sessions.json")).unwrap(),
+                "{not valid json"
+            );
+
+            let error = persist_sessions(&[], None).unwrap_err().to_string();
+            assert!(error.contains("invalid chat_sessions.json"), "{error}");
+            assert_eq!(
+                fs::read_to_string(dir.join("chat_sessions.json")).unwrap(),
+                "{not valid json"
+            );
+        });
+    }
+
+    #[test]
+    fn legacy_history_migrates_only_when_sessions_file_is_absent() {
+        with_chat_data_dir("migrate", |dir| {
+            fs::write(
+                dir.join("chat_history.json"),
+                serde_json::to_string(&vec![ChatMessage::user("old question")]).unwrap(),
+            )
+            .unwrap();
+            let sessions = load_sessions().unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].messages[0].content, "old question");
+            let stored: Vec<ChatSession> =
+                serde_json::from_str(&fs::read_to_string(dir.join("chat_sessions.json")).unwrap())
+                    .unwrap();
+            assert_eq!(stored[0].id, sessions[0].id);
+        });
+    }
+
+    #[test]
+    fn persist_writes_sessions_and_legacy_history_together() {
+        with_chat_data_dir("persist", |dir| {
+            let sessions = vec![ChatSession {
+                id: "s1".into(),
+                title: "Latest".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                archived: false,
+                messages: vec![ChatMessage::assistant("answer")],
+            }];
+            let history = vec![ChatMessage::user("question")];
+            persist_sessions(&sessions, Some(&history)).unwrap();
+            let stored: Vec<ChatSession> =
+                serde_json::from_str(&fs::read_to_string(dir.join("chat_sessions.json")).unwrap())
+                    .unwrap();
+            assert_eq!(stored[0].title, "Latest");
+            let saved_history: Vec<ChatMessage> =
+                serde_json::from_str(&fs::read_to_string(dir.join("chat_history.json")).unwrap())
+                    .unwrap();
+            assert_eq!(saved_history[0].content, "question");
+        });
     }
 }

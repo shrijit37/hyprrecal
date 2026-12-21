@@ -243,9 +243,10 @@ impl Default for DiffConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct OcrConfig {
     pub enabled: bool,
-    /// `local` (built-in ONNX models) or `http` (remote endpoint).
+    /// `local` (built-in ONNX models), a built-in provider id, or `http`
+    /// (remote endpoint).
     pub provider: String,
-    /// Local model id from `daemon::models` (ignored for the http provider).
+    /// Local model id from `daemon::models` (ignored for remote providers).
     pub model_id: String,
     /// Intra-op threads for the local ONNX sessions (ignored for http).
     pub threads: usize,
@@ -279,9 +280,10 @@ impl Default for OcrConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct EmbeddingsConfig {
     pub enabled: bool,
-    /// `local` (built-in ONNX models) or `http` (remote endpoint).
+    /// `local` (built-in ONNX models), a built-in provider id, or `http`
+    /// (remote endpoint).
     pub provider: String,
-    /// Local model id from `daemon::models` (ignored for the http provider).
+    /// Local model id from `daemon::models` (ignored for remote providers).
     pub model_id: String,
     /// Intra-op threads for the local ONNX session (ignored for http).
     pub threads: usize,
@@ -391,6 +393,8 @@ impl DatabaseConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmConfig {
+    /// Built-in provider id, or `http` for a custom OpenAI-compatible URL.
+    pub provider: String,
     pub endpoint: String,
     pub api_key_env: String,
     pub model: String,
@@ -403,6 +407,7 @@ pub struct LlmConfig {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
+            provider: "http".to_string(),
             endpoint: String::new(),
             api_key_env: "HYPRRECAL_LLM_API_KEY".to_string(),
             model: "gpt-4o-mini".to_string(),
@@ -737,9 +742,27 @@ impl Config {
         preserve_legacy_providers(&mut value);
         let mut cfg: Self = serde_json::from_value(value)
             .with_context(|| format!("parsing config {}", path.display()))?;
+        cfg.normalize_providers();
         cfg.normalize_local_model_ids();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Canonicalize provider ids: `custom` is an alias for `http`, and empty
+    /// or whitespace ids fall back to the section default.
+    pub(crate) fn normalize_providers(&mut self) {
+        for (provider, fallback) in [
+            (&mut self.ocr.provider, "local"),
+            (&mut self.embeddings.provider, "local"),
+            (&mut self.llm.provider, "http"),
+        ] {
+            let trimmed = provider.trim();
+            *provider = match trimmed {
+                "" => fallback.to_string(),
+                "custom" => "http".to_string(),
+                other => other.to_string(),
+            };
+        }
     }
 
     /// An empty local model id means the catalog default, matching the
@@ -861,6 +884,7 @@ impl Config {
     /// can be pre-configured before its model is downloaded.
     fn validate_local_models(&self) -> Result<()> {
         use crate::daemon::models::ModelKind;
+        use crate::daemon::providers::{Category, is_valid_provider};
         for (section, kind, provider, model_id, threads) in [
             (
                 "ocr",
@@ -877,8 +901,15 @@ impl Config {
                 self.embeddings.threads,
             ),
         ] {
-            if !matches!(provider, "local" | "http") {
-                bail!("{section}.provider must be 'local' or 'http'");
+            let category = if section == "ocr" {
+                Category::Ocr
+            } else {
+                Category::Embeddings
+            };
+            if !is_valid_provider(category, provider) {
+                bail!(
+                    "{section}.provider must be 'local', 'http', 'custom', or a built-in provider id"
+                );
             }
             if provider == "local" && threads == 0 {
                 bail!("{section}.threads must be >= 1");
@@ -896,6 +927,9 @@ impl Config {
                     bail!("{section}.model_id '{model_id}' is not {expected}");
                 }
             }
+        }
+        if !is_valid_provider(Category::Llm, &self.llm.provider) {
+            bail!("llm.provider must be 'http', 'custom', or a built-in provider id");
         }
         Ok(())
     }
@@ -1186,6 +1220,29 @@ mod tests {
         cfg.ocr.model_id.clear();
         cfg.normalize_local_model_ids();
         assert!(cfg.ocr.model_id.is_empty());
+    }
+
+    #[test]
+    fn builtin_provider_ids_validate_and_normalize() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.llm.provider, "http");
+        cfg.llm.provider = "openai".to_string();
+        cfg.ocr.provider = "mistral".to_string();
+        cfg.embeddings.provider = "cohere".to_string();
+        assert!(cfg.validate().is_ok());
+
+        cfg.llm.provider = "not-a-provider".to_string();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("llm.provider"), "{err}");
+
+        cfg.llm.provider = "custom".to_string();
+        cfg.ocr.provider = "custom".to_string();
+        cfg.embeddings.provider = " ".to_string();
+        cfg.normalize_providers();
+        assert_eq!(cfg.llm.provider, "http");
+        assert_eq!(cfg.ocr.provider, "http");
+        assert_eq!(cfg.embeddings.provider, "local");
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

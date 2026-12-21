@@ -8,9 +8,9 @@
 use std::rc::Rc;
 
 use nsh_base::{
-    Input, accordion, accordion_header, accordion_item, accordion_panel, accordion_trigger, button,
-    dialog, input, progress, switch, tab, table, table_body, table_cell, table_head, table_header,
-    table_row, tabs, theme,
+    Input, SelectItem, accordion, accordion_header, accordion_item, accordion_panel,
+    accordion_trigger, button, dialog, input, progress, select, switch, tab, table, table_body,
+    table_cell, table_head, table_header, table_row, tabs, theme,
 };
 use nsh_core::{ScrollbarSetting, element::ImageSrc, geometry::Axis, prelude::*};
 use serde_json::Value;
@@ -509,8 +509,19 @@ pub fn primary_button_enabled(
 }
 
 pub fn secondary_button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    secondary_button_enabled(label, || true, on_press)
+}
+
+/// A secondary button that disables while `enabled` is false.
+pub fn secondary_button_enabled(
+    label: &'static str,
+    enabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
     button()
         .on_press(on_press)
+        .disabled(move || !enabled())
+        .disabled_style(|s| s.opacity(0.45))
         .h(px(32.0))
         .px(px(12.0))
         .items_center()
@@ -531,8 +542,19 @@ pub fn secondary_button(label: &'static str, on_press: impl Fn() + 'static) -> i
 }
 
 pub fn danger_button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    danger_button_enabled(label, || true, on_press)
+}
+
+/// A destructive button that disables while `enabled` is false.
+pub fn danger_button_enabled(
+    label: &'static str,
+    enabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
     button()
         .on_press(on_press)
+        .disabled(move || !enabled())
+        .disabled_style(|s| s.opacity(0.45))
         .h(px(32.0))
         .px(px(12.0))
         .items_center()
@@ -946,6 +968,7 @@ pub fn compact_nav_button(
         .selected(selected.clone())
         .selected_style(|s| s.bg(move || theme().sidebar_accent))
         .flex_shrink_0()
+        .flex_row()
         .px(px(9.0))
         .py(px(6.0))
         .items_center()
@@ -977,9 +1000,11 @@ pub fn nav_button(
         .selected(selected.clone())
         .selected_style(|s| s.bg(move || theme().sidebar_accent))
         .w_full()
+        .flex_row()
+        .items_center()
+        .justify_start()
         .px(px(10.0))
         .py(px(8.0))
-        .items_center()
         .rounded(move || theme().radius)
         .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
         .active(|s| s.opacity(0.8))
@@ -1181,6 +1206,77 @@ pub fn draft_toggle(
     toggle_row(label, hint, checked, move |next| {
         json_set(draft, path, Value::Bool(next));
     })
+}
+
+/// A styled dropdown select bound to a string value: the app draws the
+/// trigger and rows, while focus, typeahead, search, and screen readers come
+/// from the native `Select`.
+pub fn select_control(
+    accessibility_label: &'static str,
+    items: impl Fn() -> Vec<SelectItem> + 'static,
+    value: impl Fn() -> Option<String> + 'static,
+    display: impl Fn() -> String + 'static,
+    on_change: impl Fn(String) + 'static,
+) -> impl IntoElement {
+    let label: SharedString = accessibility_label.into();
+    let search_label: SharedString = format!("Search {accessibility_label}").into();
+    select()
+        .items(items)
+        .searchable(true)
+        .search_placeholder("Search…")
+        .search_accessibility_label(Some(search_label))
+        .value(move || value().map(SharedString::from))
+        .accessibility_label(Some(label))
+        .trigger(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .min_w(px(180.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(move || theme().radius)
+                .border(px(1.0))
+                .border_color(move || theme().input)
+                .bg(move || theme().background)
+                .hover(|s| s.bg(move || theme().muted.opacity(0.4)))
+                .focus_visible(|s| {
+                    s.outline(px(2.0))
+                        .outline_color(move || theme().ring)
+                        .outline_offset(px(1.0))
+                })
+                .child(
+                    text(display)
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground)
+                        .flex_1()
+                        .min_w(px(0.0)),
+                )
+                .child(icon(Icon::ChevronDown)),
+        )
+        .popup_style(|s| {
+            s.p(px(4.0))
+                .rounded(move || theme().radius)
+                .border(px(1.0))
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+        })
+        .list_style(|s| s.max_h(px(260.0)))
+        .item_style(|s| {
+            s.px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .text_size(px(12.0))
+                .text_color(move || theme().foreground)
+        })
+        .item_class("focus:bg-muted selected:bg-muted")
+        .on_change(move |next: &Option<SharedString>| {
+            if let Some(next) = next {
+                on_change(next.to_string());
+            }
+        })
 }
 
 /// A segmented option picker bound to a string config path.

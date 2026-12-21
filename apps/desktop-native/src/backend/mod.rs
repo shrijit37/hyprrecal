@@ -5,6 +5,7 @@ pub mod health;
 pub mod models;
 pub mod notes;
 mod private_fs;
+pub mod providers;
 pub mod snapshot;
 pub mod timeline;
 
@@ -68,6 +69,22 @@ impl SaveStatus {
             ok: false,
             message: message.into(),
         }
+    }
+}
+
+/// Serializes chat store persistence from the engine task so snapshots are
+/// captured in write order and an older action cannot overwrite a newer one.
+static CHAT_STORE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub(crate) mod test_env {
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serialize tests that mutate the process-global data directory.
+    pub(crate) fn lock() -> MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
@@ -146,9 +163,41 @@ pub struct AppState {
     pub timeline_ocr_query: Signal<String>,
     pub timeline_list_limit: Signal<usize>,
     pub daemon_autostarted: Signal<bool>,
+    /// Provider choices per Settings section, loaded from models.dev metadata.
+    pub provider_catalog: Signal<providers::ProviderCatalog>,
+    /// Last state of the models.dev provider-catalog refresh.
+    pub provider_catalog_status: Signal<providers::CatalogStatus>,
+    /// Models and defaults per provider section keyed by `"<section>:<provider>"`.
+    pub provider_models: Signal<std::collections::BTreeMap<String, providers::SectionModels>>,
     /// The app root's owner: long-lived tasks are spawned under it so a page
     /// re-render never cancels them.
     root: Owner,
+}
+
+fn set_draft_value(draft: Signal<Value>, path: &[&str], next: Value) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut root = draft.get();
+    if !root.is_object() {
+        root = Value::Object(Default::default());
+    }
+    let mut cursor = &mut root;
+    for key in parents {
+        let Some(object) = cursor.as_object_mut() else {
+            return;
+        };
+        cursor = object
+            .entry((*key).to_string())
+            .or_insert_with(|| Value::Object(Default::default()));
+        if !cursor.is_object() {
+            *cursor = Value::Object(Default::default());
+        }
+    }
+    if let Some(object) = cursor.as_object_mut() {
+        object.insert((*last).to_string(), next);
+    }
+    draft.set(root);
 }
 
 impl AppState {
@@ -338,9 +387,13 @@ impl AppState {
             timeline_ocr_query: signal(String::new()),
             timeline_list_limit: signal(10_usize),
             daemon_autostarted: signal(false),
+            provider_catalog: signal(providers::ProviderCatalog::default()),
+            provider_catalog_status: signal(providers::CatalogStatus::default()),
+            provider_models: signal(std::collections::BTreeMap::new()),
             root: Owner::current(),
         };
         state.load_config();
+        state.load_provider_catalog();
         state.load_chat_history();
         state.start_polling();
         state.maybe_autostart_daemon();
@@ -349,6 +402,254 @@ impl AppState {
 
     pub fn refresh(&self) {
         self.refresh_tick.update(|n| *n += 1);
+    }
+
+    /// Load the provider catalog from cached models.dev metadata or the
+    /// bundled snapshot off the UI thread.
+    pub fn load_provider_catalog(&self) {
+        let catalog = self.provider_catalog;
+        let status = self.provider_catalog_status;
+        self.spawn_app(async move {
+            let result = blocking(|| {
+                let data_dir = crate::adapters::runtime::paths_from_env().data_dir;
+                providers::load_catalog(&data_dir)
+            })
+            .await;
+            match result {
+                Ok(catalog_value) => {
+                    catalog.set(catalog_value);
+                    status.update(|state| {
+                        state.loading = false;
+                        state.error = None;
+                    });
+                }
+                Err(error) => {
+                    status.update(|state| {
+                        state.loading = false;
+                        state.error = Some(format!("provider catalog task: {error}"));
+                    });
+                }
+            }
+        });
+    }
+
+    /// Refresh the models.dev provider index over HTTPS, keeping the previous
+    /// catalog on failure.
+    pub fn refresh_provider_catalog(&self) {
+        self.provider_catalog_status.update(|state| {
+            state.loading = true;
+            state.error = None;
+        });
+        let catalog = self.provider_catalog;
+        let status = self.provider_catalog_status;
+        self.spawn_app(async move {
+            let result = blocking(|| {
+                let data_dir = crate::adapters::runtime::paths_from_env().data_dir;
+                providers::refresh_catalog(&data_dir).map_err(|error| format!("{error:#}"))
+            })
+            .await;
+            status.update(|state| state.loading = false);
+            match result {
+                Ok(Ok(catalog_value)) => {
+                    catalog.set(catalog_value);
+                    status.update(|state| state.error = None);
+                }
+                Ok(Err(error)) => status.update(|state| state.error = Some(error)),
+                Err(error) => status.update(|state| {
+                    state.error = Some(format!("provider catalog task: {error}"));
+                }),
+            }
+        });
+    }
+
+    /// Load cached or bundled models.dev models for the section's current
+    /// built-in provider without making a network request.
+    pub fn ensure_provider_models(&self, section: &'static str) {
+        let draft = self.config_draft.get();
+        let Some(category) = crate::daemon::providers::Category::from_key(section) else {
+            return;
+        };
+        let Some(section_value) = draft.get(section) else {
+            return;
+        };
+        let provider = providers::draft_provider(category, section_value);
+        if provider == "local" || crate::daemon::providers::is_custom(&provider) {
+            return;
+        }
+        let key = format!("{section}:{provider}");
+        if self
+            .provider_models
+            .get()
+            .get(&key)
+            .is_some_and(|entry| entry.provider == provider)
+        {
+            return;
+        }
+        let store = self.provider_models;
+        store.update(|map| {
+            map.insert(
+                key.clone(),
+                providers::SectionModels {
+                    provider: provider.clone(),
+                    loading: true,
+                    ..providers::SectionModels::default()
+                },
+            );
+        });
+        self.spawn_app(async move {
+            let provider_task = provider.clone();
+            let result = blocking(move || {
+                let data_dir = crate::adapters::runtime::paths_from_env().data_dir;
+                providers::load_models(category, &provider_task, &data_dir)
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .await;
+            store.update(|map| {
+                let entry = map.entry(key).or_default();
+                entry.provider = provider;
+                entry.loading = false;
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        entry.models = snapshot.models;
+                        entry.default_model = snapshot.default_model;
+                        entry.dimensions = snapshot.dimensions;
+                        entry.error = None;
+                    }
+                    Ok(Err(error)) => entry.error = Some(error),
+                    Err(error) => entry.error = Some(format!("model load task: {error}")),
+                }
+            });
+        });
+    }
+
+    /// Apply the selected provider's API-key env var, default model, and
+    /// embedding dimensions after the provider field is updated in the draft.
+    pub fn apply_provider_defaults(
+        &self,
+        section: &'static str,
+        category: crate::daemon::providers::Category,
+        provider: &str,
+    ) {
+        let provider = crate::daemon::providers::normalized_provider(provider).to_string();
+        if provider == "local" {
+            return;
+        }
+        let env = self
+            .provider_catalog
+            .get()
+            .find(category, &provider)
+            .map(|option| option.api_key_env.clone())
+            .filter(|env| !env.is_empty());
+        if let Some(env) = env {
+            set_draft_value(
+                self.config_draft,
+                &[section, "api_key_env"],
+                Value::String(env),
+            );
+        }
+        self.ensure_provider_models(section);
+        let draft = self.config_draft;
+        let provider_task = provider.clone();
+        self.spawn_app(async move {
+            let provider_for_task = provider_task.clone();
+            let result = blocking(move || {
+                let data_dir = crate::adapters::runtime::paths_from_env().data_dir;
+                providers::provider_defaults(category, &provider_for_task, &data_dir)
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .await;
+            let Ok(Ok(defaults)) = result else {
+                return;
+            };
+            let current = draft.get();
+            let still_selected = current.get(section).is_some_and(|section_value| {
+                providers::draft_provider(category, section_value) == provider_task
+            });
+            if !still_selected {
+                return;
+            }
+            if !defaults.api_key_env.is_empty() {
+                set_draft_value(
+                    draft,
+                    &[section, "api_key_env"],
+                    Value::String(defaults.api_key_env),
+                );
+            }
+            if let Some(model) = defaults.model {
+                set_draft_value(draft, &[section, "model"], Value::String(model));
+            }
+            if category == crate::daemon::providers::Category::Embeddings
+                && let Some(dimensions) = defaults.dimensions
+            {
+                set_draft_value(
+                    draft,
+                    &["embeddings", "dimensions"],
+                    Value::Number((dimensions as u64).into()),
+                );
+            }
+        });
+    }
+
+    /// Refresh the provider's models.dev shard over HTTPS in the background.
+    /// Keeps cached or bundled models visible while loading and after errors.
+    pub fn fetch_provider_models(&self, section: &'static str) {
+        let draft = self.config_draft.get();
+        let Some(category) = crate::daemon::providers::Category::from_key(section) else {
+            return;
+        };
+        let Some(section_value) = draft.get(section) else {
+            return;
+        };
+        let provider = providers::draft_provider(category, section_value);
+        if provider == "local" || crate::daemon::providers::is_custom(&provider) {
+            return;
+        }
+        let key = format!("{section}:{provider}");
+        let store = self.provider_models;
+        store.update(|map| {
+            let entry = map.entry(key.clone()).or_default();
+            entry.provider = provider.clone();
+            entry.loading = true;
+            entry.error = None;
+        });
+        self.spawn_app(async move {
+            let provider_task = provider.clone();
+            let result = blocking(move || {
+                let data_dir = crate::adapters::runtime::paths_from_env().data_dir;
+                match providers::refresh_models(category, &provider_task, &data_dir) {
+                    Ok(snapshot) => Ok(snapshot),
+                    Err(error) => {
+                        let fallback =
+                            providers::load_models(category, &provider_task, &data_dir).ok();
+                        Err(Box::new((format!("{error:#}"), fallback)))
+                    }
+                }
+            })
+            .await;
+            store.update(|map| {
+                let entry = map.entry(key).or_default();
+                entry.provider = provider;
+                entry.loading = false;
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        entry.models = snapshot.models;
+                        entry.default_model = snapshot.default_model;
+                        entry.dimensions = snapshot.dimensions;
+                        entry.error = None;
+                    }
+                    Ok(Err(error)) => {
+                        let (error, fallback) = *error;
+                        if let Some(snapshot) = fallback {
+                            entry.models = snapshot.models;
+                            entry.default_model = snapshot.default_model;
+                            entry.dimensions = snapshot.dimensions;
+                        }
+                        entry.error = Some(error);
+                    }
+                    Err(error) => entry.error = Some(format!("model fetch task: {error}")),
+                }
+            });
+        });
     }
 
     fn start_polling(&self) {
@@ -709,46 +1010,79 @@ impl AppState {
         let sessions_signal = self.chat_sessions;
         let active = self.active_session_id;
         let messages = self.chat_messages;
+        let chat_error = self.chat_error;
         self.spawn_app(async move {
-            if let Ok(sessions) = blocking(chat::load_sessions).await {
-                let chosen = sessions
-                    .iter()
-                    .filter(|session| !session.archived)
-                    .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-                    .or_else(|| {
-                        sessions
-                            .iter()
-                            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-                    })
-                    .cloned();
-                sessions_signal.set(sessions);
-                if let Some(session) = chosen {
-                    active.set(Some(session.id));
-                    messages.set(session.messages);
+            let _guard = CHAT_STORE_LOCK.lock().await;
+            match blocking(chat::load_sessions).await {
+                Ok(Ok(sessions)) => {
+                    let chosen = sessions
+                        .iter()
+                        .filter(|session| !session.archived)
+                        .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+                        .or_else(|| {
+                            sessions
+                                .iter()
+                                .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+                        })
+                        .cloned();
+                    sessions_signal.set(sessions);
+                    if let Some(session) = chosen {
+                        active.set(Some(session.id));
+                        messages.set(session.messages);
+                    }
                 }
+                Ok(Err(error)) => chat_error.set(Some(format!(
+                    "Saved conversations could not be loaded: {error:#}"
+                ))),
+                Err(error) => chat_error.set(Some(format!("Chat load task failed: {error}"))),
             }
         });
     }
 
-    fn ensure_active_chat_session(&self) {
-        if self.active_session_id.get().is_some() {
-            return;
+    /// Persist the chat session store (and optionally the legacy active
+    /// transcript) from the latest UI state. Failures are reported through
+    /// SaveStatus instead of looking persisted.
+    fn persist_chat_session_store(&self, with_history: bool, ok_message: Option<&'static str>) {
+        let this = self.clone();
+        self.spawn_app(async move {
+            let _guard = CHAT_STORE_LOCK.lock().await;
+            let sessions = this.chat_sessions.get();
+            let history = with_history.then(|| this.chat_messages.get());
+            let result =
+                blocking(move || chat::persist_sessions(&sessions, history.as_deref())).await;
+            match result {
+                Ok(Ok(())) => {
+                    if let Some(message) = ok_message {
+                        this.save_status.set(Some(SaveStatus::ok(message)));
+                    }
+                }
+                Ok(Err(error)) => this.save_status.set(Some(SaveStatus::err(format!(
+                    "Conversation save failed: {error:#}"
+                )))),
+                Err(error) => this.save_status.set(Some(SaveStatus::err(format!(
+                    "Conversation save task failed: {error}"
+                )))),
+            }
+        });
+    }
+
+    fn ensure_active_chat_session(&self) -> String {
+        if let Some(id) = self.active_session_id.get() {
+            return id;
         }
         let id = chat::new_session_id();
         let now = chrono::Utc::now().to_rfc3339();
         let session = chat::ChatSession::new(id.clone(), now);
         self.chat_sessions
             .update(|sessions| sessions.insert(0, session));
-        self.active_session_id.set(Some(id));
+        self.active_session_id.set(Some(id.clone()));
         self.chat_message_limit.set(30);
+        id
     }
 
-    /// Save the active transcript into its conversation session and write the
-    /// bounded session list plus the legacy single-transcript file.
-    fn sync_active_chat_session(&self) {
-        let Some(id) = self.active_session_id.get() else {
-            return;
-        };
+    /// Save a completed turn into the session where it started and persist the
+    /// session list plus the legacy active transcript.
+    fn sync_chat_session(&self, id: &str) {
         let messages = self.chat_messages.get();
         let stored_messages = messages.clone();
         let title = chat::title_for_messages(&messages);
@@ -762,14 +1096,13 @@ impl AppState {
                 }
             }
         });
-        let snapshot = self.chat_sessions.get();
-        self.spawn_app(async move {
-            let _ = blocking(move || chat::save_sessions(&snapshot)).await;
-            let _ = blocking(move || chat::save_history(&messages)).await;
-        });
+        self.persist_chat_session_store(true, None);
     }
 
     pub fn new_chat_session(&self) {
+        if self.chat_busy.get() {
+            return;
+        }
         let id = chat::new_session_id();
         let now = chrono::Utc::now().to_rfc3339();
         let session = chat::ChatSession::new(id.clone(), now);
@@ -780,13 +1113,13 @@ impl AppState {
         self.chat_error.set(None);
         self.chat_confirm_delete.set(None);
         self.chat_message_limit.set(30);
-        let snapshot = self.chat_sessions.get();
-        self.spawn_app(async move {
-            let _ = blocking(move || chat::save_sessions(&snapshot)).await;
-        });
+        self.persist_chat_session_store(true, None);
     }
 
     pub fn select_chat_session(&self, id: &str) {
+        if self.chat_busy.get() {
+            return;
+        }
         let session = self
             .chat_sessions
             .get()
@@ -802,6 +1135,9 @@ impl AppState {
     }
 
     pub fn archive_chat_session(&self, id: &str) {
+        if self.chat_busy.get() {
+            return;
+        }
         let mut next_archived = None;
         self.chat_sessions.update(|sessions| {
             if let Some(session) = sessions.iter_mut().find(|session| session.id == id) {
@@ -811,20 +1147,23 @@ impl AppState {
             }
         });
         self.chat_confirm_delete.set(None);
-        if let Some(archived) = next_archived {
-            self.save_status.set(Some(SaveStatus::ok(if archived {
+        let Some(archived) = next_archived else {
+            return;
+        };
+        self.persist_chat_session_store(
+            false,
+            Some(if archived {
                 "Conversation archived."
             } else {
                 "Conversation restored."
-            })));
-        }
-        let snapshot = self.chat_sessions.get();
-        self.spawn_app(async move {
-            let _ = blocking(move || chat::save_sessions(&snapshot)).await;
-        });
+            }),
+        );
     }
 
     pub fn delete_chat_session(&self, id: &str) {
+        if self.chat_busy.get() {
+            return;
+        }
         let removed_active = self.active_session_id.get().as_deref() == Some(id);
         self.chat_sessions
             .update(|sessions| sessions.retain(|session| session.id != id));
@@ -849,14 +1188,7 @@ impl AppState {
             self.chat_message_limit.set(30);
         }
         self.chat_error.set(None);
-        self.save_status
-            .set(Some(SaveStatus::ok("Conversation deleted.")));
-        let snapshot = self.chat_sessions.get();
-        let messages = self.chat_messages.get();
-        self.spawn_app(async move {
-            let _ = blocking(move || chat::save_sessions(&snapshot)).await;
-            let _ = blocking(move || chat::save_history(&messages)).await;
-        });
+        self.persist_chat_session_store(true, Some("Conversation deleted."));
     }
 
     /// Send the draft to the configured LLM with local context, running any
@@ -869,7 +1201,7 @@ impl AppState {
         if draft.trim().is_empty() {
             return;
         }
-        self.ensure_active_chat_session();
+        let session_id = self.ensure_active_chat_session();
         let snapshot = self.snapshot.get().flatten();
         let context = chat::context_from_snapshot(snapshot.as_ref());
         let events = snapshot
@@ -886,6 +1218,7 @@ impl AppState {
         self.chat_busy.set(true);
         self.spawn_app(run_chat_turn(
             self.clone(),
+            session_id,
             draft,
             prior_len,
             context,
@@ -895,6 +1228,9 @@ impl AppState {
 
     /// Clear the active conversation only; other saved sessions stay intact.
     pub fn clear_chat(&self) {
+        if self.chat_busy.get() {
+            return;
+        }
         self.chat_messages.set(Vec::new());
         self.chat_error.set(None);
         let active_id = self.active_session_id.get();
@@ -907,13 +1243,7 @@ impl AppState {
                 }
             });
         }
-        let snapshot = self.chat_sessions.get();
-        self.spawn_app(async move {
-            if active_id.is_some() {
-                let _ = blocking(move || chat::save_sessions(&snapshot)).await;
-            }
-            let _ = blocking(|| chat::save_history(&[])).await;
-        });
+        self.persist_chat_session_store(true, None);
     }
 
     fn set_timeline_day(&self, date: chrono::NaiveDate) {
@@ -935,10 +1265,7 @@ impl AppState {
         let today = chrono::Local::now().date_naive();
         let current = chrono::NaiveDate::parse_from_str(&self.timeline_day.get(), "%Y-%m-%d")
             .unwrap_or(today);
-        if let Some(next) = current
-            .checked_add_days(chrono::Days::new(1))
-            .map(|next| next.min(today))
-        {
+        if let Some(next) = current.checked_add_days(chrono::Days::new(1)) {
             self.set_timeline_day(next);
         }
     }
@@ -1132,6 +1459,7 @@ async fn tool_output(
 
 async fn run_chat_turn(
     this: AppState,
+    session_id: String,
     draft: String,
     prior_len: usize,
     context: String,
@@ -1203,6 +1531,6 @@ async fn run_chat_turn(
             this.chat_input.set(draft);
         }
     }
-    this.sync_active_chat_session();
+    this.sync_chat_session(&session_id);
     this.chat_busy.set(false);
 }
