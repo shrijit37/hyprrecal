@@ -115,16 +115,10 @@ fn timeline_rows(state: &AppState) -> Option<Vec<selection::CaptureListRow>> {
     let ocr_matches: Option<std::collections::HashSet<String>> = if ocr_query.is_empty() {
         None
     } else {
-        Some(
-            crate::daemon::insight::search_capture_events(&snapshot.events, ocr_query, 32)
-                .into_iter()
-                .filter_map(|item| {
-                    item.get("run_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .collect(),
-        )
+        Some(crate::daemon::insight::matching_capture_run_ids(
+            &snapshot.events,
+            ocr_query,
+        ))
     };
     let mut rows = selection::capture_list(&snapshot.events);
     rows.retain(|row| {
