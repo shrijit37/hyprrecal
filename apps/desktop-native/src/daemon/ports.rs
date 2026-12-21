@@ -176,10 +176,9 @@ pub trait ScreenCapture: Send + Sync {
     ) -> Result<crate::daemon::capture::CaptureResult>;
 
     /// Replace the command and timeout after a config reload. The default is
-    /// a no-op so a test adapter needs no configuration.
-    fn reload_config(&self, _cfg: &crate::daemon::config::Config) -> Result<()> {
-        Ok(())
-    }
+    /// a no-op so a test adapter needs no configuration. Reloads are
+    /// infallible so the pipeline never mutates halfway through a reload.
+    fn reload_config(&self, _cfg: &crate::daemon::config::Config) {}
 }
 
 /// The subset of the LLM API the job use cases need.

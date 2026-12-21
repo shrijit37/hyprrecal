@@ -102,12 +102,11 @@ impl ScreenCapture for CommandCapture {
         decode_png(&result.stdout, &program, timestamp)
     }
 
-    fn reload_config(&self, cfg: &Config) -> Result<()> {
+    fn reload_config(&self, cfg: &Config) {
         *self
             .settings
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = settings_from_config(cfg);
-        Ok(())
     }
 }
 

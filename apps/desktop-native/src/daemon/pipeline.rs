@@ -233,10 +233,12 @@ impl Pipeline {
     }
 
     pub async fn update_config(&mut self, cfg: Config) -> Result<()> {
+        // No fallible step may run after the first mutation. Focus reload
+        // compiles the new skip policy before it mutates; every later step is
+        // infallible. The job scheduler waits for its lock instead of failing
+        // a reload halfway.
         self.focus.reload_config(&cfg)?;
-        // No fallible step may run after the first mutation. The job
-        // scheduler waits for its lock instead of failing a reload halfway.
-        self.deps.screenshots.reload_config(&cfg)?;
+        self.deps.screenshots.reload_config(&cfg);
         self.jobs.update_config(cfg.clone()).await;
         if let Some(task) = self.trigger_task.take() {
             task.abort();
