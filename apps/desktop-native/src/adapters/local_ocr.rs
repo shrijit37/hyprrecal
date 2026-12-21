@@ -126,7 +126,7 @@ fn build_sessions(
 
 /// Decode a PNG crop to RGBA pixels using the shared capture decoder.
 fn decode_crop(png: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
-    let capture = crate::daemon::capture::decode_png(png, "local-ocr", String::new())
+    let capture = crate::adapters::capture::decode_png(png, "local-ocr", String::new())
         .context("decoding crop PNG")?;
     Ok((capture.rgba, capture.width, capture.height))
 }

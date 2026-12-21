@@ -52,9 +52,10 @@ struct LiveSnapshot {
 
 pub fn load_snapshot() -> UiSnapshot {
     let paths = crate::adapters::runtime::paths_from_env();
-    let local_config = Config::load(&paths.config_path).ok();
+    let metadata = crate::adapters::metadata::FileModelMetadata::new(paths.data_dir.clone());
+    let local_config = crate::adapters::config_store::load(&paths.config_path, &metadata).ok();
     let config = local_config.unwrap_or_default();
-    let socket = crate::daemon::ipc::socket_path(&config, &paths.data_dir);
+    let socket = crate::adapters::ipc_server::socket_path(&config, &paths.data_dir);
     let limit = MAX_EVENTS;
 
     if socket.exists() {

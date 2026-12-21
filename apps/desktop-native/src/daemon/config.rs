@@ -9,7 +9,6 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -734,20 +733,6 @@ pub(crate) fn preserve_legacy_providers(root: &mut serde_json::Value) {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("reading config {}", path.display()))?;
-        let mut value: serde_json::Value = serde_json::from_str(&raw)
-            .with_context(|| format!("parsing config {}", path.display()))?;
-        preserve_legacy_providers(&mut value);
-        let mut cfg: Self = serde_json::from_value(value)
-            .with_context(|| format!("parsing config {}", path.display()))?;
-        cfg.normalize_providers();
-        cfg.normalize_local_model_ids();
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
     /// Canonicalize provider ids: `custom` is an alias for `http`, and empty
     /// or whitespace ids fall back to the section default.
     pub(crate) fn normalize_providers(&mut self) {
@@ -777,25 +762,6 @@ impl Config {
         }
     }
 
-    pub fn load_or_default(path: &Path) -> Result<Self> {
-        if path.exists() {
-            return Self::load(path);
-        }
-        let cfg = Self::default();
-        cfg.save(path)?;
-        Ok(cfg)
-    }
-
-    pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut json = serde_json::to_string_pretty(self)?;
-        json.push('\n');
-        fs::write(path, json)?;
-        Ok(())
-    }
-
     pub fn json_schema() -> Result<String> {
         // Manual schema would drift; keep a small generated description for the GUI.
         let template = serde_json::json!({
@@ -812,14 +778,23 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.validate_capture_privacy()?;
+        self.validate_with(&crate::daemon::providers::EmbeddedCatalog)
+    }
+
+    /// Validate against an injected metadata catalog. The composition root
+    /// passes the file-backed catalog so refreshed provider shards validate.
+    pub fn validate_with(&self, metadata: &dyn crate::daemon::ports::ModelMetadata) -> Result<()> {
+        self.validate_capture_privacy(metadata)?;
         self.validate_jobs()?;
         self.validate_web_and_mcp()?;
         self.compile_skip_patterns()?;
         Ok(())
     }
 
-    fn validate_capture_privacy(&self) -> Result<()> {
+    fn validate_capture_privacy(
+        &self,
+        metadata: &dyn crate::daemon::ports::ModelMetadata,
+    ) -> Result<()> {
         if self.version != CONFIG_VERSION {
             bail!(
                 "unsupported config version {} (expected {})",
@@ -876,13 +851,16 @@ impl Config {
                 bail!("vector_store.endpoint must use https (http is allowed only for localhost)");
             }
         }
-        self.validate_local_models()
+        self.validate_local_models(metadata)
     }
 
     /// Provider and local-model validation for OCR/embeddings. Only used ids
     /// must exist in the catalog with the section's model kind, so an entry
     /// can be pre-configured before its model is downloaded.
-    fn validate_local_models(&self) -> Result<()> {
+    fn validate_local_models(
+        &self,
+        metadata: &dyn crate::daemon::ports::ModelMetadata,
+    ) -> Result<()> {
         use crate::daemon::models::ModelKind;
         use crate::daemon::providers::{Category, is_valid_provider};
         for (section, kind, provider, model_id, threads) in [
@@ -906,7 +884,7 @@ impl Config {
             } else {
                 Category::Embeddings
             };
-            if !is_valid_provider(category, provider) {
+            if !is_valid_provider(category, provider, metadata) {
                 bail!(
                     "{section}.provider must be 'local', 'http', 'custom', or a built-in provider id"
                 );
@@ -928,7 +906,7 @@ impl Config {
                 }
             }
         }
-        if !is_valid_provider(Category::Llm, &self.llm.provider) {
+        if !is_valid_provider(Category::Llm, &self.llm.provider, metadata) {
             bail!("llm.provider must be 'http', 'custom', or a built-in provider id");
         }
         Ok(())

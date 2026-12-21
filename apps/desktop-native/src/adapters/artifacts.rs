@@ -11,8 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::daemon::artifacts::{
-    crop_timestamp_path, frame_timestamp_path, is_timestamp_sidecar, read_timestamp,
-    write_timestamp,
+    crop_timestamp_path, frame_timestamp_path, is_timestamp_sidecar, parse_timestamp,
 };
 use crate::daemon::ports::ArtifactStore;
 
@@ -58,6 +57,19 @@ async fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .await
         .with_context(|| format!("writing {}", path.display()))?;
     restrict_file(path).await
+}
+
+/// Write the capture-run timestamp sidecar for an artifact.
+pub async fn write_timestamp(path: &Path, timestamp_ms: i64) -> Result<()> {
+    tokio::fs::write(path, timestamp_ms.to_string())
+        .await
+        .with_context(|| format!("writing capture timestamp {}", path.display()))
+}
+
+/// Read and strictly parse an artifact timestamp sidecar.
+pub async fn read_timestamp(path: &Path) -> Option<i64> {
+    let raw = tokio::fs::read_to_string(path).await.ok()?;
+    parse_timestamp(&raw)
 }
 
 /// Epoch-ms modification time fallback for legacy artifacts without sidecar.

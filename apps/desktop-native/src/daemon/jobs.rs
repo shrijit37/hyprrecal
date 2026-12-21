@@ -97,7 +97,7 @@ impl JobScheduler {
                         match command {
                             JobCommand::Summarize { minutes, reason } => {
                                 let c = cfg.lock().await.clone();
-                                if !crate::daemon::providers::llm_configured(&c.llm) {
+                                if !crate::daemon::providers::llm_configured(&c.llm, deps.metadata.as_ref()) {
                                     warn!(reason, minutes, "custom summary ignored: llm provider not configured");
                                     continue;
                                 }
@@ -180,7 +180,7 @@ fn spawn_project_job(
         loop {
             let (active, period) = {
                 let c = cfg.lock().await;
-                let active = project_job_active(&c);
+                let active = project_job_active(&c, deps.metadata.as_ref());
                 (
                     active,
                     Duration::from_secs(c.project_tracking.inference_interval_secs.max(60)),
@@ -190,7 +190,7 @@ fn spawn_project_job(
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {
                     let c = cfg.lock().await.clone();
-                    if !project_job_active(&c) { continue; }
+                    if !project_job_active(&c, deps.metadata.as_ref()) { continue; }
                     if let Err(e) = run_project_inference(&c, &deps, &store, focus.as_ref()).await {
                         warn!(error = %e, "project inference job failed");
                         let _ = store
@@ -222,7 +222,7 @@ fn spawn_summary_job(
             tokio::select! {
                 _ = tokio::time::sleep(SUMMARY_TICK) => {
                     let c = cfg.lock().await.clone();
-                    if !crate::daemon::providers::llm_configured(&c.llm) { continue; }
+                    if !crate::daemon::providers::llm_configured(&c.llm, deps.metadata.as_ref()) { continue; }
                     let now_ms = deps.clock.now_ms();
                     let now = chrono::DateTime::from_timestamp_millis(now_ms)
                         .unwrap_or(chrono::DateTime::UNIX_EPOCH);
@@ -308,7 +308,7 @@ fn spawn_description_job(
                     // Re-read after the sleep; a Settings toggle during a
                     // disabled 60s wake must be honored immediately.
                     let c = cfg.lock().await.clone();
-                    if !c.capture_descriptions.enabled || !crate::daemon::providers::llm_configured(&c.llm) {
+                    if !c.capture_descriptions.enabled || !crate::daemon::providers::llm_configured(&c.llm, deps.metadata.as_ref()) {
                         continue;
                     }
                     if let Err(e) =
@@ -394,11 +394,11 @@ async fn record_job_error(
         .await;
 }
 
-fn project_job_active(cfg: &Config) -> bool {
+fn project_job_active(cfg: &Config, metadata: &dyn crate::daemon::ports::ModelMetadata) -> bool {
     cfg.project_tracking.enabled
         && (!cfg.project_tracking.predefined_rules.is_empty()
             || (cfg.project_tracking.ai_enabled
-                && crate::daemon::providers::llm_configured(&cfg.llm)))
+                && crate::daemon::providers::llm_configured(&cfg.llm, metadata)))
 }
 
 /// Longest sleep for a disabled job. Keeps config reloads responsive without
@@ -609,7 +609,7 @@ fn extract_project_reply(parsed: &Value, raw: &Value) -> Option<(String, f32, St
 /// Whether a window's rules allow its context to reach an LLM. Capture, OCR
 /// and embedding have separate phases, so a rule can skip only the LLM phase;
 /// every prompt path must consult this before including a run.
-fn llm_allowed(focus: &dyn FocusSource, info: &FocusInfo) -> bool {
+fn llm_allowed(focus: &dyn crate::daemon::ports::SkipPolicy, info: &FocusInfo) -> bool {
     !focus.evaluate_phase(info, SkipPhase::Llm).skipped
 }
 
@@ -617,7 +617,7 @@ async fn run_project_inference(
     cfg: &Config,
     deps: &DaemonDeps,
     store: &SharedStore,
-    focus: &dyn FocusSource,
+    focus: &dyn crate::daemon::ports::SkipPolicy,
 ) -> Result<()> {
     let now_ms = deps.clock.now_ms();
     let window_secs = (cfg.project_tracking.inference_interval_secs.max(60) * 3).max(3_600);
@@ -650,7 +650,9 @@ async fn run_project_inference(
         return Ok(());
     }
 
-    if !(cfg.project_tracking.ai_enabled && crate::daemon::providers::llm_configured(&cfg.llm)) {
+    if !(cfg.project_tracking.ai_enabled
+        && crate::daemon::providers::llm_configured(&cfg.llm, deps.metadata.as_ref()))
+    {
         return Ok(());
     }
     let context = insight::project_prompt_context(&events, start_ms, now_ms, |run| {
@@ -742,7 +744,7 @@ async fn apply_summary_curation(
             cfg,
             deps.clock.as_ref(),
             deps.artifacts.as_ref(),
-            store,
+            store.as_ref(),
             curation::CurationRequest {
                 run_id: &decision.run_id,
                 action: decision.action,
@@ -809,7 +811,7 @@ pub async fn run_summary_range(
     cfg: &Config,
     deps: &DaemonDeps,
     store: &SharedStore,
-    focus: &dyn FocusSource,
+    focus: &dyn crate::daemon::ports::SkipPolicy,
     period: &str,
     minutes: u32,
 ) -> Result<()> {
@@ -1093,7 +1095,7 @@ async fn run_capture_descriptions(
     cfg: &Config,
     deps: &DaemonDeps,
     store: &SharedStore,
-    focus: &dyn FocusSource,
+    focus: &dyn crate::daemon::ports::SkipPolicy,
 ) -> Result<()> {
     let events = store.recent_events(TAIL_CAP).await;
     let existing = deps.descriptions.known_run_ids().await?;
@@ -1163,16 +1165,15 @@ async fn run_capture_descriptions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::artifacts::FsArtifacts;
-    use crate::adapters::descriptions::FsDescriptions;
     use crate::adapters::runtime::{FixedClock, MapSecrets};
+    use crate::daemon::test_support::{InMemoryArtifacts, InMemoryDescriptions, InMemoryStore};
 
     /// Fixed 'now' for deterministic candidate windows.
     pub(crate) const NOW_MS: i64 = 1_700_000_000_000;
 
     /// Deterministic dependencies for job tests: fixed clock, temp data dir,
     /// no-op secrets and disabled inference workers.
-    pub(crate) fn test_deps(data_dir: &std::path::Path) -> DaemonDeps {
+    pub(crate) fn test_deps() -> DaemonDeps {
         use crate::daemon::ports::{EmbeddingClient, OcrClient, RunSink, VectorSink};
         use async_trait::async_trait;
 
@@ -1219,6 +1220,15 @@ mod tests {
             }
         }
         #[async_trait]
+        impl crate::daemon::ports::ScreenCapture for DisabledWorkers {
+            async fn capture(
+                &self,
+                _: Option<crate::daemon::capture::CaptureRegion>,
+            ) -> Result<crate::daemon::capture::CaptureResult> {
+                anyhow::bail!("disabled")
+            }
+        }
+        #[async_trait]
         impl RunSink for DisabledWorkers {
             async fn insert_run(&self, _: &Value) -> Result<()> {
                 Ok(())
@@ -1228,8 +1238,12 @@ mod tests {
         DaemonDeps {
             clock: Arc::new(FixedClock(1_700_000_000_000)),
             secrets: Arc::new(MapSecrets::default()),
-            artifacts: Arc::new(FsArtifacts::new(data_dir.to_path_buf())),
-            descriptions: Arc::new(FsDescriptions::new(data_dir)),
+            artifacts: Arc::new(InMemoryArtifacts::new()),
+            descriptions: Arc::new(InMemoryDescriptions::new()),
+            metadata: Arc::new(crate::daemon::providers::EmbeddedCatalog),
+            runs: Arc::new(DisabledWorkers),
+            screenshots: Arc::new(DisabledWorkers),
+            images: Arc::new(crate::daemon::test_support::InMemoryImages),
             workers: crate::daemon::ports::WorkerAdapters {
                 ocr: Arc::new(DisabledWorkers),
                 embeddings: Arc::new(DisabledWorkers),
@@ -1411,11 +1425,13 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl FocusSource for RuleFocusSource {
+    impl crate::daemon::ports::FocusQuery for RuleFocusSource {
         async fn current(&self) -> Result<Option<FocusInfo>> {
             Ok(None)
         }
+    }
 
+    impl crate::daemon::ports::SkipPolicy for RuleFocusSource {
         fn evaluate(&self, focus: &FocusInfo) -> Vec<crate::daemon::focus::SkipDecision> {
             self.policy.evaluate_all(focus, "1970-01-01T00:00:00.000Z")
         }
@@ -1429,6 +1445,10 @@ mod tests {
                 .evaluate(focus, phase, "1970-01-01T00:00:00.000Z")
         }
     }
+
+    impl crate::daemon::ports::WindowContextSource for RuleFocusSource {}
+    impl crate::daemon::ports::FocusTriggers for RuleFocusSource {}
+    impl crate::daemon::ports::FocusConfig for RuleFocusSource {}
 
     fn manifest_event(run_id: &str, at: &str, class: &str) -> Value {
         use crate::daemon::diff::{DiffAlgorithm, DiffStats};
@@ -1557,10 +1577,8 @@ mod tests {
 
     #[tokio::test]
     async fn retention_prunes_through_the_artifact_port() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store: SharedStore =
-            Arc::new(crate::adapters::store::Store::open(&dir.path().join("leveldb")).unwrap());
-        let deps = test_deps(dir.path());
+        let store: SharedStore = Arc::new(InMemoryStore::new());
+        let deps = test_deps();
         let cfg = Config::default();
 
         // Nothing stored: a full sweep is a no-op with clean cutoffs.

@@ -2,16 +2,15 @@
 //! Settings page. Network refreshes run on blocking workers; never call them
 //! from the UI thread. The bundled snapshot is the offline fallback.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde_json::Value;
-use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
 
-use crate::daemon::models_dev::{self, CatalogIndex, ProviderDoc};
-use crate::daemon::providers::{self, Category, ModelOption};
-
-const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+use crate::adapters::metadata::FileModelMetadata;
+use crate::daemon::models_dev::CatalogIndex;
+use crate::daemon::ports::ModelMetadata;
+use crate::daemon::providers::{self, ModelOption};
+pub use crate::daemon::providers::{CUSTOM_PROVIDER, Category, is_custom, normalized_provider};
 
 /// One provider choice shown in the Settings provider dropdown.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -145,7 +144,8 @@ fn category_options(index: &CatalogIndex, category: Category) -> Vec<ProviderOpt
 
 /// Load the provider catalog from cached metadata or the bundled snapshot.
 pub fn load_catalog(data_dir: &Path) -> ProviderCatalog {
-    let index = models_dev::load_index(data_dir);
+    let metadata = FileModelMetadata::new(data_dir.to_path_buf());
+    let index = metadata.load_index();
     catalog_from_index(&index)
 }
 
@@ -153,14 +153,8 @@ pub fn load_catalog(data_dir: &Path) -> ProviderCatalog {
 /// updated catalog. On failure the previous cache or bundled snapshot stays
 /// active.
 pub fn refresh_catalog(data_dir: &Path) -> Result<ProviderCatalog> {
-    let bytes = fetch_bounded(models_dev::INDEX_URL, models_dev::MAX_INDEX_BYTES)?;
-    let index: CatalogIndex =
-        serde_json::from_slice(&bytes).context("models.dev index response was not valid JSON")?;
-    if index.providers.is_empty() {
-        bail!("models.dev index listed no providers");
-    }
-    super::private_fs::write_atomic(&models_dev::index_cache_path(data_dir), &bytes)
-        .context("caching models.dev provider index")?;
+    let metadata = FileModelMetadata::new(data_dir.to_path_buf());
+    let index = metadata.refresh_index()?;
     Ok(catalog_from_index(&index))
 }
 
@@ -205,6 +199,15 @@ pub fn load_models(
     provider_id: &str,
     data_dir: &Path,
 ) -> Result<SectionModels> {
+    let metadata = FileModelMetadata::new(data_dir.to_path_buf());
+    load_models_with(category, provider_id, &metadata)
+}
+
+fn load_models_with(
+    category: Category,
+    provider_id: &str,
+    metadata: &dyn ModelMetadata,
+) -> Result<SectionModels> {
     let provider = providers::normalized_provider(provider_id);
     if provider == "local" {
         bail!("local models use the built-in catalog");
@@ -215,14 +218,14 @@ pub fn load_models(
             ..SectionModels::default()
         });
     }
-    let models = providers::provider_models(category, provider, data_dir)?;
+    let models = providers::provider_models(category, provider, metadata)?;
     if models.is_empty() {
         bail!(
             "models.dev metadata for provider '{provider}' has no supported {} models",
             category.label()
         );
     }
-    let default_model = providers::default_model(category, provider, data_dir);
+    let default_model = providers::default_model(category, provider, metadata);
     let dimensions = embedding_dimensions(category, default_model.as_deref(), &models);
     Ok(SectionModels {
         provider: provider.to_string(),
@@ -248,23 +251,9 @@ pub fn refresh_models(
     if providers::is_custom(provider) {
         return load_models(category, provider, data_dir);
     }
-    if !models_dev::valid_provider_id(provider) {
-        bail!("invalid models.dev provider id '{provider}'");
-    }
-    let url = format!("{}{provider}.json", models_dev::PROVIDER_URL_PREFIX);
-    let bytes = fetch_bounded(&url, models_dev::MAX_PROVIDER_BYTES)?;
-    let doc: ProviderDoc = serde_json::from_slice(&bytes)
-        .context("models.dev provider response was not valid JSON")?;
-    if doc.id != provider {
-        bail!("models.dev provider response id did not match '{provider}'");
-    }
-    if doc.models.is_empty() {
-        bail!("models.dev provider '{provider}' has no models");
-    }
-    super::private_fs::write_atomic(&models_dev::provider_cache_path(data_dir, provider), &bytes)
-        .context("caching models.dev provider metadata")?;
-    models_dev::evict_provider_cache(data_dir, provider);
-    load_models(category, provider, data_dir)
+    let metadata = FileModelMetadata::new(data_dir.to_path_buf());
+    metadata.refresh_provider(provider)?;
+    load_models_with(category, provider, &metadata)
 }
 
 /// Compute API-key env, default model, and embedding dimensions for a provider.
@@ -283,12 +272,13 @@ pub fn provider_defaults(
             ..ProviderDefaults::default()
         });
     }
-    let api_key_env = providers::default_api_key_env(category, provider);
-    let model = providers::default_model(category, provider, data_dir);
+    let metadata = FileModelMetadata::new(data_dir.to_path_buf());
+    let api_key_env = providers::default_api_key_env(category, provider, &metadata);
+    let model = providers::default_model(category, provider, &metadata);
     let dimensions = if category == Category::Embeddings {
         model
             .as_deref()
-            .and_then(|id| providers::model_option(category, provider, id, data_dir))
+            .and_then(|id| providers::model_option(category, provider, id, &metadata))
             .and_then(|option| option.output)
             .and_then(|output| usize::try_from(output).ok())
     } else {
@@ -323,55 +313,6 @@ pub fn merge_models(models: Vec<ModelOption>, current: &str) -> Vec<ModelOption>
         });
     }
     out
-}
-
-fn validate_metadata_url(url: &str) -> Result<reqwest::Url> {
-    let parsed = reqwest::Url::parse(url).context("invalid models.dev metadata URL")?;
-    if parsed.scheme() != "https" {
-        bail!("models.dev metadata URL must use https");
-    }
-    if parsed.host_str() != Some("models.dev") {
-        bail!("models.dev metadata URL must use the models.dev host");
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        bail!("models.dev metadata URL must not contain credentials");
-    }
-    Ok(parsed)
-}
-
-fn fetch_bounded(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
-    let url = validate_metadata_url(url)?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(FETCH_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("building models.dev HTTP client")?;
-    let mut response = client
-        .get(url)
-        .header("Accept", "application/json")
-        .header("User-Agent", "hyprrecal-metadata")
-        .send()
-        .context("requesting models.dev metadata")?;
-    let status = response.status();
-    if response
-        .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
-    {
-        bail!("models.dev response is too large");
-    }
-    let mut bytes = Vec::new();
-    response
-        .by_ref()
-        .take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .context("reading models.dev response")?;
-    if bytes.len() > max_bytes {
-        bail!("models.dev response is too large");
-    }
-    if !status.is_success() {
-        bail!("models.dev returned HTTP {}", status.as_u16());
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -496,7 +437,7 @@ mod tests {
     #[test]
     fn cached_provider_shard_overrides_the_bundled_seed() {
         let data_dir = temp_dir("cached");
-        let path = models_dev::provider_cache_path(&data_dir, "acme");
+        let path = crate::adapters::metadata::provider_cache_path(&data_dir, "acme");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let shard = serde_json::to_string(&json!({
             "id": "acme",
@@ -522,7 +463,7 @@ mod tests {
         }))
         .unwrap();
         std::fs::write(&path, shard).unwrap();
-        models_dev::evict_provider_cache(&data_dir, "acme");
+        FileModelMetadata::new(data_dir.clone()).evict_provider_cache("acme");
         let snapshot = load_models(Category::Llm, "acme", &data_dir).unwrap();
         assert_eq!(snapshot.models.len(), 1);
         assert_eq!(snapshot.models[0].id, "sample");
@@ -530,14 +471,6 @@ mod tests {
         assert!(snapshot.models[0].tools);
         assert_eq!(snapshot.default_model.as_deref(), Some("sample"));
         let _ = std::fs::remove_dir_all(&data_dir);
-    }
-
-    #[test]
-    fn metadata_urls_are_https_models_dev_only() {
-        assert!(validate_metadata_url(models_dev::INDEX_URL).is_ok());
-        assert!(validate_metadata_url("http://models.dev/experimental/v2.0/index.json").is_err());
-        assert!(validate_metadata_url("https://evil.example/index.json").is_err());
-        assert!(validate_metadata_url("https://user:pass@models.dev/index.json").is_err());
     }
 
     #[test]

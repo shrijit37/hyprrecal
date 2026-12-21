@@ -13,14 +13,16 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, Write},
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 
-use crate::adapters::{query, vector};
-use crate::daemon::ports::SecretSource;
-use crate::daemon::{config::Config, insight, records};
+use crate::adapters::{provider_http, query};
+use crate::daemon::copilot;
+use crate::daemon::ports::{ModelMetadata, SecretSource};
+use crate::daemon::{config::Config, records};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -28,8 +30,6 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Bound on the daemon snapshot response.
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
-/// Bound on one outbound HTTP response for vector search.
-const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
 /// Bound on events loaded into one tool call.
 const MAX_EVENTS: usize = 5_000;
 fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
@@ -82,132 +82,29 @@ fn load_events(cfg: &Config, data_dir: &std::path::Path) -> Result<Vec<Value>> {
 
 /// Tool descriptions advertised through `tools/list`.
 pub fn tool_specs() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "search_captures",
-            "description": "Search visible capture records by window title, app, class, process or OCR text. Returns timestamps, context, OCR excerpts and stored screenshot paths when kept.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Words to match" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
-                },
-                "required": ["query"]
-            }
-        }),
-        json!({
-            "name": "get_capture",
-            "description": "Read one capture record by run id, including OCR links, crop paths, window context and the stored original path when it was kept.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "run_id": { "type": "string", "description": "Capture run id" }
-                },
-                "required": ["run_id"]
-            }
-        }),
-        json!({
-            "name": "list_summaries",
-            "description": "List recent work summaries (hourly, daily, weekly or custom), including curation outcomes and activity group counts.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "period": { "type": "string", "description": "Optional period filter, e.g. daily" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
-                }
-            }
-        }),
-        json!({
-            "name": "list_projects",
-            "description": "List recent project inferences with confidence, threshold and evidence.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
-                }
-            }
-        }),
-        json!({
-            "name": "memory_insights",
-            "description": "Read advisory memory patterns such as rabbit holes, context switching and late-night work. Suggestions never modify config or projects.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
-                }
-            }
-        }),
-        json!({
-            "name": "query_vector",
-            "description": "Search the configured vector store with an embedding of the query text.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Search text" },
-                    "top_k": { "type": "integer", "minimum": 1, "maximum": 32 }
-                },
-                "required": ["query"]
-            }
-        }),
-    ]
-}
-
-fn post_json_blocking(
-    secrets: &dyn SecretSource,
-    endpoint: &str,
-    api_key_env: &str,
-    payload: &Value,
-    timeout_ms: u64,
-) -> std::result::Result<Value, String> {
-    if endpoint.trim().is_empty() {
-        return Err("endpoint is not configured".into());
-    }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_millis(timeout_ms.max(1_000)))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("building HTTP client: {e}"))?;
-    let mut request = client.post(endpoint).json(payload);
-    if !api_key_env.is_empty()
-        && let Some(key) = secrets.get(api_key_env).filter(|key| !key.is_empty())
-    {
-        request = request.bearer_auth(key);
-    }
-    let mut response = request.send().map_err(|e| format!("request failed: {e}"))?;
-    let status = response.status();
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_HTTP_BYTES as u64)
-    {
-        return Err("response is too large".into());
-    }
-    let mut bytes = Vec::new();
-    response
-        .by_ref()
-        .take(MAX_HTTP_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("reading response: {e}"))?;
-    if bytes.len() > MAX_HTTP_BYTES {
-        return Err("response is too large".into());
-    }
-    if !status.is_success() {
-        return Err(format!("endpoint returned HTTP {status}"));
-    }
-    serde_json::from_slice(&bytes).map_err(|e| format!("endpoint returned invalid JSON: {e}"))
+    let mut vector = copilot::vector_tool_spec();
+    // Keep the historical MCP tool name for external clients.
+    vector.name = "query_vector".into();
+    copilot::capture_tool_specs()
+        .into_iter()
+        .chain(std::iter::once(vector))
+        .map(|spec| {
+            json!({
+                "name": spec.name,
+                "description": spec.description,
+                "inputSchema": spec.parameters,
+            })
+        })
+        .collect()
 }
 
 fn query_vector(
+    metadata: &dyn ModelMetadata,
     secrets: &dyn SecretSource,
     data_dir: &std::path::Path,
     cfg: &Config,
     args: &Value,
 ) -> std::result::Result<Value, String> {
-    if !(cfg.embeddings.enabled && cfg.vector_store.enabled) {
-        return Err("vector search is not configured".into());
-    }
-    if cfg.embeddings.endpoint.trim().is_empty() {
-        return Err("embeddings.endpoint is not configured".into());
-    }
     let query = str_arg(args, "query").trim();
     if query.is_empty() {
         return Err("query is required".into());
@@ -215,46 +112,12 @@ fn query_vector(
     let top_k = u64_arg(args, "top_k")
         .unwrap_or(cfg.chat.top_k as u64)
         .clamp(1, 32) as usize;
-    let response = post_json_blocking(
-        secrets,
-        &cfg.embeddings.endpoint,
-        &cfg.embeddings.api_key_env,
-        &json!({ "model": cfg.embeddings.model, "input": [query] }),
-        cfg.embeddings.timeout_ms,
-    )?;
-    let vector_value = response
-        .get("data")
-        .and_then(Value::as_array)
-        .and_then(|data| data.first())
-        .and_then(|first| first.get("embedding"))
-        .or_else(|| response.get("embedding"))
-        .cloned()
-        .ok_or_else(|| "embedding response had no vector".to_string())?;
-    let query_vector: Vec<f32> = serde_json::from_value(vector_value)
-        .map_err(|_| "embedding response vector was not a list of numbers".to_string())?;
-    if cfg.vector_store.adapter == "local" {
-        let matches = vector::query_local(
-            &vector::path_in(data_dir, &cfg.vector_store.collection),
-            &query_vector,
-            top_k,
-        )
-        .map_err(|e| e.to_string())?;
-        return Ok(vector::matches_json(&matches));
-    }
-    post_json_blocking(
-        secrets,
-        &cfg.vector_store.endpoint,
-        &cfg.vector_store.api_key_env,
-        &json!({
-            "collection": cfg.vector_store.collection,
-            "query": query_vector,
-            "top_k": top_k,
-        }),
-        cfg.vector_store.timeout_ms,
-    )
+    provider_http::vector_query(cfg, metadata, secrets, data_dir, query, top_k)
+        .map_err(|e| e.to_string())
 }
 
 fn call_tool(
+    metadata: &dyn ModelMetadata,
     secrets: &dyn SecretSource,
     data_dir: &std::path::Path,
     cfg: &Config,
@@ -262,45 +125,11 @@ fn call_tool(
     name: &str,
     args: &Value,
 ) -> std::result::Result<Value, String> {
+    if let Some(result) = copilot::execute_capture_tool(name, args, events) {
+        return result.map_err(|e| e.to_string());
+    }
     match name {
-        "search_captures" => {
-            let query = str_arg(args, "query").trim();
-            if query.is_empty() {
-                return Err("query is required".into());
-            }
-            let limit = u64_arg(args, "limit").unwrap_or(5).clamp(1, 20) as usize;
-            Ok(json!({
-                "captures": insight::search_capture_events(events, query, limit),
-            }))
-        }
-        "get_capture" => {
-            let run_id = str_arg(args, "run_id").trim();
-            if run_id.is_empty() {
-                return Err("run_id is required".into());
-            }
-            insight::capture_detail(events, run_id)
-                .ok_or_else(|| format!("no visible capture record for run_id {run_id}"))
-        }
-        "list_summaries" => {
-            let limit = u64_arg(args, "limit").unwrap_or(10).clamp(1, 20) as usize;
-            let period = args.get("period").and_then(Value::as_str);
-            Ok(json!({
-                "summaries": insight::summary_events(events, period, limit),
-            }))
-        }
-        "list_projects" => {
-            let limit = u64_arg(args, "limit").unwrap_or(10).clamp(1, 50) as usize;
-            Ok(json!({
-                "projects": insight::project_events(events, limit),
-            }))
-        }
-        "memory_insights" => {
-            let limit = u64_arg(args, "limit").unwrap_or(5).clamp(1, 20) as usize;
-            Ok(json!({
-                "insights": insight::memory_insight_events(events, limit),
-            }))
-        }
-        "query_vector" => query_vector(secrets, data_dir, cfg, args),
+        "query_vector" => query_vector(metadata, secrets, data_dir, cfg, args),
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -335,16 +164,19 @@ pub struct ServerDeps {
     pub cfg: Config,
     pub data_dir: std::path::PathBuf,
     pub secrets: std::sync::Arc<dyn SecretSource>,
+    pub metadata: std::sync::Arc<dyn ModelMetadata>,
 }
 
 impl ServerDeps {
     /// Compose from a config plus the resolved data directory; secrets come
     /// from the process environment (the CLI adapter).
     pub fn from_config(cfg: Config, data_dir: std::path::PathBuf) -> Self {
+        let metadata = crate::adapters::metadata::FileModelMetadata::new(data_dir.clone());
         Self {
             cfg,
             data_dir,
             secrets: std::sync::Arc::new(crate::adapters::runtime::EnvSecrets),
+            metadata: Arc::new(metadata),
         }
     }
 }
@@ -358,6 +190,7 @@ fn handle_parsed_request(
         cfg,
         data_dir,
         secrets,
+        metadata,
     } = deps;
     let Some(object) = request.as_object() else {
         return Some(json_rpc_error(Value::Null, -32600, "invalid request"));
@@ -412,6 +245,7 @@ fn handle_parsed_request(
                 },
             };
             tool_result_payload(call_tool(
+                metadata.as_ref(),
                 secrets.as_ref(),
                 data_dir,
                 cfg,
@@ -447,6 +281,9 @@ fn handle_line(
         cfg: cfg.clone(),
         data_dir: data_dir.to_path_buf(),
         secrets: std::sync::Arc::new(crate::adapters::runtime::MapSecrets::default()),
+        metadata: Arc::new(crate::adapters::metadata::FileModelMetadata::new(
+            data_dir.to_path_buf(),
+        )),
     };
     handle_line_with_events(&deps, line, events_override)
 }
@@ -467,7 +304,7 @@ fn handle_line_with_events(
 }
 
 pub fn run_stdio(deps: &ServerDeps) -> Result<()> {
-    deps.cfg.validate()?;
+    deps.cfg.validate_with(deps.metadata.as_ref())?;
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {

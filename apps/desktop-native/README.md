@@ -9,9 +9,16 @@ This is the single Rust crate for HyprRecal. It builds two entry points:
   dependencies.
 
 The daemon core is the `src/daemon/` module tree. Port implementations
-(LevelDB, filesystem, HTTP, MCP, Hyprland focus and events) are in
-`src/adapters/`. The GUI backend is in `src/backend/`, and NSH pages are in
-`src/ui/`. The `daemon` module never imports `backend` or `ui`.
+(LevelDB, filesystem, screenshot capture, config store, model repository,
+models.dev metadata, blocking provider transport, IPC server, process, locks,
+HTTP, MCP, Hyprland focus and events) are in `src/adapters/`. The composition
+root in `src/composition.rs` wires them into `DaemonDeps`. The GUI backend
+facade is in `src/backend/`, and NSH pages are in `src/ui/`. The `daemon`
+module never imports `adapters`, `backend`, `ui`, or `composition`. The `ui`
+module never imports `daemon`, `adapters`, or `composition`. Use-case tests use
+the in-memory port fakes in `src/daemon/test_support.rs`; small real-LevelDB
+coverage stays in adapter and integration tests. `tests/architecture.rs`
+enforces the dependency direction.
 
 ## Run
 
@@ -107,8 +114,8 @@ arrow-key navigation, visible focus, and accessible names.
   dropdown merges cached or bundled models.dev models with the current model
   id. The section loads cached or bundled metadata immediately off the UI
   thread through `src/backend/providers.rs`; Fetch models refreshes the
-  provider's models.dev shard over HTTPS and keeps cached or bundled models
-  when offline. A Provider catalog row refreshes the models.dev provider index.
+  provider's models.dev shard over HTTPS through `src/adapters/metadata.rs`
+  and keeps cached or bundled models when offline. A Provider catalog row refreshes the models.dev provider index.
   Custom URL adds the endpoint field. A local provider
   shows the model cards. Each local section has a model
   dropdown and shows one card for the selected model. A Local runtime section
@@ -119,7 +126,8 @@ arrow-key navigation, visible focus, and accessible names.
   duplicated here.
 
 Remote requests use the shared registry in `src/daemon/providers.rs` and
-models.dev metadata in `src/daemon/models_dev.rs`. Provider choices, base URL
+models.dev metadata parsed by `src/daemon/models_dev.rs` and loaded by
+`src/adapters/metadata.rs`. Provider choices, base URL
 templates, auth headers, default models, and supported wire formats come from
 models.dev (OpenAI-compatible chat and embeddings, Anthropic Messages, Google
 Gemini, Mistral OCR, and custom HTTP contracts). `http` and `custom` keep the

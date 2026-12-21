@@ -14,8 +14,8 @@ use crate::backend::SaveStatus;
 use crate::backend::health::HealthLevel;
 use crate::backend::models::UiModelStatus;
 use crate::backend::providers as backend_providers;
+use crate::backend::providers::{self as provider_catalog, Category};
 use crate::backend::{AppState, Page};
-use crate::daemon::providers::{self as provider_catalog, Category};
 use crate::ui::components::{
     TabSpec, Tone, caption, chip, danger_button, danger_button_dyn, danger_button_enabled,
     disclosure, draft_field, draft_list_field, draft_number_field, draft_segmented, draft_toggle,
@@ -2908,9 +2908,9 @@ fn local_models_subsection(
         &["embeddings", "model_id"]
     };
     let default_id = if kind == "ocr" {
-        crate::daemon::models::DEFAULT_OCR_MODEL
+        crate::backend::models::DEFAULT_OCR_MODEL
     } else {
-        crate::daemon::models::DEFAULT_EMBEDDING_MODEL
+        crate::backend::models::DEFAULT_EMBEDDING_MODEL
     };
     let selected = move || {
         let id = json_str(&draft.get(), model_path);
@@ -3832,9 +3832,9 @@ fn configured_model_id(state: &AppState, section: &str) -> String {
     // An empty id falls back to the section's own default, never the other
     // section's model: an embedding id can never satisfy the OCR card.
     if section == "ocr" {
-        crate::daemon::models::DEFAULT_OCR_MODEL.to_string()
+        crate::backend::models::DEFAULT_OCR_MODEL.to_string()
     } else {
-        crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string()
+        crate::backend::models::DEFAULT_EMBEDDING_MODEL.to_string()
     }
 }
 
@@ -3847,9 +3847,7 @@ fn embedding_model_notice(state: AppState, draft: Signal<Value>) -> AnyElement {
             return view().into_element();
         }
         let model_id = configured_model_id(&state, "embeddings");
-        let dimensions = crate::daemon::models::entry(&model_id)
-            .map(|entry| entry.dimensions)
-            .unwrap_or(0);
+        let dimensions = crate::backend::models::model_dimensions(&model_id);
         muted(move || {
             format!(
                 "Local model '{model_id}' outputs {dimensions}-dimension vectors. Switching models does not re-index old vectors. The vector store ignores records with different dimensions."
@@ -4806,14 +4804,7 @@ pub fn privacy(state: AppState) -> impl IntoElement {
         .child(dynamic(move || match tabs.get() {
             "audit" => skip_audit_panel(content_state.snapshot, content_state.snapshot).into_element(),
             "local-data" => {
-                let data_dir = crate::adapters::runtime::paths_from_env()
-                    .data_dir
-                    .display()
-                    .to_string();
-                let config_path = crate::adapters::runtime::paths_from_env()
-                    .config_path
-                    .display()
-                    .to_string();
+                let (data_dir, config_path) = crate::backend::config::local_paths();
                 let export = content_state.clone();
                 let delete = content_state.clone();
                 let confirm = content_state.confirm_delete;

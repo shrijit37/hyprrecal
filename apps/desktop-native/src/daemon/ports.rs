@@ -8,7 +8,14 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64},
+    },
+};
 
 use crate::daemon::activity::{ActivityTracker, ActivityWindow};
 
@@ -49,6 +56,15 @@ pub struct DaemonDeps {
     pub secrets: std::sync::Arc<dyn SecretSource>,
     pub artifacts: std::sync::Arc<dyn ArtifactStore>,
     pub descriptions: std::sync::Arc<dyn DescriptionStore>,
+    /// Read-only models.dev metadata (cached refresh + bundled seed).
+    pub metadata: std::sync::Arc<dyn ModelMetadata>,
+    /// Optional PostgreSQL run projection. The adapter reads the live config
+    /// and stays a no-op when no database URI is configured.
+    pub runs: std::sync::Arc<dyn RunSink>,
+    /// Screenshot capture (grim or another configured command).
+    pub screenshots: std::sync::Arc<dyn ScreenCapture>,
+    /// Crop PNG encoder.
+    pub images: std::sync::Arc<dyn ImageEncoder>,
     pub workers: WorkerAdapters,
     /// Focus source for the capture loop. The composition root supplies the
     /// Hyprland adapter in production; tests inject a deterministic source
@@ -84,12 +100,20 @@ pub trait EventLogReader: Send + Sync {
     ) -> Result<()>;
 }
 
-/// Append-only event log. This is the only persistence port for events.
+/// Event-log lifecycle: open, seed read caches once, flush, and close.
 #[async_trait]
-pub trait EventLog: Send + Sync {
+pub trait EventLifecycle: Send + Sync {
     async fn init(&self) -> Result<()>;
     async fn seed_tail(&self, events: Vec<Value>) -> Result<()>;
     async fn seed_activity(&self, tracker: ActivityTracker);
+    async fn flush(&self) -> Result<()>;
+    async fn close(&self) -> Result<()>;
+}
+
+/// Append-only event writes. Use cases that only record events depend on this
+/// role instead of the full log.
+#[async_trait]
+pub trait EventAppend: Send + Sync {
     async fn append_json(
         &self,
         event_type: &str,
@@ -97,11 +121,65 @@ pub trait EventLog: Send + Sync {
         payload: &Value,
     ) -> Result<u64>;
     async fn append_now_json(&self, event_type: &str, payload: &Value) -> Result<u64>;
+}
+
+/// Bounded recent-event tail for snapshots and jobs.
+#[async_trait]
+pub trait EventTail: Send + Sync {
     async fn recent_events(&self, limit: usize) -> Vec<Value>;
+}
+
+/// Rolling 24-hour activity aggregation.
+#[async_trait]
+pub trait ActivityView: Send + Sync {
     async fn activity(&self, now_ms: i64, running_now: bool) -> ActivityWindow;
+}
+
+/// Retention pruning of old events.
+#[async_trait]
+pub trait RetentionPrune: Send + Sync {
     async fn prune_before(&self, cutoff_ms: i64) -> Result<usize>;
-    async fn flush(&self) -> Result<()>;
-    async fn close(&self) -> Result<()>;
+}
+
+/// Full event-log port composed of its role interfaces. Adapters implement the
+/// role traits; the blanket impl lets callers hold `Arc<dyn EventLog>` while use
+/// cases depend only on the narrower roles they need.
+pub trait EventLog:
+    EventLifecycle + EventAppend + EventTail + ActivityView + RetentionPrune + Send + Sync
+{
+}
+
+impl<T> EventLog for T where
+    T: EventLifecycle
+        + EventAppend
+        + EventTail
+        + ActivityView
+        + RetentionPrune
+        + Send
+        + Sync
+        + ?Sized
+{
+}
+
+/// RGBA-to-PNG encoding for changed-region crops. Keeps image codecs behind
+/// an adapter so the core only handles pixel buffers.
+pub trait ImageEncoder: Send + Sync {
+    fn encode_png(&self, rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>>;
+}
+
+/// Screenshot capture for the focused region (or the full output).
+#[async_trait]
+pub trait ScreenCapture: Send + Sync {
+    async fn capture(
+        &self,
+        region: Option<crate::daemon::capture::CaptureRegion>,
+    ) -> Result<crate::daemon::capture::CaptureResult>;
+
+    /// Replace the command and timeout after a config reload. The default is
+    /// a no-op so a test adapter needs no configuration.
+    fn reload_config(&self, _cfg: &crate::daemon::config::Config) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The subset of the LLM API the job use cases need.
@@ -160,12 +238,14 @@ pub struct EmbeddingResponse {
     pub vectors: Vec<Vec<f32>>,
 }
 
-/// Focus source plus skip policy (Hyprland today). The capture loop depends
-/// on this port so a test can supply a deterministic window and skip
-/// decisions without a compositor.
+/// Current focused window from the compositor.
 #[async_trait]
-pub trait FocusSource: Send + Sync {
+pub trait FocusQuery: Send + Sync {
     async fn current(&self) -> Result<Option<crate::daemon::focus::FocusInfo>>;
+}
+
+/// Window skip policy evaluation.
+pub trait SkipPolicy: Send + Sync {
     /// Evaluate every skip phase for the window.
     fn evaluate(
         &self,
@@ -177,8 +257,11 @@ pub trait FocusSource: Send + Sync {
         focus: &crate::daemon::focus::FocusInfo,
         phase: crate::daemon::focus::SkipPhase,
     ) -> crate::daemon::focus::SkipDecision;
-    /// Extra context for the focused window. The default is empty, so a test
-    /// adapter needs no process inspection.
+}
+
+/// Extra process/window context for the focused window. The defaults are
+/// empty, so a test adapter needs no process inspection.
+pub trait WindowContextSource: Send + Sync {
     fn window_context(
         &self,
         _focus: &crate::daemon::focus::FocusInfo,
@@ -189,17 +272,41 @@ pub trait FocusSource: Send + Sync {
     fn process_name(&self, _pid: i64) -> Option<String> {
         None
     }
-    /// Wake-up stream for smart capture plus the listener task that feeds it.
-    /// The default has no event source, so capture falls back to the
-    /// heartbeat.
+}
+
+/// Wake-up stream for smart capture plus the listener task that feeds it.
+/// The default has no event source, so capture falls back to the heartbeat.
+pub trait FocusTriggers: Send + Sync {
     fn triggers(&self) -> Option<TriggerStream> {
         None
     }
-    /// Reload config-derived skip rules. The default is a no-op so a test
-    /// adapter can ignore reloads.
+}
+
+/// Reload config-derived skip rules. The default is a no-op so a test adapter
+/// can ignore reloads.
+pub trait FocusConfig: Send + Sync {
     fn reload_config(&self, _cfg: &crate::daemon::config::Config) -> Result<()> {
         Ok(())
     }
+}
+
+/// Composite focus source used by the capture loop. Use cases that only need
+/// skip decisions depend on [`SkipPolicy`] instead.
+pub trait FocusSource:
+    FocusQuery + SkipPolicy + WindowContextSource + FocusTriggers + FocusConfig + Send + Sync
+{
+}
+
+impl<T> FocusSource for T where
+    T: FocusQuery
+        + SkipPolicy
+        + WindowContextSource
+        + FocusTriggers
+        + FocusConfig
+        + Send
+        + Sync
+        + ?Sized
+{
 }
 
 /// A compositor event stream that wakes smart capture. The pipeline owns the
@@ -207,6 +314,70 @@ pub trait FocusSource: Send + Sync {
 pub struct TriggerStream {
     pub receiver: tokio::sync::mpsc::Receiver<()>,
     pub task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Persisted local-model state: the active download id and last failure per
+/// catalog id. Written atomically by the model repository adapter.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ModelState {
+    #[serde(default)]
+    pub downloading: Option<String>,
+    #[serde(default)]
+    pub failures: HashMap<String, String>,
+}
+
+/// Result of one download-and-install attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// Every file verified, committed, and the manifest was written.
+    Installed,
+    /// Cancellation won; staged and partial files were removed.
+    Cancelled,
+}
+
+/// Read-only models.dev metadata lookup. Adapters combine the bundled seed
+/// with refreshed cache files under the data directory; core provider logic
+/// sees only parsed catalog types.
+pub trait ModelMetadata: Send + Sync {
+    /// Provider index (cached refresh preferred over the bundled seed).
+    fn index(&self) -> crate::daemon::models_dev::CatalogIndex;
+    /// One provider document, or `None` when unknown.
+    fn provider(&self, provider_id: &str) -> Option<Arc<crate::daemon::models_dev::ProviderDoc>>;
+    /// Whether the provider id is present in the index or a cached shard.
+    fn provider_known(&self, provider_id: &str) -> bool;
+}
+
+/// Local model files and download transport. The manager owns concurrency,
+/// cancellation tokens, and milestone events; the adapter owns HTTP,
+/// staging, hash verification, atomic install, and on-disk layout.
+#[async_trait]
+pub trait ModelRepository: Send + Sync {
+    /// Load the persisted state file, or an empty state when absent/invalid.
+    fn load_state(&self) -> ModelState;
+    /// Atomically replace the persisted state file with owner-only permissions.
+    async fn save_state(&self, state: &ModelState) -> Result<()>;
+    /// Whether every catalog file is installed and its manifest matches.
+    fn is_installed(&self, entry: &crate::daemon::models::ModelEntry) -> bool;
+    /// Measured bytes used by one installed model directory.
+    fn disk_usage(&self, id: &str) -> u64;
+    /// Whether the ONNX Runtime shared library is installed.
+    fn runtime_available(&self) -> bool;
+    /// Remove one model directory and its staging directory. Returns whether
+    /// anything was removed.
+    fn remove_model(&self, id: &str) -> Result<bool>;
+    /// Remove the staging directory for one model id.
+    fn remove_staging(&self, id: &str) -> Result<()>;
+    /// Remove every staging directory except `keep`.
+    fn prune_staging(&self, keep: Option<&str>) -> Result<()>;
+    /// Download, verify, and atomically install one model. `progress` counts
+    /// verified bytes; `cancelled` is checked between chunks and before commit.
+    async fn install(
+        &self,
+        entry: &crate::daemon::models::ModelEntry,
+        installed_at: &str,
+        progress: Arc<AtomicU64>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<InstallOutcome>;
 }
 
 /// Filesystem persistence for capture crops, full frames, and local vector

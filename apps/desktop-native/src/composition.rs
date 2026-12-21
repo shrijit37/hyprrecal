@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -7,6 +7,7 @@ use std::{
 use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
+use crate::adapters::process::install_reload_handler;
 use crate::adapters::runtime::{EnvSecrets, SystemClock, paths_from_env};
 use crate::adapters::{
     api::ApiAdapters,
@@ -15,10 +16,9 @@ use crate::adapters::{
     query,
     store::{Store, TAIL_CAP},
 };
+use crate::adapters::{ipc_server as ipc, lock::EventLogLock, process};
 use crate::daemon::ports::{DaemonDeps, WorkerAdapters};
-use crate::daemon::{
-    config::Config, ipc, lock::EventLogLock, pipeline, ports::SharedStore, process,
-};
+use crate::daemon::{config::Config, pipeline, ports::SharedStore};
 
 pub fn init_tracing(cfg: &Config) -> Result<()> {
     let filter =
@@ -50,9 +50,11 @@ pub fn run_with(
     clock: Arc<dyn crate::daemon::ports::Clock>,
 ) -> Result<()> {
     init_tracing(&cfg)?;
-    cfg.validate()?;
-
     let data_dir = paths.data_dir.clone();
+    let metadata: Arc<dyn crate::daemon::ports::ModelMetadata> = Arc::new(
+        crate::adapters::metadata::FileModelMetadata::new(data_dir.clone()),
+    );
+    cfg.validate_with(metadata.as_ref())?;
     // Screenshots, OCR text, and the event log are private: keep the data
     // directory owner-only regardless of the process umask.
     crate::adapters::artifacts::ensure_private_dir(&data_dir)?;
@@ -124,13 +126,17 @@ pub fn run_with(
                 store.clone(),
                 secrets.clone(),
                 data_dir.clone(),
+                metadata.clone(),
             )?
             .with_config(config_rx.clone()),
         );
         // Local model manager: downloads, deletes, and status for the Settings
         // page. Owns `models/` under the data directory.
-        let model_manager = Arc::new(crate::daemon::model_manager::ModelManager::new(
+        let model_repo = Arc::new(crate::adapters::model_repository::FsModelRepository::new(
             data_dir.clone(),
+        ));
+        let model_manager = Arc::new(crate::daemon::model_manager::ModelManager::new(
+            model_repo,
             store.clone(),
             clock.clone(),
         ));
@@ -167,6 +173,13 @@ pub fn run_with(
             secrets: secrets.clone(),
             artifacts: Arc::new(FsArtifacts::new(data_dir.clone())),
             descriptions: Arc::new(FsDescriptions::new(&data_dir)),
+            metadata: metadata.clone(),
+            runs: api.clone(),
+            screenshots: Arc::new(crate::adapters::capture::CommandCapture::new(
+                &cfg,
+                clock.clone(),
+            )),
+            images: Arc::new(crate::adapters::capture::PngEncoder),
             workers: WorkerAdapters {
                 ocr: ocr_adapter,
                 embeddings: embeddings_adapter,
@@ -216,8 +229,8 @@ pub fn run_with(
             }
             if reload_requested {
                 reload_requested = false;
-                match Config::load(&config_path).and_then(|new_cfg| {
-                    new_cfg.validate()?;
+                match crate::adapters::config_store::load(&config_path, metadata.as_ref()).and_then(|new_cfg| {
+                    new_cfg.validate_with(metadata.as_ref())?;
                     Ok(new_cfg)
                 }) {
                     Ok(new_cfg) => match engine.update_config(new_cfg).await {
@@ -301,151 +314,9 @@ fn write_pid_file(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Signal the daemon identified by `<data_dir>/daemon.pid` to reload config.
-///
-/// The pid file is mutable input and PIDs are recycled, so the target is
-/// pinned with a pidfd and verified before any signal is sent. Accepted
-/// targets are an external HyprRecal daemon process, or this same process
-/// when it hosts the embedded daemon. Self reloads are delivered in-process
-/// so no OS signal can hit the default action before the handler is installed.
-pub fn signal_reload(data_dir: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-
-        let pid = process::read_private_pid(data_dir)?;
-
-        // SAFETY: pidfd_open returns a new fd or -1; no memory is written.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if fd < 0 {
-            bail!("daemon not running: {}", std::io::Error::last_os_error());
-        }
-        let fd = fd as libc::c_int;
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or_default();
-        let name = Path::new(std::ffi::OsStr::from_bytes(argv0))
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        let is_self = pid == std::process::id() as i32;
-        if !trusted_daemon_name(name, is_self) {
-            // SAFETY: fd was returned by pidfd_open and has not been closed.
-            unsafe { libc::close(fd) };
-            bail!("pid {pid} ({name}) is not a HyprRecal daemon");
-        }
-        if is_self {
-            // SAFETY: fd was returned by pidfd_open and has not been closed.
-            unsafe { libc::close(fd) };
-            // Deliver directly to the reload subscribers in this process.
-            // Sending SIGUSR2 to ourselves before the handler is installed
-            // would terminate the app with the default signal action.
-            if notify_reload() {
-                return Ok(());
-            }
-            bail!("daemon is not running in this process");
-        }
-
-        // SAFETY: fd is an open pidfd and null siginfo requests default delivery.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                fd,
-                libc::SIGUSR2,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-        let failed = (rc != 0).then(std::io::Error::last_os_error);
-        // SAFETY: fd was returned by pidfd_open and is closed once.
-        unsafe { libc::close(fd) };
-        if let Some(error) = failed {
-            bail!("could not signal daemon: {error}");
-        }
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn trusted_daemon_name(name: &str, is_self: bool) -> bool {
-    if is_self || name == "hyprrecal-daemon" {
-        return true;
-    }
-    matches!(
-        name,
-        "HyprRecal" | "hyprrecal-desktop" | "hyprrecal-desktop-native"
-    ) || name.starts_with("nsh-app-hyprrecal-")
-}
-
-/// Process-wide SIGUSR2 fan-out. The embedded app can call `run()` again
-/// after stopping the daemon, so a one-shot install would leave later runs
-/// without config reload. The handler is installed once and every active
-/// receiver is notified.
-struct ReloadHub {
-    subscribers: std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<()>>>,
-}
-
-static RELOAD_HUB: std::sync::OnceLock<ReloadHub> = std::sync::OnceLock::new();
-static RELOAD_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn reload_hub() -> Result<&'static ReloadHub> {
-    if let Some(hub) = RELOAD_HUB.get() {
-        return Ok(hub);
-    }
-    let _guard = RELOAD_INIT
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if let Some(hub) = RELOAD_HUB.get() {
-        return Ok(hub);
-    }
-    let mut signals = signal_hook::iterator::Signals::new([libc::SIGUSR2])
-        .context("installing SIGUSR2 reload handler")?;
-    let hub = RELOAD_HUB.get_or_init(|| ReloadHub {
-        subscribers: std::sync::Mutex::new(Vec::new()),
-    });
-    std::thread::spawn(move || {
-        for _ in signals.forever() {
-            notify_reload();
-        }
-    });
-    Ok(hub)
-}
-
-/// Deliver a reload request to every active subscriber in this process.
-/// Returns false when no daemon run is listening.
-fn notify_reload() -> bool {
-    let Some(hub) = RELOAD_HUB.get() else {
-        return false;
-    };
-    let mut subscribers = hub
-        .subscribers
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let mut delivered = false;
-    subscribers.retain(|tx| match tx.try_send(()) {
-        // Keep a full queue: the receiver is alive and will drain it.
-        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-            delivered = true;
-            true
-        }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
-    });
-    delivered
-}
-
-fn install_reload_handler() -> Result<tokio::sync::mpsc::Receiver<()>> {
-    let hub = reload_hub()?;
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
-    hub.subscribers
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .push(tx);
-    Ok(rx)
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
@@ -453,65 +324,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn trusted_process_names_cover_external_and_embedded_binaries() {
-        assert!(trusted_daemon_name("hyprrecal-daemon", false));
-        assert!(trusted_daemon_name("HyprRecal", false));
-        assert!(trusted_daemon_name("hyprrecal-desktop", false));
-        assert!(trusted_daemon_name("hyprrecal-desktop-native", false));
-        assert!(trusted_daemon_name(
-            "nsh-app-hyprrecal-desktop-native-rust-linux",
-            false
-        ));
-        // The current process may have any binary name (for example an NSH
-        // development host binary).
-        assert!(trusted_daemon_name(
-            "nsh-app-hyprrecal-desktop-native-rust-linux",
-            true
-        ));
-        assert!(trusted_daemon_name("sleep", true));
-        assert!(!trusted_daemon_name("sleep", false));
-    }
-
-    #[test]
-    fn self_reload_notifies_the_embedded_daemon_without_os_signal() {
-        let dir = temp_dir("self-reload");
-        let mut rx = install_reload_handler().unwrap();
-        let pid_path = dir.join("daemon.pid");
-        std::fs::write(&pid_path, std::process::id().to_string()).unwrap();
-        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        signal_reload(&dir).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut got = false;
-        while std::time::Instant::now() < deadline && !got {
-            got = rx.try_recv().is_ok();
-            if !got {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-        assert!(got, "embedded daemon did not receive the reload request");
-    }
-
-    #[test]
-    fn pid_file_must_be_regular_and_private() {
-        let dir = temp_dir("private");
-        let pid_path = dir.join("daemon.pid");
-
-        std::fs::write(&pid_path, "1").unwrap();
-        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o666)).unwrap();
-        let err = signal_reload(&dir).unwrap_err().to_string();
-        assert!(err.contains("group/world writable"), "{err}");
-
-        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let target = dir.join("real.pid");
-        std::fs::write(&target, "1").unwrap();
-        std::fs::remove_file(&pid_path).unwrap();
-        symlink(&target, &pid_path).unwrap();
-        let err = signal_reload(&dir).unwrap_err().to_string();
-        assert!(err.contains("not a regular file"), "{err}");
     }
 
     #[test]
@@ -539,45 +351,5 @@ mod tests {
             "failed startup left a stale daemon.pid"
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reload_handler_notifies_every_active_run() {
-        let mut first = install_reload_handler().unwrap();
-        let mut second = install_reload_handler().unwrap();
-        // SAFETY: SIGUSR2 is handled process-wide by the reload hub.
-        assert_eq!(
-            unsafe { libc::kill(std::process::id() as i32, libc::SIGUSR2) },
-            0
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut first_got = false;
-        let mut second_got = false;
-        while std::time::Instant::now() < deadline && !(first_got && second_got) {
-            first_got |= first.try_recv().is_ok();
-            second_got |= second.try_recv().is_ok();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(first_got, "first run did not receive SIGUSR2");
-        assert!(second_got, "second run did not receive SIGUSR2");
-    }
-
-    #[test]
-    fn unrelated_process_pid_is_not_signalled() {
-        let dir = temp_dir("unrelated");
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let pid_path = dir.join("daemon.pid");
-        std::fs::write(&pid_path, child.id().to_string()).unwrap();
-        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        let err = signal_reload(&dir).unwrap_err().to_string();
-        assert!(err.contains("is not a HyprRecal daemon"), "{err}");
-        // A stray SIGUSR2 would have terminated `sleep`.
-        assert!(child.try_wait().unwrap().is_none());
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }

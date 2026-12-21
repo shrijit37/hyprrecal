@@ -6,6 +6,15 @@
 //! directory on disk so cards still show installed state.
 
 use anyhow::{Context, Result};
+
+pub use crate::daemon::models::{DEFAULT_EMBEDDING_MODEL, DEFAULT_OCR_MODEL};
+
+/// Built-in embedding dimensions for a local model id, or 0 when unknown.
+pub fn model_dimensions(id: &str) -> usize {
+    crate::daemon::models::entry(id)
+        .map(|entry| entry.dimensions)
+        .unwrap_or(0)
+}
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -14,8 +23,6 @@ use std::{
     path::Path,
     time::Duration,
 };
-
-use crate::daemon::config::Config;
 
 const TIMEOUT: Duration = Duration::from_millis(1_500);
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
@@ -101,8 +108,10 @@ pub fn send_model_action_cfg(model_id: &str, action: &str) -> Result<()> {
         anyhow::bail!("unknown model action '{action}'");
     }
     let paths = crate::adapters::runtime::paths_from_env();
-    let config = Config::load(&paths.config_path).context("loading config for model action")?;
-    let socket = crate::daemon::ipc::socket_path(&config, &paths.data_dir);
+    let metadata = crate::adapters::metadata::FileModelMetadata::new(paths.data_dir.clone());
+    let config = crate::adapters::config_store::load(&paths.config_path, &metadata)
+        .context("loading config for model action")?;
+    let socket = crate::adapters::ipc_server::socket_path(&config, &paths.data_dir);
     post_model_action(&socket, action, model_id)
 }
 

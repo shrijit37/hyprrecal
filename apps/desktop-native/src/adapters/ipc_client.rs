@@ -1,6 +1,6 @@
 //! Bounded client for the daemon's user-only Unix-socket IPC.
 //!
-//! The server lives in `daemon::ipc`. One shared client keeps the CLI and the
+//! The server lives in `adapters::ipc_server`. One shared client keeps the CLI and the
 //! stdio MCP server from each re-implementing the HTTP framing and the size
 //! and timeout bounds.
 
@@ -12,7 +12,8 @@ use std::{
     time::Duration,
 };
 
-use crate::daemon::{config::Config, ipc};
+use crate::adapters::ipc_server;
+use crate::daemon::config::Config;
 
 /// One bounded IPC reply: the HTTP status code and the response body.
 pub struct IpcReply {
@@ -28,7 +29,7 @@ pub fn request(
     max_response_bytes: usize,
     timeout: Duration,
 ) -> Result<IpcReply> {
-    let path = ipc::socket_path(cfg, data_dir);
+    let path = ipc_server::socket_path(cfg, data_dir);
     let mut stream = UnixStream::connect(&path)
         .with_context(|| format!("connecting to daemon IPC at {}", path.display()))?;
     stream.set_read_timeout(Some(timeout))?;

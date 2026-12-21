@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::daemon::{
     config::Config,
-    ports::{ArtifactStore, Clock, SharedStore},
+    ports::{ArtifactStore, Clock, EventAppend},
     records,
 };
 
@@ -115,11 +115,11 @@ pub struct CurationRequest<'a> {
 /// Apply one untrusted curation decision for a known run. Records
 /// `capture_curation` for every decision, whether applied or skipped, and
 /// returns the outcome string.
-pub async fn apply_decision(
+pub async fn apply_decision<S: EventAppend + ?Sized>(
     cfg: &Config,
     clock: &dyn Clock,
     artifacts: &dyn ArtifactStore,
-    store: &SharedStore,
+    store: &S,
     request: CurationRequest<'_>,
 ) -> Result<String> {
     let CurationRequest {
@@ -193,9 +193,9 @@ pub async fn apply_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::store::Store;
     use crate::daemon::config::Config;
-    use std::sync::Arc;
+    use crate::daemon::ports::EventTail;
+    use crate::daemon::test_support::{InMemoryArtifacts, InMemoryStore};
 
     #[test]
     fn parses_keep_delete_and_unknown_decisions() {
@@ -221,15 +221,12 @@ mod tests {
 
     #[tokio::test]
     async fn curation_only_deletes_in_curated_mode_and_logs_decisions() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store: SharedStore = Arc::new(Store::open(&dir.path().join("leveldb")).unwrap());
+        let store = InMemoryStore::new();
         let mut cfg = Config::default();
         cfg.privacy.retention_mode = "curated".to_string();
-        let artifacts = crate::adapters::artifacts::FsArtifacts::new(dir.path().to_path_buf());
-        let frames = artifacts.frames_dir();
-        tokio::fs::create_dir_all(&frames).await.unwrap();
-        let path = frames.join("run-a.png");
-        tokio::fs::write(&path, b"png").await.unwrap();
+        let artifacts = InMemoryArtifacts::new();
+        let path = artifacts.frame_path("run-a");
+        artifacts.put(path.clone(), b"png".to_vec());
         let clock = crate::adapters::runtime::FixedClock(1_000);
 
         apply_decision(
@@ -247,7 +244,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!path.exists());
+        assert!(!artifacts.exists(&path));
         let events = store.recent_events(10).await;
         assert_eq!(events.len(), 2); // tombstone then curation, oldest first
         assert_eq!(events[0]["payload"]["scope"], "original");
@@ -255,8 +252,8 @@ mod tests {
 
         // In another mode the decision is recorded but the file is kept.
         cfg.privacy.retention_mode = "full_frame".to_string();
-        let kept = frames.join("run-b.png");
-        tokio::fs::write(&kept, b"png").await.unwrap();
+        let kept = artifacts.frame_path("run-b");
+        artifacts.put(kept.clone(), b"png".to_vec());
         apply_decision(
             &cfg,
             &clock,
@@ -272,7 +269,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(kept.exists());
+        assert!(artifacts.exists(&kept));
         let events = store.recent_events(10).await;
         assert_eq!(
             events.last().unwrap()["payload"]["outcome"],

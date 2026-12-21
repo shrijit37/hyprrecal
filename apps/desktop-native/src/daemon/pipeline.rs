@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::daemon::{
-    capture::{CaptureResult, Screenshotter, hex_encode},
+    capture::{CaptureResult, hex_encode},
     config::Config,
     diff::{self, DiffStats, GrayImage, Rect},
     focus::{FocusInfo, SkipDecision, SkipPhase, WindowContext},
@@ -150,7 +150,6 @@ pub struct Pipeline {
     deps: DaemonDeps,
     store: SharedStore,
     focus: Arc<dyn FocusSource>,
-    screenshot: Screenshotter,
     previous: Option<GrayImage>,
     last_frame_sha: Option<String>,
     work_tx: mpsc::Sender<WorkItem>,
@@ -186,21 +185,18 @@ impl Pipeline {
             .focus
             .clone()
             .context("daemon dependencies must include a focus source")?;
-        let screenshot = Screenshotter::new(&cfg, deps.clock.clone());
         let mut jobs = JobScheduler::new(cfg.clone(), deps.clone(), store.clone(), focus.clone())?;
         jobs.start();
         let (work_tx, work_rx) = mpsc::channel(8);
-        let config_rx = config_tx.subscribe();
         let worker = tokio::spawn(Self::worker_loop(deps.clone(), store.clone(), work_rx));
         let (db_tx, db_rx) = mpsc::channel(32);
-        let db_task = tokio::spawn(Self::db_loop(deps.clone(), store.clone(), db_rx, config_rx));
+        let db_task = tokio::spawn(Self::db_loop(deps.clone(), store.clone(), db_rx));
         let (trigger_rx, trigger_task) = Self::spawn_trigger_listener(&focus);
         Ok(Self {
             cfg,
             deps,
             store,
             focus,
-            screenshot,
             previous: None,
             last_frame_sha: None,
             work_tx,
@@ -240,8 +236,8 @@ impl Pipeline {
         self.focus.reload_config(&cfg)?;
         // No fallible step may run after the first mutation. The job
         // scheduler waits for its lock instead of failing a reload halfway.
+        self.deps.screenshots.reload_config(&cfg)?;
         self.jobs.update_config(cfg.clone()).await;
-        self.screenshot = Screenshotter::new(&cfg, self.deps.clock.clone());
         if let Some(task) = self.trigger_task.take() {
             task.abort();
         }
@@ -502,7 +498,8 @@ impl Pipeline {
             None
         };
         let capture = self
-            .screenshot
+            .deps
+            .screenshots
             .capture(region)
             .await
             .with_context(|| "taking screenshot")?;
@@ -764,7 +761,10 @@ impl Pipeline {
                 warn!("crop exceeds byte cap; skipping");
                 continue;
             }
-            let png = encode_png(&raw, region.width, region.height)?;
+            let png = self
+                .deps
+                .images
+                .encode_png(&raw, region.width, region.height)?;
             let mut hasher = Sha256::new();
             hasher.update(&png);
             let sha = hex_encode(&hasher.finalize());
@@ -850,23 +850,9 @@ impl Pipeline {
 
     /// Background PostgreSQL writer. One bounded queue item at a time keeps
     /// capture latency independent of database latency.
-    async fn db_loop(
-        deps: DaemonDeps,
-        store: SharedStore,
-        mut rx: mpsc::Receiver<Value>,
-        mut config_rx: watch::Receiver<Config>,
-    ) {
-        let mut cfg = config_rx.borrow().clone();
+    async fn db_loop(deps: DaemonDeps, store: SharedStore, mut rx: mpsc::Receiver<Value>) {
         while let Some(record) = rx.recv().await {
-            if config_rx.has_changed().unwrap_or(false) {
-                cfg = config_rx.borrow_and_update().clone();
-            }
-            // The environment variable is an override, not a replacement:
-            // when its name is set but the secret is absent, fall back to the
-            // configured URI instead of silently disabling PostgreSQL.
-            let resolved_uri = cfg.database.resolved_uri(deps.secrets.as_ref());
-            let sink = crate::adapters::api::PostgresSink::new(&cfg, resolved_uri);
-            if let Err(e) = sink.insert_run(&record).await {
+            if let Err(e) = deps.runs.insert_run(&record).await {
                 warn!(error = %e, "postgres sink unavailable; LevelDB record retained");
                 let run_id = record.get("id").and_then(Value::as_str).unwrap_or("");
                 let _ = store
@@ -1102,19 +1088,6 @@ async fn record_processed(
     Ok(())
 }
 
-fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
-    use png::{ColorType, Encoder};
-    let mut buf = Vec::with_capacity(rgba.len() / 2);
-    {
-        let mut encoder = Encoder::new(&mut buf, width, height);
-        encoder.set_color(ColorType::Rgba);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(rgba)?;
-    }
-    Ok(buf)
-}
-
 fn next_capture_delay(interval: Duration, idle_debounce_secs: u64, idle: bool) -> Duration {
     if idle {
         interval.max(Duration::from_secs(idle_debounce_secs))
@@ -1170,11 +1143,10 @@ fn focus_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::artifacts::FsArtifacts;
-    use crate::adapters::descriptions::FsDescriptions;
     use crate::adapters::runtime::FixedClock;
-    use crate::adapters::store::Store;
-    use crate::daemon::ports::{EmbeddingResponse, WorkerAdapters};
+    use crate::daemon::capture::CaptureRegion;
+    use crate::daemon::ports::{ArtifactStore, EmbeddingResponse, WorkerAdapters};
+    use crate::daemon::test_support::{InMemoryArtifacts, InMemoryDescriptions, InMemoryStore};
     use async_trait::async_trait;
     use std::sync::Mutex;
 
@@ -1252,16 +1224,46 @@ mod tests {
         }
     }
 
+    struct TestRuns;
+
+    #[async_trait]
+    impl crate::daemon::ports::RunSink for TestRuns {
+        async fn insert_run(&self, _: &Value) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct TestImages;
+
+    impl crate::daemon::ports::ImageEncoder for TestImages {
+        fn encode_png(&self, _: &[u8], _: u32, _: u32) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct TestCapture;
+
+    #[async_trait]
+    impl crate::daemon::ports::ScreenCapture for TestCapture {
+        async fn capture(&self, _: Option<CaptureRegion>) -> Result<CaptureResult> {
+            anyhow::bail!("disabled")
+        }
+    }
+
     fn test_deps(
-        dir: &std::path::Path,
         ocr: Arc<TestOcr>,
         embeddings: Arc<TestEmbeddings>,
+        artifacts: Arc<InMemoryArtifacts>,
     ) -> DaemonDeps {
         DaemonDeps {
             clock: Arc::new(FixedClock(1_700_000_000_000)),
             secrets: Arc::new(crate::adapters::runtime::MapSecrets::default()),
-            artifacts: Arc::new(FsArtifacts::new(dir.to_path_buf())),
-            descriptions: Arc::new(FsDescriptions::new(dir)),
+            artifacts,
+            descriptions: Arc::new(InMemoryDescriptions::new()),
+            metadata: Arc::new(crate::daemon::providers::EmbeddedCatalog),
+            runs: Arc::new(TestRuns),
+            screenshots: Arc::new(TestCapture),
+            images: Arc::new(TestImages),
             workers: WorkerAdapters {
                 ocr,
                 embeddings,
@@ -1272,9 +1274,9 @@ mod tests {
         }
     }
 
-    fn test_item(dir: &std::path::Path) -> WorkItem {
-        let crop_path = dir.join("crop.png");
-        std::fs::write(&crop_path, b"png").unwrap();
+    fn test_item(artifacts: &InMemoryArtifacts) -> WorkItem {
+        let crop_path = artifacts.crops_dir("run-1").join("000.png");
+        artifacts.put(crop_path.clone(), b"png".to_vec());
         WorkItem {
             run_id: "run-1".to_string(),
             started_at: "2026-01-01T00:00:00.000Z".to_string(),
@@ -1298,11 +1300,10 @@ mod tests {
 
     #[tokio::test]
     async fn ocr_provenance_uses_the_returned_producing_model() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store: SharedStore = Arc::new(Store::open(&dir.path().join("ldb")).unwrap());
+        let store: SharedStore = Arc::new(InMemoryStore::new());
         let current = Arc::new(Mutex::new("old-model".to_string()));
+        let artifacts = Arc::new(InMemoryArtifacts::new());
         let deps = test_deps(
-            dir.path(),
             Arc::new(TestOcr {
                 current_model: current.clone(),
                 produced_model: "new-model",
@@ -1311,8 +1312,9 @@ mod tests {
                 current_model: current.clone(),
                 produced_model: "new-model",
             }),
+            artifacts.clone(),
         );
-        let item = test_item(dir.path());
+        let item = test_item(&artifacts);
         let mut cache = OcrCache::default();
         let mut report = ProcessingReport::default();
         let texts = collect_ocr_texts(&deps, &store, &item, &mut cache, &mut report).await;
@@ -1329,11 +1331,10 @@ mod tests {
 
     #[tokio::test]
     async fn embedding_event_uses_the_returned_producing_model() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store: SharedStore = Arc::new(Store::open(&dir.path().join("ldb")).unwrap());
+        let store: SharedStore = Arc::new(InMemoryStore::new());
         let current = Arc::new(Mutex::new("new-model".to_string()));
+        let artifacts = Arc::new(InMemoryArtifacts::new());
         let deps = test_deps(
-            dir.path(),
             Arc::new(TestOcr {
                 current_model: current.clone(),
                 produced_model: "new-model",
@@ -1342,8 +1343,9 @@ mod tests {
                 current_model: current.clone(),
                 produced_model: "old-model",
             }),
+            artifacts.clone(),
         );
-        let item = test_item(dir.path());
+        let item = test_item(&artifacts);
         let mut report = ProcessingReport::default();
         embed_and_record(&deps, &store, &item, &["hello".to_string()], &mut report).await;
         assert_eq!(report.vectors_succeeded, 1);

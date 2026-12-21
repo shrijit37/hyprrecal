@@ -15,13 +15,26 @@ fn config_path() -> PathBuf {
     crate::adapters::runtime::paths_from_env().config_path
 }
 
+/// Data-directory and config-file paths shown in Privacy / Data. The
+/// environment is resolved behind the backend facade.
+pub fn local_paths() -> (String, String) {
+    let paths = crate::adapters::runtime::paths_from_env();
+    (
+        paths.data_dir.display().to_string(),
+        paths.config_path.display().to_string(),
+    )
+}
+
 pub fn load_config_value() -> Result<Value> {
     load_config_value_at(&config_path())
 }
 
 pub fn load_config_value_at(path: &Path) -> Result<Value> {
+    let metadata = crate::adapters::metadata::FileModelMetadata::new(
+        crate::adapters::runtime::paths_from_env().data_dir,
+    );
     let cfg = if path.exists() {
-        Config::load(path)?
+        crate::adapters::config_store::load(path, &metadata)?
     } else {
         Config::default()
     };
@@ -48,8 +61,11 @@ pub fn save_config_value(draft: &Value) -> Result<SaveOutcome> {
 }
 
 pub fn save_config_value_at(path: &Path, draft: &Value) -> Result<Value> {
+    let metadata = crate::adapters::metadata::FileModelMetadata::new(
+        crate::adapters::runtime::paths_from_env().data_dir,
+    );
     let existing = if path.exists() {
-        Config::load(path).ok()
+        crate::adapters::config_store::load(path, &metadata).ok()
     } else {
         None
     };
@@ -65,8 +81,8 @@ pub fn save_config_value_at(path: &Path, draft: &Value) -> Result<Value> {
             .map(|e| e.version)
             .unwrap_or(crate::daemon::config::CONFIG_VERSION);
     }
-    cfg.validate().context("invalid config")?;
-    cfg.save(path).context("could not save config")?;
+    cfg.validate_with(&metadata).context("invalid config")?;
+    crate::adapters::config_store::save(&cfg, path).context("could not save config")?;
     let mut out = serde_json::to_value(&cfg)?;
     redact(&mut out);
     Ok(out)
@@ -169,7 +185,7 @@ pub fn sanitize(mut draft: Value) -> Value {
 }
 
 fn signal_reload() -> Result<()> {
-    crate::daemon::run::signal_reload(&crate::adapters::runtime::paths_from_env().data_dir)
+    crate::adapters::process::signal_reload(&crate::adapters::runtime::paths_from_env().data_dir)
 }
 
 #[cfg(test)]
@@ -194,7 +210,7 @@ mod tests {
         let mut initial = Config::default();
         initial.database.uri = "postgres://user:secret@localhost/hyprrecal".into();
         initial.chat.allowed_tools = vec!["read_note".into(), "  ".into()];
-        initial.save(&path).unwrap();
+        crate::adapters::config_store::save(&initial, &path).unwrap();
 
         let loaded = load_config_value_at(&path).unwrap();
         assert_eq!(loaded["database"]["uri"], "[redacted]");
@@ -220,7 +236,9 @@ mod tests {
         );
         assert_eq!(saved["mcp"]["servers"].as_array().unwrap().len(), 1);
 
-        let on_disk = Config::load(&path).unwrap();
+        let on_disk =
+            crate::adapters::config_store::load(&path, &crate::daemon::providers::EmbeddedCatalog)
+                .unwrap();
         assert_eq!(on_disk.capture.interval_secs, 45);
         assert_eq!(on_disk.chat.allowed_tools, vec!["read_note".to_string()]);
         assert_eq!(
@@ -269,7 +287,9 @@ mod tests {
             saved["embeddings"]["model_id"],
             crate::daemon::models::DEFAULT_EMBEDDING_MODEL
         );
-        let cfg = Config::load(&path).unwrap();
+        let cfg =
+            crate::adapters::config_store::load(&path, &crate::daemon::providers::EmbeddedCatalog)
+                .unwrap();
         assert_eq!(cfg.ocr.model_id, crate::daemon::models::DEFAULT_OCR_MODEL);
     }
 
@@ -290,7 +310,9 @@ mod tests {
         let saved = save_config_value_at(&path, &draft).unwrap();
         assert_eq!(saved["ocr"]["provider"], "http");
         assert_eq!(saved["embeddings"]["provider"], "http");
-        let cfg = Config::load(&path).unwrap();
+        let cfg =
+            crate::adapters::config_store::load(&path, &crate::daemon::providers::EmbeddedCatalog)
+                .unwrap();
         assert_eq!(cfg.ocr.provider, "http");
         assert_eq!(cfg.embeddings.provider, "http");
     }
@@ -314,7 +336,11 @@ mod tests {
                 raw["database"].get("uri").is_none(),
                 "config.json must leave an unset URI unset"
             );
-            let cfg = Config::load(&path).unwrap();
+            let cfg = crate::adapters::config_store::load(
+                &path,
+                &crate::daemon::providers::EmbeddedCatalog,
+            )
+            .unwrap();
             assert!(cfg.database.uri.is_empty());
             assert_eq!(cfg.capture.interval_secs, 75);
         }

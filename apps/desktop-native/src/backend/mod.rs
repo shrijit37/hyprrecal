@@ -4,7 +4,6 @@ pub mod config;
 pub mod health;
 pub mod models;
 pub mod notes;
-mod private_fs;
 pub mod providers;
 pub mod snapshot;
 pub mod timeline;
@@ -802,11 +801,14 @@ impl AppState {
             // this task, so signals are only touched on the engine thread.
             let result = blocking(|| {
                 let paths = crate::adapters::runtime::paths_from_env();
-                let cfg = crate::daemon::config::Config::load_or_default(&paths.config_path)
-                    .map_err(|e| format!("Config load failed: {e}"))?;
+                let metadata =
+                    crate::adapters::metadata::FileModelMetadata::new(paths.data_dir.clone());
+                let cfg =
+                    crate::adapters::config_store::load_or_default(&paths.config_path, &metadata)
+                        .map_err(|e| format!("Config load failed: {e}"))?;
                 let clock: std::sync::Arc<dyn crate::daemon::ports::Clock> =
                     std::sync::Arc::new(crate::adapters::runtime::SystemClock);
-                crate::daemon::run::run_with(cfg, paths.config_path.clone(), paths, clock)
+                crate::composition::run_with(cfg, paths.config_path.clone(), paths, clock)
                     .map_err(|e| format!("Daemon exited: {e:#}"))
             })
             .await;
@@ -1357,7 +1359,7 @@ impl AppState {
                     "snapshot": snapshot,
                     "health": health,
                 });
-                private_fs::write_atomic(
+                crate::adapters::private_fs::write_atomic(
                     &path,
                     serde_json::to_string_pretty(&doc)
                         .map_err(|e| e.to_string())?
@@ -1390,8 +1392,10 @@ impl AppState {
             self.spawn_app(async move {
                 let result = blocking(|| -> Result<(), String> {
                     let paths = crate::adapters::runtime::paths_from_env();
+                    let metadata =
+                        crate::adapters::metadata::FileModelMetadata::new(paths.data_dir.clone());
                     let config = if paths.config_path.exists() {
-                        crate::daemon::config::Config::load(&paths.config_path)
+                        crate::adapters::config_store::load(&paths.config_path, &metadata)
                             .map_err(|e| format!("Cannot verify the daemon is stopped: {e}"))?
                     } else {
                         crate::daemon::config::Config::default()
@@ -1401,7 +1405,7 @@ impl AppState {
                     // opening LevelDB across the liveness probe and deletion.
                     // A daemon cannot start in between, and a live daemon or
                     // another deletion makes acquisition fail closed.
-                    let _lock = crate::daemon::lock::EventLogLock::try_acquire(&path)
+                    let _lock = crate::adapters::lock::EventLogLock::try_acquire(&path)
                         .map_err(|e| format!("Cannot delete the event log: {e}"))?;
                     // Fresh synchronous probe under the lock; cached UI health
                     // can be stale or unknown while loading.
@@ -1449,7 +1453,8 @@ struct ChatSetup {
 async fn setup_chat(this: &AppState) -> ChatSetup {
     let cfg = blocking(|| {
         let paths = crate::adapters::runtime::paths_from_env();
-        crate::daemon::config::Config::load_or_default(&paths.config_path)
+        let metadata = crate::adapters::metadata::FileModelMetadata::new(paths.data_dir);
+        crate::adapters::config_store::load_or_default(&paths.config_path, &metadata)
             .map_err(|e| e.to_string())
     })
     .await

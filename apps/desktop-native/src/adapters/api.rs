@@ -212,6 +212,7 @@ pub struct ApiAdapters {
     secrets: Arc<dyn SecretSource>,
     clock: Arc<dyn Clock>,
     data_dir: std::path::PathBuf,
+    metadata: Arc<dyn crate::daemon::ports::ModelMetadata>,
 }
 
 impl ApiAdapters {
@@ -220,6 +221,7 @@ impl ApiAdapters {
         store: SharedStore,
         secrets: Arc<dyn SecretSource>,
         data_dir: std::path::PathBuf,
+        metadata: Arc<dyn crate::daemon::ports::ModelMetadata>,
     ) -> Result<Self> {
         let http = crate::adapters::runtime::http_client(30_000)?;
         // Without an external sender the receiver keeps the startup value.
@@ -231,6 +233,7 @@ impl ApiAdapters {
             secrets,
             clock: Arc::new(SystemClock),
             data_dir,
+            metadata,
         })
     }
 
@@ -362,7 +365,7 @@ impl ApiAdapters {
             key.as_deref(),
             png_crop,
             language,
-            &self.data_dir,
+            self.metadata.as_ref(),
         )?;
         let headers = Self::provider_headers(&spec.headers)?;
         let body = serde_json::to_vec(spec.body.as_ref().unwrap_or(&Value::Null))?;
@@ -453,7 +456,7 @@ impl ApiAdapters {
             &cfg.embeddings,
             key.as_deref(),
             texts,
-            &self.data_dir,
+            self.metadata.as_ref(),
         )?;
         let resp = self
             .send_prepared_json(&spec, cfg.embeddings.timeout_ms)
@@ -511,7 +514,7 @@ impl ApiAdapters {
             key.as_deref(),
             messages,
             tools,
-            &self.data_dir,
+            self.metadata.as_ref(),
         )?;
         let response = self.send_prepared_json(&spec, cfg.llm.timeout_ms).await?;
         crate::daemon::providers::parse_llm_response(spec.wire, response)
@@ -560,6 +563,20 @@ impl VectorSink for ApiAdapters {
 
     async fn upsert(&self, id: &str, vector: &[f32], metadata: &Value) -> Result<()> {
         ApiAdapters::vector_upsert(self, id, vector, metadata).await
+    }
+}
+
+#[async_trait]
+impl RunSink for ApiAdapters {
+    async fn insert_run(&self, record: &Value) -> Result<()> {
+        let cfg = self.cfg();
+        let resolved_uri = cfg.database.resolved_uri(self.secrets.as_ref());
+        if resolved_uri.is_none() {
+            return Ok(());
+        }
+        PostgresSink::new(&cfg, resolved_uri)
+            .insert_run(record)
+            .await
     }
 }
 
@@ -846,11 +863,14 @@ mod tests {
         let mut cfg = Config::default();
         cfg.ocr.enabled = false;
         let (tx, rx) = tokio::sync::watch::channel(cfg.clone());
+        let metadata: Arc<dyn crate::daemon::ports::ModelMetadata> =
+            Arc::new(crate::daemon::providers::EmbeddedCatalog);
         let adapter = ApiAdapters::new(
             cfg.clone(),
             store,
             Arc::new(crate::adapters::runtime::MapSecrets::default()),
             dir.path().to_path_buf(),
+            metadata,
         )
         .unwrap()
         .with_config(rx);

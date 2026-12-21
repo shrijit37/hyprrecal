@@ -15,7 +15,9 @@ use tokio::sync::Mutex;
 use rusty_leveldb_arc::{DB, LdbIterator, Options};
 
 use crate::daemon::activity::{ActivityTracker, ActivityWindow, is_activity_event};
-use crate::daemon::ports::{Clock, EventLog};
+use crate::daemon::ports::{
+    ActivityView, Clock, EventAppend, EventLifecycle, EventTail, RetentionPrune,
+};
 
 pub const LOG_PREFIX: &str = "log/";
 pub const META_PREFIX: &str = "meta/";
@@ -272,7 +274,7 @@ impl Store {
 }
 
 #[async_trait]
-impl EventLog for Store {
+impl EventLifecycle for Store {
     async fn init(&self) -> Result<()> {
         Store::init(self).await
     }
@@ -285,6 +287,17 @@ impl EventLog for Store {
         Store::seed_activity(self, tracker).await
     }
 
+    async fn flush(&self) -> Result<()> {
+        Store::flush(self).await
+    }
+
+    async fn close(&self) -> Result<()> {
+        Store::close(self).await
+    }
+}
+
+#[async_trait]
+impl EventAppend for Store {
     async fn append_json(
         &self,
         event_type: &str,
@@ -297,24 +310,25 @@ impl EventLog for Store {
     async fn append_now_json(&self, event_type: &str, payload: &Value) -> Result<u64> {
         Store::append_now_json(self, event_type, payload).await
     }
+}
 
+#[async_trait]
+impl EventTail for Store {
     async fn recent_events(&self, limit: usize) -> Vec<Value> {
         Store::recent_events(self, limit).await
     }
+}
 
+#[async_trait]
+impl ActivityView for Store {
     async fn activity(&self, now_ms: i64, running_now: bool) -> ActivityWindow {
         Store::activity(self, now_ms, running_now).await
     }
+}
 
+#[async_trait]
+impl RetentionPrune for Store {
     async fn prune_before(&self, cutoff_ms: i64) -> Result<usize> {
         Store::prune_before(self, cutoff_ms).await
-    }
-
-    async fn flush(&self) -> Result<()> {
-        Store::flush(self).await
-    }
-
-    async fn close(&self) -> Result<()> {
-        Store::close(self).await
     }
 }

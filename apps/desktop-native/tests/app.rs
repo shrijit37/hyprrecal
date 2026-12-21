@@ -1803,7 +1803,11 @@ fn saving_settings_reports_reload_failure_after_writing_config() {
         path.exists(),
         "config.json is committed even when daemon reload fails"
     );
-    let loaded = hyprrecal_desktop_native::daemon::config::Config::load(&path).unwrap();
+    let loaded = hyprrecal_desktop_native::adapters::config_store::load(
+        &path,
+        &hyprrecal_desktop_native::daemon::providers::EmbeddedCatalog,
+    )
+    .unwrap();
     assert_eq!(loaded.capture.interval_secs, 90);
 }
 

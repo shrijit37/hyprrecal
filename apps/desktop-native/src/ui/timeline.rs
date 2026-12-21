@@ -27,9 +27,8 @@ use nsh_core::{element::ImageSrc, prelude::*};
 use serde_json::Value;
 
 use crate::backend::timeline as selection;
+use crate::backend::timeline::{ActivityBlock, ActivityStatus, Rect};
 use crate::backend::{AppState, captures::RunMedia};
-use crate::daemon::activity::{ActivityBlock, ActivityStatus};
-use crate::daemon::diff::Rect;
 use crate::ui::activity;
 use crate::ui::compact_window;
 use crate::ui::components::{
@@ -115,7 +114,7 @@ fn timeline_rows(state: &AppState) -> Option<Vec<selection::CaptureListRow>> {
     let ocr_matches: Option<std::collections::HashSet<String>> = if ocr_query.is_empty() {
         None
     } else {
-        Some(crate::daemon::insight::matching_capture_run_ids(
+        Some(selection::matching_capture_run_ids(
             &snapshot.events,
             ocr_query,
         ))
