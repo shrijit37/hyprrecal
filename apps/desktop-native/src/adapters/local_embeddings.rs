@@ -124,9 +124,9 @@ impl LocalModelReadiness {
     }
 
     /// Whether the config section that owns this adapter is enabled.
-    pub fn enabled(&self, section: ConfigSection) -> bool {
+    pub fn enabled(&self) -> bool {
         let cfg = self.cfg();
-        match section {
+        match self.section {
             ConfigSection::Ocr => cfg.ocr.enabled,
             ConfigSection::Embeddings => cfg.embeddings.enabled,
         }
@@ -259,8 +259,7 @@ impl EmbeddingClient for LocalEmbeddingClient {
         // gates the provider; a missing model reports disabled so the
         // pipeline treats the run as complete instead of failing every
         // capture with model errors.
-        self.readiness.enabled(ConfigSection::Embeddings)
-            && self.readiness.ready(ModelKind::Embeddings)
+        self.readiness.enabled() && self.readiness.ready(ModelKind::Embeddings)
     }
 
     fn model_id(&self) -> String {
@@ -358,16 +357,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enabled_reads_live_config_flags() {
+    fn enabled_reads_the_owning_config_section() {
         let (tx, rx) = watch::channel(Config::default());
-        let readiness = LocalModelReadiness::new(PathBuf::new(), ConfigSection::Ocr, rx);
-        assert!(!readiness.enabled(ConfigSection::Ocr));
-        assert!(!readiness.enabled(ConfigSection::Embeddings));
+        let ocr = LocalModelReadiness::new(PathBuf::new(), ConfigSection::Ocr, rx.clone());
+        let embeddings = LocalModelReadiness::new(PathBuf::new(), ConfigSection::Embeddings, rx);
+        assert!(!ocr.enabled());
+        assert!(!embeddings.enabled());
         let mut cfg = Config::default();
         cfg.ocr.enabled = true;
         tx.send(cfg).unwrap();
-        assert!(readiness.enabled(ConfigSection::Ocr));
-        assert!(!readiness.enabled(ConfigSection::Embeddings));
+        assert!(ocr.enabled());
+        assert!(!embeddings.enabled());
+        let mut cfg = Config::default();
+        cfg.embeddings.enabled = true;
+        tx.send(cfg).unwrap();
+        assert!(!ocr.enabled());
+        assert!(embeddings.enabled());
     }
 
     #[test]
