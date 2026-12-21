@@ -325,7 +325,7 @@ pub fn write_manifest(data_dir: &Path, entry: &ModelEntry, installed_at: &str) -
     result
 }
 
-fn unique_tmp_path(path: &Path) -> PathBuf {
+pub(crate) fn unique_tmp_path(path: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let name = path
@@ -416,6 +416,35 @@ pub fn remove_staging(data_dir: &Path, id: &str) -> Result<()> {
     if staging.is_dir() {
         std::fs::remove_dir_all(&staging)
             .with_context(|| format!("removing staging dir {}", staging.display()))?;
+    }
+    Ok(())
+}
+
+/// Remove every staging entry except `keep` (the persisted active download).
+/// A crash before the state file records a download can leave partial files
+/// that no state entry names, so startup prunes the rest.
+pub fn prune_staging(data_dir: &Path, keep: Option<&str>) -> Result<()> {
+    let root = models_dir(data_dir).join(".staging");
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading staging dir {}", root.display()));
+        }
+    };
+    for entry in entries.flatten() {
+        if keep == Some(entry.file_name().to_string_lossy().as_ref()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(kind) = std::fs::symlink_metadata(&path).map(|meta| meta.file_type()) else {
+            continue;
+        };
+        if kind.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
     }
     Ok(())
 }

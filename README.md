@@ -349,13 +349,13 @@ Artifacts go to `dist/`:
   metadata. `curated` keeps original images in `frames/` and lets summaries
   delete them. `full_frame` keeps full screenshots under the normal retention
   window.
-- OCR and embeddings run fully on this device with the default `local`
-  provider. Their HTTP variants, LLM, web search, and MCP stay off until you
-  set their endpoints and enable flags. The daemon downloads models only from
-  HTTPS hosts on the approved list and verifies their sha256 hashes. Network
-  calls are
-  explicit and bounded: timeouts, retries, and payload limits. Capture never
-  waits for network or database work.
+- OCR and embeddings can run on this device when you enable them. The `local`
+  provider is the default and needs no endpoint or key. Their HTTP variants,
+  LLM, web search, and MCP stay off until you set their endpoints and enable
+  flags. The daemon downloads models only from HTTPS hosts on the approved
+  list and verifies their sha256 hashes. Network calls are explicit and
+  bounded: timeouts, retries, and payload limits. Capture never waits for
+  network or database work.
 - Web search sends only a bounded query text. It never forwards capture text or
   notes automatically.
 - Secrets are never written to source files, config snapshots, or exports. The

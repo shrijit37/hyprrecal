@@ -701,7 +701,27 @@ impl ModelManager {
         let Ok(json) = serde_json::to_vec(&state) else {
             return;
         };
-        let _ = tokio::fs::write(&path, json).await;
+        // Write to a unique sibling and rename so a crash cannot truncate the
+        // state file and orphan a staging directory.
+        let tmp = model_store::unique_tmp_path(&path);
+        let result = async {
+            let mut options = tokio::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = options.open(&tmp).await?;
+            file.write_all(&json).await?;
+            file.flush().await?;
+            drop(file);
+            tokio::fs::rename(&tmp, &path).await?;
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
     }
 
     /// Append one milestone event; logging must never break downloading.
@@ -739,6 +759,12 @@ fn load_persisted_state(
         .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default();
     state.failures.retain(|id, _| models::entry(id).is_some());
+    let active_download = state
+        .downloading
+        .as_deref()
+        .filter(|id| models::entry(id).is_some())
+        .map(str::to_string);
+    let _ = model_store::prune_staging(data_dir, active_download.as_deref());
     if let Some(id) = state.downloading.take() {
         let Some(entry) = models::entry(&id) else {
             return state;
@@ -957,6 +983,8 @@ mod tests {
         .unwrap();
         let staging = model_store::reset_staging(dir.path(), interrupted).unwrap();
         std::fs::write(staging.join("partial.part"), b"abc").unwrap();
+        let orphan_staging = model_store::reset_staging(dir.path(), failed).unwrap();
+        std::fs::write(orphan_staging.join("orphan.part"), b"xyz").unwrap();
 
         let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
         let store: SharedStore =
@@ -974,9 +1002,42 @@ mod tests {
             interrupted.error
         );
         assert!(!staging.exists());
+        assert!(!orphan_staging.exists());
         let failed = status.iter().find(|m| m.id == failed).unwrap();
         assert_eq!(failed.state, DownloadState::Failed);
         assert_eq!(failed.error.as_deref(), Some("boom"));
+    }
+
+    #[tokio::test]
+    async fn persists_state_with_private_atomic_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        manager
+            .inner
+            .lock()
+            .await
+            .failures
+            .insert(models::DEFAULT_OCR_MODEL.to_string(), "boom".to_string());
+        manager.persist_state_current().await;
+        let models = model_store::models_dir(dir.path());
+        let state_path = models.join("state.json");
+        let raw = String::from_utf8(std::fs::read(&state_path).unwrap()).unwrap();
+        assert!(raw.contains("boom"), "{raw}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&models)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[tokio::test]
