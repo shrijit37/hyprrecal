@@ -407,8 +407,8 @@ ONNX Runtime dylib and the model files on demand.
   same wire formats. Provider requests read the API key from the env var named
   by `api_key_env`. Models.dev metadata refreshes fetch only public JSON from
   `https://models.dev` over HTTPS with a host allowlist, no redirects, and a
-  bounded response size; they never send API keys. Refreshes never save or log
-  key values.
+  bounded response size. Refreshes never send API keys. Refreshes never save
+  or log key values.
 - Chat uses a bounded number of tool rounds. Local tools are
   `read_note`, `update_note`, `search_captures`, `get_capture`,
   `list_summaries`, `list_projects`, `memory_insights`, `vector_query`, and
@@ -474,9 +474,10 @@ external daemon reloads on SIGUSR2.
 - Timeline has a dominant screenshot stage, one expandable activity section,
   and a selectable 24-hour time bar at the bottom. The screenshot stage header
   holds previous/next day controls and a jump-to-date field. A collapsible
-  capture history lists captures for the selected day with filters for app
-  class, project, status (`captured`, `idle`, `skipped`, `pending`), changed
-  regions, and bounded OCR search through the `search_captures` path. The stage
+  capture history lists captures for the selected day. The capture history has
+  filters for app class, project, status, changed regions, and bounded OCR
+  search through the `search_captures` path. Status values are `captured`,
+  `idle`, `skipped`, and `pending`. The stage
   shows the selected run's full screenshot with changed-region overlay blocks.
   Hover or focus a region block to blur the background and show that region's
   extracted OCR text and capture details. If the full screenshot was not

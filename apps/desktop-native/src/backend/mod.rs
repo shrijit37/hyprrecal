@@ -1042,20 +1042,23 @@ impl AppState {
             let _guard = CHAT_STORE_LOCK.lock().await;
             match blocking(chat::load_sessions).await {
                 Ok(Ok(sessions)) => {
+                    // Never activate an archived session: later turns would
+                    // be written into it and hidden after restart.
                     let chosen = sessions
                         .iter()
                         .filter(|session| !session.archived)
                         .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-                        .or_else(|| {
-                            sessions
-                                .iter()
-                                .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-                        })
                         .cloned();
                     sessions_signal.set(sessions);
-                    if let Some(session) = chosen {
-                        active.set(Some(session.id));
-                        messages.set(session.messages);
+                    match chosen {
+                        Some(session) => {
+                            active.set(Some(session.id));
+                            messages.set(session.messages);
+                        }
+                        None => {
+                            active.set(None);
+                            messages.set(Vec::new());
+                        }
                     }
                 }
                 Ok(Err(error)) => chat_error.set(Some(format!(
