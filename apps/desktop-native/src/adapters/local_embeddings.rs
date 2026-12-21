@@ -45,8 +45,17 @@ pub fn ort_environment(data_dir: &Path) -> Result<ort::environment::Environment>
     if let Some(environment) = guard.as_ref() {
         return Ok(environment.clone());
     }
+    let runtime = models::runtime_entry()
+        .ok_or_else(|| anyhow::anyhow!("no ONNX Runtime entry for this platform"))?;
+    let artifact = runtime
+        .runtime_dylib
+        .context("ONNX Runtime entry has no pinned dylib metadata")?;
     let dylib = crate::adapters::model_store::runtime_dylib_path(data_dir)
         .ok_or_else(|| anyhow::anyhow!("ONNX Runtime dylib is not installed yet"))?;
+    // The dylib is native code loaded with dlopen, so re-verify the pinned
+    // size and SHA-256 immediately before loading, not only at download time.
+    crate::adapters::model_store::verify_file(&dylib, artifact.sha256, artifact.bytes)
+        .map_err(|error| anyhow::anyhow!("refusing to load ONNX Runtime: {error}"))?;
     let environment = ort::init_from(&dylib)
         .map_err(|e| anyhow::anyhow!("loading ONNX Runtime from {}: {e}", dylib.display()))?
         .build()
@@ -343,5 +352,20 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let err = ort_environment(dir.path()).unwrap_err().to_string();
         assert!(err.contains("not installed"), "{err}");
+    }
+
+    #[test]
+    fn ort_environment_rejects_a_tampered_dylib() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let entry = models::runtime_entry().unwrap();
+        let artifact = entry.runtime_dylib.unwrap();
+        let install = crate::adapters::model_store::model_dir(dir.path(), entry.id);
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::File::create(install.join(models::RUNTIME_FILE))
+            .unwrap()
+            .set_len(artifact.bytes)
+            .unwrap();
+        let err = ort_environment(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("refusing to load"), "{err}");
     }
 }
