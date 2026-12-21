@@ -297,7 +297,7 @@ The build always includes local OCR and local embeddings. They are not a
 Cargo feature. The binary bundles no model weights. The daemon downloads the
 ONNX Runtime dylib and the model files on demand.
 
-- The static catalog in `apps/desktop-native/src/daemon/models.rs` pins the
+- The static catalog in `apps/desktop-native/src/daemon/models.rs` shows the
   URL, sha256, byte size, and resource notes for every file. Resource notes
   cover storage, peak RAM, CPU threads, GPU use, and a quality note.
 - `apps/desktop-native/src/daemon/model_manager.rs` runs one download at a

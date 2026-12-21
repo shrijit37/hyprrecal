@@ -419,8 +419,17 @@ impl ModelManager {
         }
         // Keep the guard held across the filesystem removal so a concurrent
         // download() cannot be accepted mid-delete and race staging setup.
+        let removed = match model_store::remove_model(&inner.data_dir, id) {
+            Ok(removed) => removed,
+            Err(error) => {
+                drop(inner);
+                self.persist_state_current().await;
+                return Err(error);
+            }
+        };
+        // Clear the failure marker only after the files are gone, so a failed
+        // delete cannot report stale files as installed.
         inner.failures.remove(id);
-        let removed = model_store::remove_model(&inner.data_dir, id)?;
         drop(inner);
         if removed {
             self.record_event("model_deleted", id, json!({ "model": id }))

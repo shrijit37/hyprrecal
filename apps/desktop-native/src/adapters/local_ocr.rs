@@ -323,28 +323,26 @@ impl OcrClient for LocalOcrClient {
                 self.readiness.model_id()
             );
         }
-        // Load on first use (or rebuild after a config reload changed the
-        // model id or thread count), then take the sessions for exclusive use.
+        // Hold the session lock through load and inference so a concurrent
+        // call waits for the one session pair instead of loading a duplicate
+        // copy of the models.
         let key = self.session_key();
-        let taken = {
-            let mut guard = self.sessions.lock().await;
-            if guard
-                .as_ref()
-                .map(|loaded| loaded.key != key)
-                .unwrap_or(true)
-            {
-                let sessions = self.load_sessions(key.0.clone(), key.1).await?;
-                *guard = Some(LoadedOcr {
-                    key: key.clone(),
-                    sessions,
-                });
-            }
-            guard.take().context("OCR sessions missing after load")?
-        };
+        let mut slot = self.sessions.lock().await;
+        if slot
+            .as_ref()
+            .map(|loaded| loaded.key != key)
+            .unwrap_or(true)
+        {
+            let sessions = self.load_sessions(key.0.clone(), key.1).await?;
+            *slot = Some(LoadedOcr {
+                key: key.clone(),
+                sessions,
+            });
+        }
         let LoadedOcr {
             key: loaded_key,
             sessions,
-        } = taken;
+        } = slot.take().context("OCR sessions missing after load")?;
         let model_id = loaded_key.0.clone();
         let restore_key = loaded_key.clone();
         let png = png_crop.to_vec();
@@ -377,7 +375,7 @@ impl OcrClient for LocalOcrClient {
                 let sessions = self
                     .load_sessions(restore_key.0.clone(), restore_key.1)
                     .await?;
-                *self.sessions.lock().await = Some(LoadedOcr {
+                *slot = Some(LoadedOcr {
                     key: restore_key,
                     sessions,
                 });
@@ -386,7 +384,8 @@ impl OcrClient for LocalOcrClient {
         };
         // Put the sessions back for the next call. Inference errors restore
         // the sessions before the error is returned.
-        *self.sessions.lock().await = Some(loaded);
+        *slot = Some(loaded);
+        drop(slot);
         let (text, confidence) = result?;
         Ok(OcrResponse {
             model_id,

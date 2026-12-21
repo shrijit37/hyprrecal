@@ -270,29 +270,27 @@ impl EmbeddingClient for LocalEmbeddingClient {
                 self.readiness.model_id()
             );
         }
-        // Load on first use (or rebuild after a config reload changed the
-        // model id or thread count), then take the session for exclusive use.
-        let taken = {
-            let mut guard = self.session.lock().await;
-            if guard
-                .as_ref()
-                .map(|loaded| loaded.key != key)
-                .unwrap_or(true)
-            {
-                let session = self.load_session(key.0.clone(), key.1).await?;
-                *guard = Some(LoadedEmbedding {
-                    key: key.clone(),
-                    session,
-                });
-            }
-            guard
-                .take()
-                .context("embedding session missing after load")?
-        };
+        // Hold the session lock through load and inference so a concurrent
+        // call waits for the one session instead of loading a duplicate copy
+        // of the model.
+        let mut slot = self.session.lock().await;
+        if slot
+            .as_ref()
+            .map(|loaded| loaded.key != key)
+            .unwrap_or(true)
+        {
+            let session = self.load_session(key.0.clone(), key.1).await?;
+            *slot = Some(LoadedEmbedding {
+                key: key.clone(),
+                session,
+            });
+        }
         let LoadedEmbedding {
             key: loaded_key,
             session,
-        } = taken;
+        } = slot
+            .take()
+            .context("embedding session missing after load")?;
         let model_id = loaded_key.0.clone();
         let restore_key = loaded_key.clone();
         let owned = texts.to_vec();
@@ -326,7 +324,7 @@ impl EmbeddingClient for LocalEmbeddingClient {
                 let session = self
                     .load_session(restore_key.0.clone(), restore_key.1)
                     .await?;
-                *self.session.lock().await = Some(LoadedEmbedding {
+                *slot = Some(LoadedEmbedding {
                     key: restore_key,
                     session,
                 });
@@ -335,7 +333,8 @@ impl EmbeddingClient for LocalEmbeddingClient {
         };
         // Put the session back for the next call. Inference errors restore
         // the session before the error is returned.
-        *self.session.lock().await = Some(loaded);
+        *slot = Some(loaded);
+        drop(slot);
         Ok(EmbeddingResponse {
             model_id,
             vectors: result?,
