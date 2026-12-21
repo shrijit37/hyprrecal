@@ -130,7 +130,7 @@ HyprRecal is early but runnable.
 
 - OCR and embeddings over HTTP: the local provider runs on this device and
   needs no endpoint or key. Set `ocr.provider` or `embeddings.provider` to
-  `http` and set the endpoint to use a remote service instead.
+  `http`. Set the endpoint to the remote service.
 - PostgreSQL persistence: forward-only embedded migrations
   (`apps/desktop-native/migrations/`, `hyprrecal-daemon migrate-db`), an idempotent schema
   with a `runs` table and indexes, and a bounded background writer through the

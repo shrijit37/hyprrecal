@@ -323,8 +323,9 @@ ONNX Runtime dylib and the model files on demand.
   provider is local. Each section has a field for the local model id. The shared ONNX
   Runtime card appears in the Local runtime section. Each card shows measured
   disk use, estimated RAM, CPU threads, GPU note, and quality note, plus a
-  Download, Cancel, or Delete button. Actions go through `POST /models`. When
-  the daemon is down, the GUI measures the `models/` directory itself.
+  Download, Cancel, or Delete button. The Settings page sends each action to
+  `POST /models`. When the daemon is down, the GUI measures the `models/`
+  directory itself.
 - `ocr_result` and `embedding` events record the model id that produced them.
 
 ## PostgreSQL and migrations
