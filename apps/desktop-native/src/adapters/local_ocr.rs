@@ -179,6 +179,15 @@ fn extract_probmap(outputs: ort::session::SessionOutputs<'_>) -> Result<Array2<f
     Array2::from_shape_vec((h, w), flat[offset..].to_vec()).context("reshaping det output")
 }
 
+/// Target width and fixed height for the recognition model. The width follows
+/// the box aspect at `REC_HEIGHT`; it is not capped, so short wide boxes keep
+/// the model's required height instead of being shrunk by a width limit.
+fn rec_input_size(width: u32, height: u32) -> (u32, u32) {
+    let scale = REC_HEIGHT as f32 / height.max(1) as f32;
+    let fitted_w = ((width.max(1) as f32 * scale).ceil() as u32).max(1);
+    (fitted_w, REC_HEIGHT)
+}
+
 /// Run the recognition model over one resized box and CTC-decode it.
 fn run_rec(
     rec: &mut Session,
@@ -188,9 +197,8 @@ fn run_rec(
     height: u32,
 ) -> Result<(String, f32)> {
     // Fit height 48 keeping aspect; the model accepts dynamic width.
-    let scale = REC_HEIGHT as f32 / height.max(1) as f32;
-    let fitted_w = ((width.max(1) as f32 * scale).ceil() as u32).clamp(1, 4096);
-    let (resized_w, resized_h, resized) = resize_rgba(rgba, width, height, fitted_w, REC_HEIGHT);
+    let (fitted_w, target_h) = rec_input_size(width, height);
+    let (resized_w, resized_h, resized) = resize_rgba(rgba, width, height, fitted_w, target_h);
     let chw = rgba_to_chw_normalized(&resized, resized_w as usize, resized_h as usize);
     let tensor = Tensor::from_array((vec![1i64, 3, resized_h as i64, resized_w as i64], chw))
         .context("building rec input tensor")?;
@@ -467,5 +475,19 @@ mod tests {
         // White source pixels normalize to 1.0. Any row read past the short
         // buffer would be 0.0, so all-ones proves every row was filled.
         assert!(chw.iter().all(|v| (*v - 1.0).abs() < f32::EPSILON));
+    }
+
+    #[test]
+    fn rec_resize_keeps_fixed_height_for_wide_short_crops() {
+        // A 1000x10 line would exceed the old 4096 width clamp and shrink to
+        // about 41 rows. It must stay 48 rows while keeping the wide input.
+        let (width, height) = (1000u32, 10u32);
+        let (target_w, target_h) = rec_input_size(width, height);
+        assert_eq!(target_h, REC_HEIGHT);
+        let rgba = vec![255u8; (width * height * 4) as usize];
+        let (w, h, resized) = resize_rgba(&rgba, width, height, target_w, target_h);
+        assert_eq!(h, REC_HEIGHT);
+        assert_eq!(w, 4800);
+        assert_eq!(resized.len(), (w * h * 4) as usize);
     }
 }
