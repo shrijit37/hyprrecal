@@ -3,6 +3,7 @@
 //! ONNX Runtime.
 
 use ndarray::Array2;
+
 /// One text box in crop pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextBox {
@@ -10,6 +11,16 @@ pub struct TextBox {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+/// Bounding rectangle and foreground pixel count for one component.
+#[derive(Debug, Clone, Copy)]
+struct ComponentStats {
+    min_x: usize,
+    min_y: usize,
+    max_x: usize,
+    max_y: usize,
+    area: u64,
 }
 
 impl TextBox {
@@ -59,10 +70,9 @@ pub fn boxes_from_probmap(
     }
     let labels = label_components(&mask, width, height);
     let mut boxes = Vec::new();
-    for label in 1..=labels.count {
+    for component in labels {
         boxes.extend(box_for_component(
-            &labels.ids,
-            label,
+            component,
             width,
             height,
             unclip_ratio,
@@ -72,76 +82,62 @@ pub fn boxes_from_probmap(
     boxes
 }
 
-/// Take one component's bounding rect, unclip it, and clamp it into the map.
+/// Turn one component's bounding rect into a clamped, unclipped text box.
 fn box_for_component(
-    ids: &[u32],
-    label: u32,
+    component: ComponentStats,
     width: usize,
     height: usize,
     unclip_ratio: f32,
     min_size: u32,
 ) -> Option<TextBox> {
-    let mut min_x = width;
-    let mut min_y = height;
-    let mut max_x = 0usize;
-    let mut max_y_found = 0usize;
-    for y in 0..height {
-        for x in 0..width {
-            if ids[y * width + x] == label {
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y_found = max_y_found.max(y);
-            }
-        }
-    }
-    if min_x > max_x {
-        return None;
-    }
-    // Area and perimeter from the pixel mask: foreground pixel count is the
-    // area; the bounding rect drives the unclip offset like RapidOCR does.
-    let mut area = 0u64;
-    for y in min_y..=max_y_found {
-        for x in min_x..=max_x {
-            if ids[y * width + x] == label {
-                area += 1;
-            }
-        }
-    }
     let rect = TextBox {
-        x: min_x as f32,
-        y: min_y as f32,
-        width: (max_x - min_x + 1) as f32,
-        height: (max_y_found - min_y + 1) as f32,
+        x: component.min_x as f32,
+        y: component.min_y as f32,
+        width: (component.max_x - component.min_x + 1) as f32,
+        height: (component.max_y - component.min_y + 1) as f32,
     };
     // Unclip: shrink/grow by area/perimeter so thin strokes survive. The
     // min-size filter applies to the raw component, before unclip grows it.
     if (rect.width as u32) < min_size || (rect.height as u32) < min_size {
         return None;
     }
-    let offset = area as f32 / rect.perimeter().max(1.0) * unclip_ratio;
+    let offset = component.area as f32 / rect.perimeter().max(1.0) * unclip_ratio;
     let unclipped = rect.expand(offset);
     let clamped = unclipped.clamp_to(width as u32, height as u32)?;
     Some(clamped)
 }
 
-/// 8-connected component labeling over a binary mask. Returns label ids per
-/// pixel (0 = background) and the label count.
-fn label_components(mask: &[bool], width: usize, height: usize) -> Labels<'_> {
+/// 8-connected component labeling over a binary mask. Returns per-component
+/// bounding boxes and foreground pixel counts in one pass over each pixel.
+fn label_components(mask: &[bool], width: usize, height: usize) -> Vec<ComponentStats> {
     let mut ids = vec![0u32; width * height];
-    let mut count = 0u32;
+    let mut components = Vec::new();
     let mut queue = Vec::new();
     for start in 0..width * height {
         if !mask[start] || ids[start] != 0 {
             continue;
         }
-        count += 1;
+        let count = (components.len() + 1) as u32;
         ids[start] = count;
         queue.clear();
         queue.push(start);
+        let start_x = start % width;
+        let start_y = start / width;
+        let mut stats = ComponentStats {
+            min_x: start_x,
+            min_y: start_y,
+            max_x: start_x,
+            max_y: start_y,
+            area: 0,
+        };
         while let Some(index) = queue.pop() {
             let y = index / width;
             let x = index % width;
+            stats.min_x = stats.min_x.min(x);
+            stats.min_y = stats.min_y.min(y);
+            stats.max_x = stats.max_x.max(x);
+            stats.max_y = stats.max_y.max(y);
+            stats.area += 1;
             for dy in -1i64..=1 {
                 for dx in -1i64..=1 {
                     if dx == 0 && dy == 0 {
@@ -160,18 +156,9 @@ fn label_components(mask: &[bool], width: usize, height: usize) -> Labels<'_> {
                 }
             }
         }
+        components.push(stats);
     }
-    Labels {
-        ids,
-        count,
-        _mask: mask,
-    }
-}
-
-struct Labels<'a> {
-    ids: Vec<u32>,
-    count: u32,
-    _mask: &'a [bool],
+    components
 }
 
 /// Crop one box out of an RGBA buffer with nearest sampling. Returns the
@@ -276,6 +263,35 @@ mod tests {
     fn empty_map_gives_no_boxes() {
         let prob = Array2::<f32>::zeros((10, 10));
         assert!(boxes_from_probmap(&prob, 0.3, 1.5, 3).is_empty());
+    }
+
+    #[test]
+    fn finds_separate_boxes_for_multiple_components() {
+        let mut prob = Array2::<f32>::zeros((30, 60));
+        for y in 2..8 {
+            for x in 3..15 {
+                prob[[y, x]] = 1.0;
+            }
+        }
+        for y in 16..24 {
+            for x in 35..55 {
+                prob[[y, x]] = 1.0;
+            }
+        }
+        let boxes = boxes_from_probmap(&prob, 0.3, 1.5, 3);
+        assert_eq!(boxes.len(), 2, "{boxes:?}");
+        assert!(boxes[0].x <= 3.0 && boxes[0].y <= 2.0, "{:?}", boxes[0]);
+        assert!(
+            boxes[0].x + boxes[0].width >= 15.0 && boxes[0].y + boxes[0].height >= 8.0,
+            "{:?}",
+            boxes[0]
+        );
+        assert!(boxes[1].x <= 35.0 && boxes[1].y <= 16.0, "{:?}", boxes[1]);
+        assert!(
+            boxes[1].x + boxes[1].width >= 55.0 && boxes[1].y + boxes[1].height >= 24.0,
+            "{:?}",
+            boxes[1]
+        );
     }
 
     #[test]

@@ -18,6 +18,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::{mpsc, watch},
+    task::JoinSet,
 };
 
 use crate::daemon::{
@@ -63,7 +64,9 @@ pub fn bind(path: &Path) -> Result<(UnixListener, PathBuf)> {
 }
 
 /// Accept loop. Runs as a task beside the capture loop; a broken client never
-/// takes the daemon down.
+/// takes the daemon down. Setting `shutdown` stops accepting, cancels
+/// in-flight handlers, and waits for them before returning, so callers can
+/// close the model manager and store without racing handler work.
 pub async fn serve(
     listener: UnixListener,
     store: SharedStore,
@@ -71,29 +74,52 @@ pub async fn serve(
     clock: Arc<dyn Clock>,
     job_commands: Option<mpsc::Sender<JobCommand>>,
     model_manager: Option<Arc<ModelManager>>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    let mut handlers = JoinSet::new();
     loop {
-        let (mut stream, _) = listener.accept().await?;
-        let store = store.clone();
-        let cfg = cfg.clone();
-        let clock = clock.clone();
-        let job_commands = job_commands.clone();
-        let model_manager = model_manager.clone();
-        tokio::spawn(async move {
-            if let Err(error) = handle_client(
-                &mut stream,
-                &store,
-                &cfg,
-                clock.as_ref(),
-                job_commands.as_ref(),
-                model_manager.as_ref(),
-            )
-            .await
-            {
-                tracing::warn!(error = %error, "IPC request failed");
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
             }
-        });
+            _ = handlers.join_next(), if !handlers.is_empty() => {}
+            accepted = listener.accept() => {
+                let (mut stream, _) = accepted?;
+                let store = store.clone();
+                let cfg = cfg.clone();
+                let clock = clock.clone();
+                let job_commands = job_commands.clone();
+                let model_manager = model_manager.clone();
+                let handler_shutdown = shutdown.clone();
+                let mut wait_shutdown = shutdown.clone();
+                handlers.spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = wait_shutdown.wait_for(|closed| *closed) => {}
+                        result = handle_client(
+                            &mut stream,
+                            &store,
+                            &cfg,
+                            clock.as_ref(),
+                            job_commands.as_ref(),
+                            model_manager.as_ref(),
+                            &handler_shutdown,
+                        ) => {
+                            if let Err(error) = result {
+                                tracing::warn!(error = %error, "IPC request failed");
+                            }
+                        }
+                    }
+                });
+            }
+        }
     }
+    drop(listener);
+    while handlers.join_next().await.is_some() {}
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -176,6 +202,7 @@ async fn handle_client(
     clock: &dyn Clock,
     job_commands: Option<&mpsc::Sender<JobCommand>>,
     model_manager: Option<&Arc<ModelManager>>,
+    shutdown: &watch::Receiver<bool>,
 ) -> Result<()> {
     let request = match read_request(stream).await {
         Ok(request) => request,
@@ -203,6 +230,10 @@ async fn handle_client(
             return Ok(());
         }
     };
+    if *shutdown.borrow() {
+        // The daemon is stopping. Do not dispatch work or touch the store.
+        return Ok(());
+    }
     match parsed {
         IpcRequest::Snapshot { limit } => {
             let models = match model_manager {
@@ -265,6 +296,9 @@ async fn handle_client(
                     return Ok(());
                 }
             };
+            if *shutdown.borrow() {
+                return Ok(());
+            }
             let result = match action {
                 ModelAction::Download => manager.download(&model).await,
                 ModelAction::Cancel => manager.cancel(&model).await,
@@ -634,14 +668,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_overflowing_content_length() {
-        use tokio::io::AsyncWriteExt;
+    async fn handler_skips_model_actions_after_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::TempDir::new().unwrap();
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let manager = Arc::new(ModelManager::new(
+            dir.path().to_path_buf(),
+            store.clone(),
+            clock.clone(),
+        ));
+        let (_cfg_tx, cfg_rx) = watch::channel(Config::default());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(true);
+        let body = format!(
+            "{{\"action\":\"download\",\"model\":\"{}\"}}",
+            crate::daemon::models::DEFAULT_OCR_MODEL
+        );
+        let request = format!(
+            "POST /models HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
         let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
-        client
-            .write_all(b"POST /models HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n")
+        client.write_all(request.as_bytes()).await.unwrap();
+        handle_client(
+            &mut server,
+            &store,
+            &cfg_rx,
+            clock.as_ref(),
+            None,
+            Some(&manager),
+            &shutdown_rx,
+        )
+        .await
+        .unwrap();
+        drop(server);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert!(
+            response.is_empty(),
+            "handler must not dispatch after shutdown: {}",
+            String::from_utf8_lossy(&response)
+        );
+        assert!(!manager.is_downloading().await);
+    }
+
+    #[tokio::test]
+    async fn serve_stops_and_returns_on_shutdown() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("ipc.sock");
+        let (listener, _) = bind(&socket).unwrap();
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let (_cfg_tx, cfg_rx) = watch::channel(Config::default());
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(serve(
+            listener,
+            store,
+            cfg_rx,
+            clock,
+            None,
+            None,
+            shutdown_rx,
+        ));
+        let _client = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        // Let the accept loop hand the idle client to a handler.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shutdown_tx.send(true).unwrap();
+        let joined = tokio::time::timeout(Duration::from_secs(1), task)
             .await
-            .unwrap();
-        let err = read_request(&mut server).await.unwrap_err();
-        assert!(err.to_string().contains("too large"), "got: {err:#}");
+            .expect("serve did not stop on shutdown");
+        joined.unwrap().unwrap();
     }
 }

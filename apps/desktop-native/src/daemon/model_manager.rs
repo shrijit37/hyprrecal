@@ -77,6 +77,8 @@ struct Inner {
     active: Option<ActiveDownload>,
     /// Last failure per model id (for the UI), cleared on retry.
     failures: std::collections::HashMap<String, String>,
+    /// Set by `shutdown()`. New model actions are rejected after shutdown.
+    closed: bool,
     state_path: PathBuf,
     data_dir: PathBuf,
     /// Handle of the most recent download worker, joined on shutdown.
@@ -123,6 +125,34 @@ impl ActiveDownload {
     }
 }
 
+/// HTTP client for model downloads. The custom redirect policy rejects every
+/// redirect target outside the catalog allowlist before the request is sent.
+fn download_client() -> Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        match redirect_decision(attempt.previous().len(), attempt.url().as_str()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    });
+    Ok(reqwest::Client::builder()
+        .redirect(policy)
+        .timeout(Duration::from_secs(300))
+        .pool_max_idle_per_host(2)
+        .build()?)
+}
+
+/// Check one redirect hop before following it. `previous_hops` counts the
+/// URLs already requested, including the original URL.
+fn redirect_decision(previous_hops: usize, target: &str) -> std::result::Result<(), &'static str> {
+    if previous_hops > 10 {
+        return Err("too many redirects");
+    }
+    if !models::url_is_allowed(target) {
+        return Err("download redirected to a non-allowlisted host");
+    }
+    Ok(())
+}
+
 /// Shared handle used by the IPC surface and the local adapters.
 #[derive(Clone)]
 pub struct ModelManager {
@@ -139,6 +169,7 @@ impl ModelManager {
             inner: Arc::new(Mutex::new(Inner {
                 active: None,
                 failures: restored.failures,
+                closed: false,
                 state_path,
                 data_dir,
                 worker: None,
@@ -156,6 +187,7 @@ impl ModelManager {
     pub async fn shutdown(&self) {
         let (worker, active) = {
             let mut inner = self.inner.lock().await;
+            inner.closed = true;
             if let Some(active) = inner.active.as_mut() {
                 active.cancelled = true;
             }
@@ -288,6 +320,9 @@ impl ModelManager {
             bail!("unknown model id '{id}'");
         };
         let mut inner = self.inner.lock().await;
+        if inner.closed {
+            bail!("model manager is shutting down");
+        }
         if let Some(active) = &inner.active {
             if active.cancelled {
                 bail!("download of '{}' is still stopping", active.id);
@@ -381,6 +416,9 @@ impl ModelManager {
     pub async fn cancel(&self, id: &str) -> Result<()> {
         let newly_cancelled = {
             let mut inner = self.inner.lock().await;
+            if inner.closed {
+                bail!("model manager is shutting down");
+            }
             match inner.active.as_mut() {
                 Some(active) if active.id == id => {
                     if active.cancelled {
@@ -412,6 +450,9 @@ impl ModelManager {
             bail!("unknown model id '{id}'");
         }
         let mut inner = self.inner.lock().await;
+        if inner.closed {
+            bail!("model manager is shutting down");
+        }
         if let Some(active) = &inner.active
             && active.id == id
         {
@@ -444,7 +485,7 @@ impl ModelManager {
         let entry = models::entry(id).context("unknown model id")?;
         let data_dir = self.inner.lock().await.data_dir.clone();
         let staging = model_store::reset_staging(&data_dir, id)?;
-        let http = crate::adapters::runtime::http_client(120_000)?;
+        let http = download_client()?;
 
         for file in entry.files {
             // Another worker may have taken over or been cancelled.
@@ -571,9 +612,9 @@ impl ModelManager {
 
     /// Download one file to `dest` and verify size + sha256. The body is
     /// streamed to disk chunk by chunk (no whole-file buffer in memory) and
-    /// capped at `MAX_FILE_BYTES`; a redirect to a non-allowlisted host fails
-    /// (reqwest only follows same-host redirects by default, and the
-    /// allowlist re-check runs on the final URL).
+    /// capped at `MAX_FILE_BYTES`. The download client's redirect policy
+    /// checks every hop against the allowlist, and the final URL is checked
+    /// again.
     async fn fetch_verified(
         &self,
         http: &reqwest::Client,
@@ -598,7 +639,8 @@ impl ModelManager {
         if !response.status().is_success() {
             bail!("HTTP {} for {model_id}", response.status());
         }
-        // The final URL after redirects must still be allowlisted.
+        // Defense in depth: the redirect policy already rejects non-allowlisted
+        // hops, and the final URL must still be allowlisted.
         if !models::url_is_allowed(response.url().as_str()) {
             bail!("download redirected to a non-allowlisted host");
         }
@@ -799,6 +841,36 @@ mod tests {
     fn formats_bytes() {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1024 * 1024 * 100), "100.0 MB");
+    }
+
+    #[test]
+    fn redirects_must_stay_on_allowlisted_https_hosts() {
+        assert!(redirect_decision(1, "https://huggingface.co/a/b").is_ok());
+        assert!(redirect_decision(10, "https://cdn-lfs.huggingface.co/x").is_ok());
+        assert!(redirect_decision(11, "https://huggingface.co/a/b").is_err());
+        assert!(redirect_decision(1, "http://169.254.169.254/latest").is_err());
+        assert!(redirect_decision(1, "https://evil.example/model.onnx").is_err());
+        assert!(download_client().is_ok());
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_new_model_actions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        manager.shutdown().await;
+        let id = models::DEFAULT_OCR_MODEL;
+        for result in [
+            manager.download(id).await,
+            manager.cancel(id).await,
+            manager.delete(id).await,
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("shutting down"), "{error}");
+        }
+        assert!(!manager.is_downloading().await);
     }
 
     #[tokio::test]
