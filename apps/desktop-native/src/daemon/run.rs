@@ -117,6 +117,7 @@ pub fn run_with(
         })).await?;
 
         let (config_tx, config_rx) = tokio::sync::watch::channel(cfg.clone());
+        let ipc_config_rx = config_rx.clone();
         let api = Arc::new(
             ApiAdapters::new(
                 cfg.clone(),
@@ -179,13 +180,15 @@ pub fn run_with(
         let mut engine = pipeline::Pipeline::new(cfg.clone(), deps, store.clone(), config_tx)?;
         let job_commands = engine.job_commands();
         let (ipc_listener, ipc_path) = ipc::bind(&ipc_path)?;
+        let (ipc_shutdown_tx, ipc_shutdown_rx) = tokio::sync::watch::channel(false);
         let ipc_task = tokio::spawn(ipc::serve(
             ipc_listener,
             store.clone(),
-            Arc::new(cfg.clone()),
+            ipc_config_rx,
             clock.clone(),
             Some(job_commands),
             Some(model_manager.clone()),
+            ipc_shutdown_rx,
         ));
         let mut reload_rx = install_reload_handler()?;
 
@@ -227,9 +230,18 @@ pub fn run_with(
         }
 
         engine.shutdown().await?;
-        ipc_task.abort();
-        // No new model actions can arrive after the IPC task stops. Cancel
-        // and join any in-flight download before closing the store.
+        // Stop accepting IPC connections and wait for in-flight handlers to
+        // exit before the manager and store shut down. A handler that is
+        // still reading a request is cancelled; no handler can start a
+        // download or touch the store after this point.
+        let _ = ipc_shutdown_tx.send(true);
+        match ipc_task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(error = %error, "IPC task stopped with an error"),
+            Err(error) => warn!(error = %error, "IPC task failed"),
+        }
+        // The manager rejects new actions once shutdown starts and cancels
+        // and joins any in-flight download before the store closes.
         model_manager.shutdown().await;
         let _ = tokio::fs::remove_file(&ipc_path).await;
         store.append_now_json("daemon_stop", &serde_json::json!({"pid": std::process::id()})).await?;

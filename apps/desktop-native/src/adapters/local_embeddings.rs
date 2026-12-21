@@ -37,33 +37,31 @@ pub enum ConfigSection {
 /// Only a successful build is cached. An early call can fail before the user
 /// downloads the dylib, and that failure must stay retryable afterwards.
 pub fn ort_environment(data_dir: &Path) -> Result<ort::environment::Environment> {
-    static ENV: Mutex<Option<(PathBuf, ort::environment::Environment)>> = Mutex::new(None);
-    let dylib = crate::adapters::model_store::runtime_dylib_path(data_dir)
-        .ok_or_else(|| anyhow::anyhow!("ONNX Runtime dylib is not installed yet"))?;
+    static ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
     let mut guard = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((loaded_from, environment)) = guard.as_ref() {
-        ensure_same_dylib_source(loaded_from, &dylib)?;
+    // ONNX Runtime permits one environment per process. Reuse it for every
+    // data directory: the dylib is identical across directories and a second
+    // environment cannot be created.
+    if let Some(environment) = guard.as_ref() {
         return Ok(environment.clone());
     }
+    let runtime = models::runtime_entry()
+        .ok_or_else(|| anyhow::anyhow!("no ONNX Runtime entry for this platform"))?;
+    let artifact = runtime
+        .runtime_dylib
+        .context("ONNX Runtime entry has no pinned dylib metadata")?;
+    let dylib = crate::adapters::model_store::runtime_dylib_path(data_dir)
+        .ok_or_else(|| anyhow::anyhow!("ONNX Runtime dylib is not installed yet"))?;
+    // The dylib is native code loaded with dlopen, so re-verify the pinned
+    // size and SHA-256 immediately before loading, not only at download time.
+    crate::adapters::model_store::verify_file(&dylib, artifact.sha256, artifact.bytes)
+        .map_err(|error| anyhow::anyhow!("refusing to load ONNX Runtime: {error}"))?;
     let environment = ort::init_from(&dylib)
         .map_err(|e| anyhow::anyhow!("loading ONNX Runtime from {}: {e}", dylib.display()))?
         .build()
         .map_err(|e| anyhow::anyhow!("initializing ONNX Runtime: {e}"))?;
-    *guard = Some((dylib, environment.clone()));
+    *guard = Some(environment.clone());
     Ok(environment)
-}
-
-/// ONNX Runtime permits one environment per process. Refuse to silently reuse
-/// an environment loaded from a different data directory.
-fn ensure_same_dylib_source(loaded_from: &Path, requested: &Path) -> Result<()> {
-    if loaded_from != requested {
-        bail!(
-            "ONNX Runtime is already loaded from {}; cannot also load {}",
-            loaded_from.display(),
-            requested.display()
-        );
-    }
-    Ok(())
 }
 
 /// Readiness check shared by the adapter and the IPC snapshot.
@@ -123,6 +121,15 @@ impl LocalModelReadiness {
     pub fn entry(&self, kind: ModelKind) -> Option<&'static models::ModelEntry> {
         let id = self.model_id();
         models::entry(&id).filter(|entry| entry.kind == kind)
+    }
+
+    /// Whether the config section that owns this adapter is enabled.
+    pub fn enabled(&self) -> bool {
+        let cfg = self.cfg();
+        match self.section {
+            ConfigSection::Ocr => cfg.ocr.enabled,
+            ConfigSection::Embeddings => cfg.embeddings.enabled,
+        }
     }
 
     /// True when the configured model is installed and the runtime dylib is
@@ -248,10 +255,11 @@ fn quantization_for(model_id: &str) -> QuantizationMode {
 #[async_trait]
 impl EmbeddingClient for LocalEmbeddingClient {
     fn embeddings_enabled(&self) -> bool {
-        // Cheap per-call check (metadata reads only). A missing model reports
-        // disabled so the pipeline treats the run as complete instead of
-        // failing every capture with model errors.
-        self.readiness.ready(ModelKind::Embeddings)
+        // Cheap per-call check (metadata reads only). The live config flag
+        // gates the provider; a missing model reports disabled so the
+        // pipeline treats the run as complete instead of failing every
+        // capture with model errors.
+        self.readiness.enabled() && self.readiness.ready(ModelKind::Embeddings)
     }
 
     fn model_id(&self) -> String {
@@ -272,37 +280,30 @@ impl EmbeddingClient for LocalEmbeddingClient {
                 self.readiness.model_id()
             );
         }
-        // Load on first use (or rebuild after a config reload changed the
-        // model id or thread count), then take the session for exclusive use.
-        let taken = {
-            let mut guard = self.session.lock().await;
-            if guard
-                .as_ref()
-                .map(|loaded| loaded.key != key)
-                .unwrap_or(true)
-            {
-                let session = self.load_session(key.0.clone(), key.1).await?;
-                *guard = Some(LoadedEmbedding {
-                    key: key.clone(),
-                    session,
-                });
-            }
-            guard
-                .take()
-                .context("embedding session missing after load")?
-        };
+        // Hold the session lock through load and inference so a concurrent
+        // call waits for the one session instead of loading a duplicate copy
+        // of the model.
+        let mut slot = self.session.lock().await;
+        if slot
+            .as_ref()
+            .map(|loaded| loaded.key != key)
+            .unwrap_or(true)
+        {
+            let session = self.load_session(key.0.clone(), key.1).await?;
+            *slot = Some(LoadedEmbedding {
+                key: key.clone(),
+                session,
+            });
+        }
         let LoadedEmbedding {
             key: loaded_key,
             session,
-        } = taken;
+        } = slot
+            .take()
+            .context("embedding session missing after load")?;
         let model_id = loaded_key.0.clone();
+        let restore_key = loaded_key.clone();
         let owned = texts.to_vec();
-        // Keep a clone so a panicked blocking task cannot permanently empty
-        // the slot; the next call can retry with the same session.
-        let restore = LoadedEmbedding {
-            key: loaded_key.clone(),
-            session: session.clone(),
-        };
         let joined = tokio::task::spawn_blocking(move || match Arc::try_unwrap(session) {
             Ok(mut session) => {
                 let result = session
@@ -328,13 +329,22 @@ impl EmbeddingClient for LocalEmbeddingClient {
         let (result, loaded) = match joined {
             Ok(pair) => pair,
             Err(error) => {
-                *self.session.lock().await = Some(restore);
+                // Rebuild the session for the key that was taken so a
+                // panicked task cannot leave the slot permanently empty.
+                let session = self
+                    .load_session(restore_key.0.clone(), restore_key.1)
+                    .await?;
+                *slot = Some(LoadedEmbedding {
+                    key: restore_key,
+                    session,
+                });
                 return Err(error).context("embedding task panicked");
             }
         };
         // Put the session back for the next call. Inference errors restore
         // the session before the error is returned.
-        *self.session.lock().await = Some(loaded);
+        *slot = Some(loaded);
+        drop(slot);
         Ok(EmbeddingResponse {
             model_id,
             vectors: result?,
@@ -347,14 +357,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cached_ort_environment_rejects_a_different_dylib_path() {
-        let first = Path::new("/tmp/hyprrecal-a/models/runtime/libonnxruntime.so");
-        let second = Path::new("/tmp/hyprrecal-b/models/runtime/libonnxruntime.so");
-        assert!(ensure_same_dylib_source(first, first).is_ok());
-        let err = ensure_same_dylib_source(first, second)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("already loaded"), "{err}");
-        assert!(err.contains("hyprrecal-b"), "{err}");
+    fn enabled_reads_the_owning_config_section() {
+        let (tx, rx) = watch::channel(Config::default());
+        let ocr = LocalModelReadiness::new(PathBuf::new(), ConfigSection::Ocr, rx.clone());
+        let embeddings = LocalModelReadiness::new(PathBuf::new(), ConfigSection::Embeddings, rx);
+        assert!(!ocr.enabled());
+        assert!(!embeddings.enabled());
+        let mut cfg = Config::default();
+        cfg.ocr.enabled = true;
+        tx.send(cfg).unwrap();
+        assert!(ocr.enabled());
+        assert!(!embeddings.enabled());
+        let mut cfg = Config::default();
+        cfg.embeddings.enabled = true;
+        tx.send(cfg).unwrap();
+        assert!(!ocr.enabled());
+        assert!(embeddings.enabled());
+    }
+
+    #[test]
+    fn ort_environment_reports_missing_dylib() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let err = ort_environment(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("not installed"), "{err}");
+    }
+
+    #[test]
+    fn ort_environment_rejects_a_tampered_dylib() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let entry = models::runtime_entry().unwrap();
+        let artifact = entry.runtime_dylib.unwrap();
+        let install = crate::adapters::model_store::model_dir(dir.path(), entry.id);
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::File::create(install.join(models::RUNTIME_FILE))
+            .unwrap()
+            .set_len(artifact.bytes)
+            .unwrap();
+        let err = ort_environment(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("refusing to load"), "{err}");
     }
 }

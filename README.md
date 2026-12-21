@@ -137,7 +137,8 @@ HyprRecal is early but runnable.
     grouped by reason, and local data export plus confirmed log delete. These
     settings are not duplicated in Settings.
 - Local OCR and embeddings: models run on this device through the ONNX
-  Runtime. The app downloads models from allowlisted HTTPS sources, verifies
+  Runtime. The app downloads models from HTTPS sources on the approved list,
+  verifies
   sha256, and installs them under `models/`. The catalog records storage,
   RAM, CPU, GPU, and quality notes per model. The binary has no model files.
 - External MCP client over HTTPS and an exposed read-only stdio MCP server for
@@ -403,7 +404,7 @@ Artifacts go to `dist/`:
   stay off until you select a provider, set its key env var, and set its enable
   flags. Models.dev metadata refreshes fetch only public JSON from
   `https://models.dev` over HTTPS with a host allowlist, no redirects, and a
-  bounded response size; they never send API keys. Provider requests send only
+  bounded response size. They never send API keys. Provider requests send only
   the configured API key to the selected provider and bound the response size.
   The daemon downloads local models only from allowlisted HTTPS hosts and
   verifies their sha256 hashes. Network calls are explicit and bounded:

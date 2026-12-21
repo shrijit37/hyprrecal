@@ -70,7 +70,7 @@ pub fn install_runtime_from_tarball(
     entry: &ModelEntry,
     staging: &Path,
 ) -> Result<()> {
-    use std::io::Read;
+    use std::io::{Read, Write};
     let artifact = entry
         .runtime_dylib
         .context("runtime entry has no pinned dylib metadata")?;
@@ -121,37 +121,59 @@ pub fn install_runtime_from_tarball(
                 artifact.bytes
             );
         }
-        let mut bytes = Vec::with_capacity(artifact.bytes as usize);
-        file_entry
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("reading {} from tarball", path.display()))?;
-        if bytes.len() as u64 != artifact.bytes {
-            bail!(
-                "runtime dylib member {} read {} bytes, expected {}",
-                path.display(),
-                bytes.len(),
-                artifact.bytes
-            );
-        }
-        let digest = {
-            let mut hasher = Sha256::new();
-            hasher.update(&bytes);
-            hex_digest(&hasher.finalize())
-        };
-        if digest != artifact.sha256 {
-            bail!(
-                "runtime dylib member {} sha256 mismatch (got {digest})",
-                path.display()
-            );
-        }
         let dest_dir = model_dir(data_dir, entry.id);
         std::fs::create_dir_all(&dest_dir)?;
         let dest = dest_dir.join(crate::daemon::models::RUNTIME_FILE);
         let tmp = unique_tmp_path(&dest);
-        write_private_file(&tmp, &bytes)?;
-        if let Err(error) = std::fs::rename(&tmp, &dest) {
+        let write_result = (|| -> Result<()> {
+            let mut out = create_private_file(&tmp)?;
+            let mut hasher = Sha256::new();
+            let mut total: u64 = 0;
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                let read = file_entry
+                    .read(&mut buffer)
+                    .with_context(|| format!("reading {} from tarball", path.display()))?;
+                if read == 0 {
+                    break;
+                }
+                total = total.saturating_add(read as u64);
+                if total > artifact.bytes {
+                    bail!(
+                        "runtime dylib member {} exceeds {} bytes",
+                        path.display(),
+                        artifact.bytes
+                    );
+                }
+                hasher.update(&buffer[..read]);
+                out.write_all(&buffer[..read])
+                    .with_context(|| format!("writing {}", tmp.display()))?;
+            }
+            if total != artifact.bytes {
+                bail!(
+                    "runtime dylib member {} read {} bytes, expected {}",
+                    path.display(),
+                    total,
+                    artifact.bytes
+                );
+            }
+            let digest = hex_digest(&hasher.finalize());
+            if digest != artifact.sha256 {
+                bail!(
+                    "runtime dylib member {} sha256 mismatch (got {digest})",
+                    path.display()
+                );
+            }
+            out.flush()
+                .with_context(|| format!("flushing {}", tmp.display()))?;
+            drop(out);
+            std::fs::rename(&tmp, &dest)
+                .with_context(|| format!("installing {}", dest.display()))?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
             let _ = std::fs::remove_file(&tmp);
-            return Err(error).with_context(|| format!("installing {}", dest.display()));
+            return Err(error);
         }
         return Ok(());
     }
@@ -207,6 +229,7 @@ pub fn dir_size(dir: &Path) -> u64 {
 
 /// Verify one file's size and SHA-256 against the catalog entry.
 pub fn verify_file(path: &Path, expected_sha256: &str, expected_bytes: u64) -> Result<()> {
+    use std::io::Read;
     let meta = std::fs::metadata(path)
         .with_context(|| format!("reading metadata for {}", path.display()))?;
     if meta.len() != expected_bytes {
@@ -216,10 +239,27 @@ pub fn verify_file(path: &Path, expected_sha256: &str, expected_bytes: u64) -> R
             meta.len()
         );
     }
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("reading {} for verification", path.display()))?;
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("opening {} for verification", path.display()))?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    let mut total: u64 = 0;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("reading {} for verification", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        hasher.update(&buffer[..read]);
+    }
+    if total != expected_bytes {
+        bail!(
+            "{} read {total} bytes, expected {expected_bytes}",
+            path.display()
+        );
+    }
     let digest = hex_digest(&hasher.finalize());
     if digest != expected_sha256 {
         bail!("{} hash mismatch (got {digest})", path.display());
@@ -285,7 +325,7 @@ pub fn write_manifest(data_dir: &Path, entry: &ModelEntry, installed_at: &str) -
     result
 }
 
-fn unique_tmp_path(path: &Path) -> PathBuf {
+pub(crate) fn unique_tmp_path(path: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let name = path
@@ -305,6 +345,14 @@ fn unique_tmp_path(path: &Path) -> PathBuf {
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
+    let mut file = create_private_file(path)?;
+    file.write_all(bytes)
+        .with_context(|| format!("writing {}", path.display()))?;
+    file.flush()
+        .with_context(|| format!("flushing {}", path.display()))
+}
+
+fn create_private_file(path: &Path) -> Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -312,13 +360,9 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = options
+    options
         .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    file.write_all(bytes)
-        .with_context(|| format!("writing {}", path.display()))?;
-    file.flush()
-        .with_context(|| format!("flushing {}", path.display()))
+        .with_context(|| format!("creating {}", path.display()))
 }
 
 /// Read the install manifest, if present.
@@ -372,6 +416,35 @@ pub fn remove_staging(data_dir: &Path, id: &str) -> Result<()> {
     if staging.is_dir() {
         std::fs::remove_dir_all(&staging)
             .with_context(|| format!("removing staging dir {}", staging.display()))?;
+    }
+    Ok(())
+}
+
+/// Remove every staging entry except `keep` (the persisted active download).
+/// A crash before the state file records a download can leave partial files
+/// that no state entry names, so startup prunes the rest.
+pub fn prune_staging(data_dir: &Path, keep: Option<&str>) -> Result<()> {
+    let root = models_dir(data_dir).join(".staging");
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading staging dir {}", root.display()));
+        }
+    };
+    for entry in entries.flatten() {
+        if keep == Some(entry.file_name().to_string_lossy().as_ref()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(kind) = std::fs::symlink_metadata(&path).map(|meta| meta.file_type()) else {
+            continue;
+        };
+        if kind.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
     }
     Ok(())
 }
