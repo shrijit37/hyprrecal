@@ -142,9 +142,13 @@ Build the daemon alone with
    summaries enter through `JobCommand::Summarize`. LLM jobs stay disabled until
    the endpoints are set. Summaries include bounded activity groups and optional
    curation of `curated` originals through `curation.rs`.
-9. Desktop reads: `apps/desktop-native/src/daemon/ipc.rs` serves `GET /snapshot` and
-   `POST /summary` on a user-only Unix socket. The snapshot has a bounded
-   recent-event tail and the rolling 24-hour activity window. The GUI also reads
+9. Desktop reads: `apps/desktop-native/src/daemon/ipc.rs` serves `GET /snapshot`,
+   `POST /summary`, and `POST /models` on a user-only Unix socket. The snapshot has a bounded
+   recent-event tail, the rolling 24-hour activity window, and the `models`
+   status list. `POST /models` takes `{"action": "download"|"cancel"|"delete",
+   "model": "<id>"}`. The manager returns 202 when it accepts the action. It
+   returns 409 for an unknown model or a conflict. It returns 400 for a bad
+   body and 503 when no model manager runs. The GUI also reads
    config, notes, and crops directly. It starts an embedded daemon when no
    external daemon runs. `hyprrecal-daemon summarize --minutes N` sends a custom
    trigger to the running daemon.
@@ -185,8 +189,14 @@ Key settings are in nested `config.json` groups (see `apps/desktop-native/src/da
 - `diff`: `algorithm` (`absdiff` or `xor`), `pixel_threshold`,
   `min_component_pixels`, `region_padding`, `idle_changed_ratio`, and
   `grayscale`.
-- `ocr`, `embeddings`, `vector_store`: `enabled`, `endpoint`, `api_key_env`,
-  model and collection settings, timeouts, and bounded retries.
+- `ocr`, `embeddings`: `enabled` (OCR), `provider` (`local` default or
+  `http`), `model_id`, `model`, `threads`, `endpoint`, `api_key_env`,
+  timeouts, and bounded retries. `model_id` is the catalog id for the local
+  provider. `model` is the remote name for `http`. `threads` is the local
+  thread count (default 2). `validate_local_models` rejects a `local`
+  provider with an unknown `model_id` and `threads` below 1.
+- `vector_store`: `enabled`, endpoint, API key env, model and collection
+  settings, timeouts, and bounded retries.
   `vector_store.adapter` is `local` (default, JSONL under the data directory) or
   `http` (configured endpoint).
 - `database`: PostgreSQL `uri` (or env override, default env var
@@ -252,9 +262,16 @@ Data directory contents:
   `capture_manifest`, `capture_run`, `capture_processed`, `capture_curation`,
   `capture_deleted`, `work_dropped`, `ocr_result`, `embedding`,
   `project_inference`, `summary`, `memory_insight`, `capture_description`,
-  `retention_prune`, `postgres_error`, `inference_error`, and `api_call`. The log
+  `retention_prune`, `postgres_error`, `inference_error`, `api_call`, and
+  `model_download_started`, `model_download_completed`,
+  `model_download_failed`, `model_deleted`. The log
   also has `*_error` records.
 - `ipc.sock` and `daemon.pid`: local daemon IPC and pid.
+- `models/<model_id>/`: installed local model files with an `install.json`
+  manifest. The daemon verified the hashes at download. The ONNX Runtime
+  entry stores the extracted `libonnxruntime.so`. `models/state.json` records
+  the active download. `models/.staging/` holds in-progress downloads. The
+  daemon deletes that directory on reset, failure, or cancel.
 - `crops/<run_id>/NNN.png`: cropped changed regions in `cropped_diff`,
   `curated`, and `full_frame` modes.
 - `frames/<run_id>.png`: original screenshots in `curated` and `full_frame`
@@ -273,6 +290,43 @@ have capture-run timestamp sidecars (`.captured_at` and `<frame>.captured_at`).
 The daemon expires them by the recorded time, not the file modification time.
 Old artifacts without sidecars use the modification time. `off` and `hash_only`
 store no image files. Metadata and hashes still have timestamps.
+
+## Local OCR and embedding models
+
+The build always includes local OCR and local embeddings. They are not a
+Cargo feature. The binary bundles no model weights. The daemon downloads the
+ONNX Runtime dylib and the model files on demand.
+
+- The static catalog in `apps/desktop-native/src/daemon/models.rs` shows the
+  URL, sha256, byte size, and resource notes for every file. Resource notes
+  cover storage, peak RAM, CPU threads, GPU use, and a quality note.
+- `apps/desktop-native/src/daemon/model_manager.rs` runs one download at a
+  time. It stages the fetch, verifies the sha256, then installs atomically.
+  Downloads come only from HTTPS hosts on the approved list (huggingface.co,
+  github.com, and their CDN redirect hosts). The ONNX Runtime entry downloads
+  a release tarball. The daemon extracts `libonnxruntime.so` from it.
+- `apps/desktop-native/src/adapters/model_store.rs` owns the `models/`
+  layout. The readiness check is cheap: it compares file sizes, not hashes.
+  The daemon verifies hashes once at download.
+- The composition root in `apps/desktop-native/src/daemon/run.rs` wires both
+  provider paths once. The routing adapters in
+  `apps/desktop-native/src/adapters/provider.rs` read `ocr.provider` and
+  `embeddings.provider` from the live config on every call. A reload can flip
+  local or http, change `model_id`, or change `threads` without a restart.
+  When a local model is missing, the adapter reports
+  itself disabled. The pipeline then treats the run as complete instead of a
+  failure on every capture.
+- One ONNX Runtime environment exists per process. OCR sessions and fastembed
+  share it through `local_embeddings::ort_environment`.
+- The Settings page shows one card per model. OCR models appear in the OCR
+  section and embedding models appear in the embeddings section when that
+  provider is local. Each section has a field for the local model id. The shared ONNX
+  Runtime card appears in the Local runtime section. Each card shows measured
+  disk use, estimated RAM, CPU threads, GPU note, and quality note, plus a
+  Download, Cancel, or Delete button. The Settings page sends each action to
+  `POST /models`. When the daemon is down, the GUI measures the `models/`
+  directory itself.
+- `ocr_result` and `embedding` events record the model id that produced them.
 
 ## PostgreSQL and migrations
 

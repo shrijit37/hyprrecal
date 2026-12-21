@@ -1183,6 +1183,9 @@ mod tests {
             fn ocr_enabled(&self) -> bool {
                 false
             }
+            fn model_id(&self) -> String {
+                "disabled".to_string()
+            }
             async fn ocr(&self, _: &[u8], _: &str) -> Result<crate::daemon::ports::OcrResponse> {
                 anyhow::bail!("disabled")
             }
@@ -1192,7 +1195,10 @@ mod tests {
             fn embeddings_enabled(&self) -> bool {
                 false
             }
-            async fn embed(&self, _: &[String]) -> Result<Vec<Vec<f32>>> {
+            fn model_id(&self) -> String {
+                "disabled".to_string()
+            }
+            async fn embed(&self, _: &[String]) -> Result<crate::daemon::ports::EmbeddingResponse> {
                 anyhow::bail!("disabled")
             }
         }

@@ -2,6 +2,7 @@ pub mod captures;
 pub mod chat;
 pub mod config;
 pub mod health;
+pub mod models;
 pub mod notes;
 mod private_fs;
 pub mod snapshot;
@@ -110,7 +111,7 @@ pub struct AppState {
 
 impl AppState {
     /// Spawn a task owned by the app root, not by a transient page subtree.
-    fn spawn_app(&self, future: impl std::future::Future<Output = ()> + 'static) {
+    pub fn spawn_app(&self, future: impl std::future::Future<Output = ()> + 'static) {
         self.root.run(|| {
             spawn(future);
         });
@@ -373,6 +374,11 @@ impl AppState {
 
     pub fn start_daemon(&self) {
         self.start_daemon_internal(false);
+    }
+
+    /// Show one status message on the Settings page banner.
+    pub fn set_status(&self, status: SaveStatus) {
+        self.save_status.set(Some(status));
     }
 
     fn start_daemon_internal(&self, quiet: bool) {

@@ -55,7 +55,9 @@ pub fn save_config_value_at(path: &Path, draft: &Value) -> Result<Value> {
     };
     let mut incoming = sanitize(draft.clone());
     preserve_redacted_secret(&mut incoming, existing.as_ref());
+    crate::daemon::config::preserve_legacy_providers(&mut incoming);
     let mut cfg: Config = serde_json::from_value(incoming).context("invalid config")?;
+    cfg.normalize_local_model_ids();
     if cfg.version == 0 {
         cfg.version = existing
             .as_ref()
@@ -248,6 +250,48 @@ mod tests {
             { "name": "local", "url": "http://127.0.0.1/mcp", "enabled": true, "api_key_env": "" }
         ]);
         assert!(save_config_value_at(&path, &bad).is_err());
+    }
+
+    #[test]
+    fn saving_an_empty_local_model_id_writes_the_catalog_default() {
+        let dir = temp_dir("empty-model-id");
+        let path = dir.join("config.json");
+        let mut draft = serde_json::to_value(Config::default()).unwrap();
+        draft["ocr"]["model_id"] = json!("");
+        draft["embeddings"]["model_id"] = json!("  ");
+        let saved = save_config_value_at(&path, &draft).unwrap();
+        assert_eq!(
+            saved["ocr"]["model_id"],
+            crate::daemon::models::DEFAULT_OCR_MODEL
+        );
+        assert_eq!(
+            saved["embeddings"]["model_id"],
+            crate::daemon::models::DEFAULT_EMBEDDING_MODEL
+        );
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.ocr.model_id, crate::daemon::models::DEFAULT_OCR_MODEL);
+    }
+
+    #[test]
+    fn saving_a_legacy_endpoint_draft_keeps_the_http_provider() {
+        let dir = temp_dir("legacy-provider");
+        let path = dir.join("config.json");
+        let mut draft = serde_json::to_value(Config::default()).unwrap();
+        draft["ocr"]["enabled"] = json!(true);
+        draft["ocr"]["endpoint"] = json!("https://ocr.example");
+        draft["ocr"].as_object_mut().unwrap().remove("provider");
+        draft["embeddings"]["enabled"] = json!(true);
+        draft["embeddings"]["endpoint"] = json!("https://embed.example");
+        draft["embeddings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("provider");
+        let saved = save_config_value_at(&path, &draft).unwrap();
+        assert_eq!(saved["ocr"]["provider"], "http");
+        assert_eq!(saved["embeddings"]["provider"], "http");
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.ocr.provider, "http");
+        assert_eq!(cfg.embeddings.provider, "http");
     }
 
     #[test]

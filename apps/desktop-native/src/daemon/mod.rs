@@ -10,6 +10,8 @@ pub mod insight;
 pub mod ipc;
 pub mod jobs;
 pub mod lock;
+pub mod model_manager;
+pub mod models;
 pub mod pipeline;
 pub mod ports;
 pub mod process;

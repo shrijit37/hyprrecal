@@ -24,6 +24,9 @@ fn test_deps(data_dir: &std::path::Path) -> DaemonDeps {
         fn ocr_enabled(&self) -> bool {
             false
         }
+        fn model_id(&self) -> String {
+            "disabled".to_string()
+        }
         async fn ocr(&self, _: &[u8], _: &str) -> anyhow::Result<OcrResponse> {
             anyhow::bail!("disabled")
         }
@@ -33,7 +36,13 @@ fn test_deps(data_dir: &std::path::Path) -> DaemonDeps {
         fn embeddings_enabled(&self) -> bool {
             false
         }
-        async fn embed(&self, _: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        fn model_id(&self) -> String {
+            "disabled".to_string()
+        }
+        async fn embed(
+            &self,
+            _: &[String],
+        ) -> anyhow::Result<hyprrecal_desktop_native::daemon::ports::EmbeddingResponse> {
             anyhow::bail!("disabled")
         }
     }

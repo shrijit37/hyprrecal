@@ -243,6 +243,12 @@ impl Default for DiffConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct OcrConfig {
     pub enabled: bool,
+    /// `local` (built-in ONNX models) or `http` (remote endpoint).
+    pub provider: String,
+    /// Local model id from `daemon::models` (ignored for the http provider).
+    pub model_id: String,
+    /// Intra-op threads for the local ONNX sessions (ignored for http).
+    pub threads: usize,
     pub endpoint: String,
     /// Env var holding the API key; value is never stored in config.
     pub api_key_env: String,
@@ -256,6 +262,9 @@ impl Default for OcrConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: "local".to_string(),
+            model_id: crate::daemon::models::DEFAULT_OCR_MODEL.to_string(),
+            threads: 2,
             endpoint: String::new(),
             api_key_env: "HYPRRECAL_OCR_API_KEY".to_string(),
             model: "default".to_string(),
@@ -270,6 +279,12 @@ impl Default for OcrConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct EmbeddingsConfig {
     pub enabled: bool,
+    /// `local` (built-in ONNX models) or `http` (remote endpoint).
+    pub provider: String,
+    /// Local model id from `daemon::models` (ignored for the http provider).
+    pub model_id: String,
+    /// Intra-op threads for the local ONNX session (ignored for http).
+    pub threads: usize,
     pub endpoint: String,
     pub api_key_env: String,
     pub model: String,
@@ -282,6 +297,9 @@ impl Default for EmbeddingsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: "local".to_string(),
+            model_id: crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string(),
+            threads: 2,
             endpoint: String::new(),
             api_key_env: "HYPRRECAL_EMBEDDING_API_KEY".to_string(),
             model: "text-embedding-3-small".to_string(),
@@ -681,14 +699,59 @@ impl Default for GuiSettings {
     }
 }
 
+/// Configs from before the provider field used the HTTP endpoint whenever one
+/// was configured. Keep that behavior instead of switching them to local.
+pub(crate) fn preserve_legacy_providers(root: &mut serde_json::Value) {
+    let Some(object) = root.as_object_mut() else {
+        return;
+    };
+    for section in ["ocr", "embeddings"] {
+        let Some(section_value) = object.get_mut(section) else {
+            continue;
+        };
+        let Some(section_object) = section_value.as_object_mut() else {
+            continue;
+        };
+        if section_object.contains_key("provider") {
+            continue;
+        }
+        let has_endpoint = section_object
+            .get("endpoint")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|endpoint| !endpoint.trim().is_empty());
+        if has_endpoint {
+            section_object.insert(
+                "provider".to_string(),
+                serde_json::Value::String("http".to_string()),
+            );
+        }
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&raw)
+        let mut value: serde_json::Value = serde_json::from_str(&raw)
             .with_context(|| format!("parsing config {}", path.display()))?;
+        preserve_legacy_providers(&mut value);
+        let mut cfg: Self = serde_json::from_value(value)
+            .with_context(|| format!("parsing config {}", path.display()))?;
+        cfg.normalize_local_model_ids();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// An empty local model id means the catalog default, matching the
+    /// Settings UI's placeholder and notice. Normalize it before validation
+    /// so the saved config and the running daemon agree.
+    pub(crate) fn normalize_local_model_ids(&mut self) {
+        if self.ocr.provider == "local" && self.ocr.model_id.trim().is_empty() {
+            self.ocr.model_id = crate::daemon::models::DEFAULT_OCR_MODEL.to_string();
+        }
+        if self.embeddings.provider == "local" && self.embeddings.model_id.trim().is_empty() {
+            self.embeddings.model_id = crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string();
+        }
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self> {
@@ -788,6 +851,50 @@ impl Config {
                 && !endpoint.starts_with("http://[::1]")
             {
                 bail!("vector_store.endpoint must use https (http is allowed only for localhost)");
+            }
+        }
+        self.validate_local_models()
+    }
+
+    /// Provider and local-model validation for OCR/embeddings. Only used ids
+    /// must exist in the catalog with the section's model kind, so an entry
+    /// can be pre-configured before its model is downloaded.
+    fn validate_local_models(&self) -> Result<()> {
+        use crate::daemon::models::ModelKind;
+        for (section, kind, provider, model_id, threads) in [
+            (
+                "ocr",
+                ModelKind::Ocr,
+                self.ocr.provider.as_str(),
+                self.ocr.model_id.as_str(),
+                self.ocr.threads,
+            ),
+            (
+                "embeddings",
+                ModelKind::Embeddings,
+                self.embeddings.provider.as_str(),
+                self.embeddings.model_id.as_str(),
+                self.embeddings.threads,
+            ),
+        ] {
+            if !matches!(provider, "local" | "http") {
+                bail!("{section}.provider must be 'local' or 'http'");
+            }
+            if provider == "local" && threads == 0 {
+                bail!("{section}.threads must be >= 1");
+            }
+            if provider == "local" {
+                let Some(entry) = crate::daemon::models::entry(model_id) else {
+                    bail!("{section}.model_id '{model_id}' is not in the model catalog");
+                };
+                if entry.kind != kind {
+                    let expected = match kind {
+                        ModelKind::Ocr => "an OCR model",
+                        ModelKind::Embeddings => "an embeddings model",
+                        ModelKind::Runtime => "the runtime",
+                    };
+                    bail!("{section}.model_id '{model_id}' is not {expected}");
+                }
             }
         }
         Ok(())
@@ -1031,5 +1138,70 @@ mod tests {
             Some("postgresql://cfg/db".to_string())
         );
         assert_eq!(db("", "DATABASE_URL").resolved_uri(&secrets), None);
+    }
+
+    #[test]
+    fn local_model_ids_must_match_the_section_kind() {
+        let mut cfg = Config::default();
+        cfg.ocr.provider = "local".to_string();
+        cfg.ocr.model_id = crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ocr.model_id"), "{err}");
+        assert!(err.contains("an OCR model"), "{err}");
+
+        cfg.ocr.model_id = crate::daemon::models::DEFAULT_OCR_MODEL.to_string();
+        cfg.embeddings.provider = "local".to_string();
+        cfg.embeddings.model_id = crate::daemon::models::DEFAULT_OCR_MODEL.to_string();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("embeddings.model_id"), "{err}");
+        assert!(err.contains("an embeddings model"), "{err}");
+
+        cfg.embeddings.model_id = crate::daemon::models::DEFAULT_EMBEDDING_MODEL.to_string();
+        assert!(cfg.validate().is_ok());
+
+        // Local threads must be >= 1, but the http provider ignores them.
+        cfg.ocr.provider = "local".to_string();
+        cfg.ocr.threads = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ocr.threads"), "{err}");
+        cfg.ocr.provider = "http".to_string();
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn empty_local_model_ids_normalize_to_the_catalog_defaults() {
+        let mut cfg = Config::default();
+        cfg.ocr.model_id.clear();
+        cfg.embeddings.model_id.clear();
+        cfg.normalize_local_model_ids();
+        assert_eq!(cfg.ocr.model_id, crate::daemon::models::DEFAULT_OCR_MODEL);
+        assert_eq!(
+            cfg.embeddings.model_id,
+            crate::daemon::models::DEFAULT_EMBEDDING_MODEL
+        );
+        assert!(cfg.validate().is_ok());
+
+        // The HTTP provider ignores model_id, so an empty value stays empty.
+        cfg.ocr.provider = "http".to_string();
+        cfg.ocr.model_id.clear();
+        cfg.normalize_local_model_ids();
+        assert!(cfg.ocr.model_id.is_empty());
+    }
+
+    #[test]
+    fn legacy_configs_with_endpoints_keep_the_http_provider() {
+        let mut value = serde_json::json!({
+            "ocr": { "enabled": true, "endpoint": "https://ocr.example" },
+            "embeddings": { "enabled": true, "endpoint": "  " }
+        });
+        preserve_legacy_providers(&mut value);
+        assert_eq!(value["ocr"]["provider"], "http");
+        assert!(value["embeddings"].get("provider").is_none());
+
+        let mut explicit = serde_json::json!({
+            "ocr": { "provider": "local", "endpoint": "https://ocr.example" }
+        });
+        preserve_legacy_providers(&mut explicit);
+        assert_eq!(explicit["ocr"]["provider"], "local");
     }
 }
