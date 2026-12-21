@@ -737,6 +737,36 @@ fn update_note(args: &Value) -> Result<String> {
     Ok(serde_json::to_string(&saved)?)
 }
 
+/// Embed one query through the shared provider registry. `send` performs the
+/// HTTP request, so tests can observe the built request without a network.
+fn embed_query_with(
+    cfg: &Config,
+    data_dir: &std::path::Path,
+    query: &str,
+    send: impl FnOnce(&crate::daemon::providers::RequestSpec, u64) -> Result<Value>,
+) -> Result<Vec<f32>> {
+    let secrets: &dyn crate::daemon::ports::SecretSource = &crate::adapters::runtime::EnvSecrets;
+    let key = secrets
+        .get(&cfg.embeddings.api_key_env)
+        .filter(|key| !key.is_empty());
+    let spec = crate::daemon::providers::build_embeddings_request(
+        &cfg.embeddings,
+        key.as_deref(),
+        &[query.to_string()],
+        data_dir,
+    )?;
+    let response = send(&spec, cfg.embeddings.timeout_ms).context("embedding the query")?;
+    crate::daemon::providers::parse_embeddings_response(&response)?
+        .into_iter()
+        .next()
+        .context("embedding response had no vector")
+}
+
+fn embed_query(cfg: &Config, query: &str) -> Result<Vec<f32>> {
+    let data_dir = crate::adapters::runtime::paths_from_env().data_dir;
+    embed_query_with(cfg, &data_dir, query, post_provider_spec)
+}
+
 fn vector_query(args: &Value) -> Result<String> {
     let cfg = config()?;
     if !(cfg.embeddings.enabled && cfg.vector_store.enabled) {
@@ -751,24 +781,7 @@ fn vector_query(args: &Value) -> Result<String> {
         .and_then(Value::as_u64)
         .unwrap_or(cfg.chat.top_k as u64)
         .clamp(1, 32) as usize;
-    let embedding = post_json(
-        &cfg.embeddings.endpoint,
-        &cfg.embeddings.api_key_env,
-        &json!({ "model": cfg.embeddings.model, "input": [query] }),
-        cfg.embeddings.timeout_ms,
-    )
-    .context("embedding the query")?;
-    let vector: Vec<f32> = serde_json::from_value(
-        embedding
-            .get("data")
-            .and_then(Value::as_array)
-            .and_then(|data| data.first())
-            .and_then(|first| first.get("embedding"))
-            .or_else(|| embedding.get("embedding"))
-            .cloned()
-            .context("embedding response had no vector")?,
-    )
-    .context("embedding response vector was not a list of numbers")?;
+    let vector = embed_query(&cfg, query)?;
     if cfg.vector_store.adapter == "local" {
         let data_dir = crate::adapters::runtime::paths_from_env().data_dir;
         let matches = crate::adapters::vector::query_local(
@@ -980,6 +993,59 @@ mod tests {
             .map(|tool| tool.name)
             .collect();
         assert_eq!(names, vec!["read_note"]);
+    }
+
+    #[test]
+    fn builtin_embedding_providers_resolve_without_an_endpoint() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "hyprrecal-chat-provider-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shard_dir = data_dir.join("models_dev").join("providers");
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        std::fs::write(
+            shard_dir.join("openai.json"),
+            json!({
+                "id": "openai",
+                "name": "OpenAI",
+                "models": {
+                    "text-embedding-3-small": {
+                        "id": "text-embedding-3-small",
+                        "type": "embedding",
+                        "api": {
+                            "embeddings": {
+                                "base_url": "https://embeddings.test/v1",
+                                "sdk": { "aisdk": "@ai-sdk/openai" }
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = Config {
+            embeddings: crate::daemon::config::EmbeddingsConfig {
+                enabled: true,
+                provider: "openai".into(),
+                model: "text-embedding-3-small".into(),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let mut seen = None;
+        let vector = embed_query_with(&cfg, &data_dir, "hello", |spec, _| {
+            seen = Some(spec.url.clone());
+            Ok(json!({ "data": [{ "embedding": [1.0, 2.0] }] }))
+        })
+        .unwrap();
+        assert_eq!(vector, vec![1.0, 2.0]);
+        assert_eq!(seen.unwrap(), "https://embeddings.test/v1/embeddings");
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[test]

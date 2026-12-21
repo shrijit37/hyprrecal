@@ -1,7 +1,7 @@
 # Information Architecture: HyprRecal Desktop
 
 Scope: whole-app IA for the native NSH desktop app (`apps/desktop-native`).
-No design brief exists yet; this document is written from the existing UI code
+No design brief exists yet. This document uses the existing UI code
 and the answers to these structural decisions:
 
 - Timeline is the primary view (about 80% of user time).
