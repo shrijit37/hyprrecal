@@ -79,19 +79,27 @@ const TIMELINE_REGION_TABS: &[TabSpec] = &[
     },
 ];
 
+/// Local midnight as one concrete instant. Ambiguous midnights (DST fall
+/// back) take the earliest occurrence so consecutive days stay contiguous.
+/// When midnight does not exist (DST spring forward), derive it from local
+/// noon minus twelve hours.
+fn local_midnight_ms(date: chrono::NaiveDate) -> Option<i64> {
+    let midnight = date.and_hms_opt(0, 0, 0)?.and_local_timezone(chrono::Local);
+    if let Some(resolved) = midnight.earliest() {
+        return Some(resolved.timestamp_millis());
+    }
+    let noon = date
+        .and_hms_opt(12, 0, 0)?
+        .and_local_timezone(chrono::Local)
+        .earliest()?;
+    Some((noon - chrono::Duration::hours(12)).timestamp_millis())
+}
+
 fn local_day_bounds(raw: &str) -> Option<(i64, i64)> {
     let date = chrono::NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok()?;
-    let start = date
-        .and_hms_opt(0, 0, 0)?
-        .and_local_timezone(chrono::Local)
-        .single()?
-        .timestamp_millis();
+    let start = local_midnight_ms(date)?;
     let next = date.checked_add_days(chrono::Days::new(1))?;
-    let end = next
-        .and_hms_opt(0, 0, 0)?
-        .and_local_timezone(chrono::Local)
-        .single()?
-        .timestamp_millis();
+    let end = local_midnight_ms(next)?;
     Some((start, end))
 }
 
@@ -2453,6 +2461,16 @@ mod tests {
             height: 40,
         };
         assert_eq!(clamped_region(&inside, width, height), Some(inside));
+    }
+
+    #[test]
+    fn local_day_bounds_are_half_open_and_contiguous() {
+        let (start, end) = local_day_bounds("2026-03-08").unwrap();
+        let (next_start, next_end) = local_day_bounds("2026-03-09").unwrap();
+        assert!(end > start);
+        assert_eq!(end, next_start, "one day ends where the next begins");
+        assert!(next_end > next_start);
+        assert!(local_day_bounds("not a date").is_none());
     }
 
     #[test]

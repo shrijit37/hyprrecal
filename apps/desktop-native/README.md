@@ -110,7 +110,7 @@ arrow-key navigation, visible focus, and accessible names.
   provider's models.dev shard over HTTPS and keeps cached or bundled models
   when offline. A Provider catalog row refreshes the models.dev provider index.
   Custom URL adds the endpoint field. A local provider
-  shows a local model id and the model cards. Each local section has a model
+  shows the model cards. Each local section has a model
   dropdown and shows one card for the selected model. A Local runtime section
   shows the shared ONNX Runtime card.
   Each card shows measured storage, RAM, CPU, GPU, and quality notes plus

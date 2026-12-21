@@ -1138,6 +1138,7 @@ impl AppState {
         if self.chat_busy.get() {
             return;
         }
+        let is_active = self.active_session_id.get().as_deref() == Some(id);
         let mut next_archived = None;
         self.chat_sessions.update(|sessions| {
             if let Some(session) = sessions.iter_mut().find(|session| session.id == id) {
@@ -1150,8 +1151,32 @@ impl AppState {
         let Some(archived) = next_archived else {
             return;
         };
+        // An archived session must not stay active: later turns would be
+        // written into it and hidden after restart. Move to the newest
+        // remaining session, or clear the transcript when none remains.
+        let moved = archived && is_active;
+        if moved {
+            let next = self
+                .chat_sessions
+                .get()
+                .into_iter()
+                .filter(|session| !session.archived)
+                .max_by(|a, b| a.updated_at.cmp(&b.updated_at));
+            match next {
+                Some(session) => {
+                    self.active_session_id.set(Some(session.id));
+                    self.chat_messages.set(session.messages);
+                }
+                None => {
+                    self.active_session_id.set(None);
+                    self.chat_messages.set(Vec::new());
+                }
+            }
+            self.chat_message_limit.set(30);
+            self.chat_error.set(None);
+        }
         self.persist_chat_session_store(
-            false,
+            moved,
             Some(if archived {
                 "Conversation archived."
             } else {

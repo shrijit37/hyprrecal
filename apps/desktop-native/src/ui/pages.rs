@@ -3205,13 +3205,6 @@ fn ocr_section(draft: Signal<Value>, state: AppState) -> AnyElement {
         view()
             .flex_col()
             .gap(px(8.0))
-            .child(draft_field(
-                draft,
-                &["ocr", "model_id"],
-                "Local OCR model id",
-                Some("Catalog id of the local OCR model. Default: ppocr-en-mobile."),
-                false,
-            ))
             .child(local_models_subsection(
                 state_for_local.clone(),
                 draft,
@@ -3337,13 +3330,6 @@ fn embeddings_section(draft: Signal<Value>, state: AppState) -> AnyElement {
         view()
             .flex_col()
             .gap(px(8.0))
-            .child(draft_field(
-                draft,
-                &["embeddings", "model_id"],
-                "Local embedding model id",
-                Some("Catalog id of the local embedding model. Default: bge-small-en-v1.5."),
-                false,
-            ))
             .child(local_models_subsection(
                 state_for_local.clone(),
                 draft,

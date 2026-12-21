@@ -164,7 +164,7 @@ Settings sections that already have a dedicated owner page are not duplicated:
    focused-window capture, skip enforcement, idle debounce; diff algorithm,
    thresholds, padding, idle ratio, grayscale.
 2. Models & runtime tab -- local runtime card, OCR and embedding sections
-   with their local model id field and model cards with Download/Cancel/Delete,
+   with their local model dropdown and model cards with Download/Cancel/Delete,
    and the vector store section.
 3. Automations tab -- capture descriptions schedule and memory pattern
    parameters; links to Projects rules and Summaries schedule.

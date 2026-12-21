@@ -1675,15 +1675,19 @@ fn provider_sections_hold_their_local_model_cards() {
     app.wait_for("Local runtime").unwrap();
     app.wait_for("Local OCR model").unwrap();
     app.wait_for("Local embedding models").unwrap();
-    app.wait_for("Local OCR model id").unwrap();
-    app.wait_for("Local embedding model id").unwrap();
     app.wait_for("PP-OCR English (mobile)").unwrap();
     app.wait_for("BGE small English v1.5").unwrap();
     app.wait_for(r"text:/Local model 'bge-small-en-v1\.5' outputs 384-dimension vectors/")
         .unwrap();
-    let field = "label:Local embedding model id";
-    app.clear(field).unwrap();
-    app.type_text(field, "bge-small-en-v1.5-q").unwrap();
+    // The local model dropdown is the only model id entry.
+    let blob = screen_blob(&app);
+    assert!(!blob.contains("Local OCR model id"), "{blob}");
+    assert!(!blob.contains("Local embedding model id"), "{blob}");
+    app.press("label:Embedding model").unwrap();
+    app.wait_for("role:option[BGE small English v1.5 (quantized)]")
+        .unwrap();
+    app.press("role:option[BGE small English v1.5 (quantized)]")
+        .unwrap();
     app.wait_for(r"text:/Local model 'bge-small-en-v1\.5-q' outputs 384-dimension vectors/")
         .unwrap();
 }
@@ -2590,6 +2594,59 @@ fn notes_archive_and_delete_require_confirmation() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     panic!("deleted note still present in notes.json");
+}
+
+#[test]
+fn archiving_the_active_chat_session_selects_another_one() {
+    let (_guard, dir) = isolate("chat-archive-active");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("chat_sessions.json"),
+        serde_json::json!([
+            {
+                "id": "s1",
+                "title": "First chat",
+                "updatedAt": "2026-01-02T00:00:00Z",
+                "archived": false,
+                "messages": [{ "role": "assistant", "content": "alpha answer" }]
+            },
+            {
+                "id": "s2",
+                "title": "Second chat",
+                "updatedAt": "2026-01-03T00:00:00Z",
+                "archived": false,
+                "messages": [{ "role": "assistant", "content": "beta answer" }]
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut app = Headless::start(EngineConfig::new(Root::of::<App>())).unwrap();
+    app.wait_for("HyprRecal").unwrap();
+    app.press("Copilot").unwrap();
+    // The newest session is active.
+    app.wait_for("beta answer").unwrap();
+
+    // Archiving the active session must move the active transcript.
+    app.press("Archive >> nth=0").unwrap();
+    app.wait_for("Conversation archived.").unwrap();
+    app.wait_for("alpha answer").unwrap();
+
+    for _ in 0..100 {
+        if let Ok(raw) = std::fs::read_to_string(data.join("chat_sessions.json"))
+            && let Ok(sessions) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            let sessions = sessions.as_array().unwrap();
+            let s2 = sessions.iter().find(|s| s["id"] == "s2").unwrap();
+            if s2["archived"] == true {
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("archiving the active session was not persisted");
 }
 
 #[test]

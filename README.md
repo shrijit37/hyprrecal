@@ -126,8 +126,8 @@ HyprRecal is early but runnable.
     models.dev and Refresh catalog refreshes the provider index; both run off
     the UI thread and fall back to cached or bundled metadata offline. Custom
     URL adds the endpoint field. Optional fields stay collapsed under
-    Additional fields. A local provider shows a local model id and thread
-    controls. When the provider is local, the OCR section shows its OCR model
+    Additional fields. A local provider shows the local model dropdown and
+    thread controls. When the provider is local, the OCR section shows its OCR model
     card and the embeddings section shows its selected embedding model card. A
     model dropdown in each local section selects the one card shown below it. A
     Local runtime section shows the shared ONNX Runtime card. Each card shows
@@ -297,7 +297,7 @@ Important settings:
   (alias for `http`), or a models.dev provider id such as `openai`, `google`,
   `mistral`, `anthropic`, or `cohere`. Built-in provider choices, default
   models, API-key env vars, and model capabilities come from models.dev
-  metadata. `voyage` and `jina` are not in models.dev; use Custom URL for them.
+  metadata. `voyage` and `jina` are not in models.dev. Use Custom URL for them.
 - `llm.provider`: `http` (default), `custom` (alias for `http`), or a
   models.dev provider id such as `openai`, `anthropic`, `google`, `openrouter`,
   `xai`, `deepseek`, `groq`, `mistral`, `together`, `fireworks-ai`, or

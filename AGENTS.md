@@ -259,7 +259,7 @@ OpenAI-compatible chat and embeddings, Anthropic Messages, Gemini
 `generateContent`, Mistral OCR, and custom HTTP contracts to the internal
 OpenAI-shaped chat contract. Config load and save normalize `custom` to `http`
 and fill empty provider ids with `local` for OCR and embeddings or `http` for
-the LLM. `voyage` and `jina` are not in models.dev; use Custom URL for them.
+the LLM. `voyage` and `jina` are not in models.dev. Use Custom URL for them.
 
 Validate the config at startup. Give clear errors. Never log or export secret
 values.
@@ -359,7 +359,7 @@ ONNX Runtime dylib and the model files on demand.
 - The Settings page shows one card for the selected model in each local
   section. OCR models appear in the OCR section and embedding models appear in
   the embeddings section when that provider is local. Each section has a local
-  model dropdown and a local model id field. Remote sections show a
+  model dropdown. Remote sections show a
   models.dev model dropdown with a Fetch models button. The dropdown merges
   cached or bundled models.dev models with the current model id and shows the
   selected model's context, output or dimensions, vision, tools, and status
