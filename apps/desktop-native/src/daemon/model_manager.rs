@@ -468,11 +468,13 @@ impl ModelManager {
         Ok(())
     }
 
-    /// Commit verified staging files into the install directory while
-    /// holding the manager lock. Returns `true` only when this worker
-    /// installed the model and released its slot; returns `false` for a
-    /// pre-install cancellation. An install error leaves the active slot
-    /// owned so the caller's failure handler rolls back and reports it.
+    /// Commit verified staging files into the install directory. Returns
+    /// `true` only when this worker installed the model and released its slot;
+    /// returns `false` for a cancellation. The blocking file work runs outside
+    /// the manager lock so status and IPC snapshots stay responsive, then the
+    /// lock is re-acquired for the state transition. A cancellation that
+    /// arrives during install rolls the files back. An install error leaves
+    /// the active slot owned so the caller's failure handler reports it.
     async fn install_verified(
         &self,
         id: &str,
@@ -480,28 +482,29 @@ impl ModelManager {
         entry: &models::ModelEntry,
         staging: &std::path::Path,
     ) -> Result<bool> {
-        let mut inner = self.inner.lock().await;
-        if !inner.owns_active(id, token) {
-            return Ok(false);
-        }
-        if inner.active_cancelled(id, token) {
-            if let Err(cleanup) = model_store::remove_staging(&inner.data_dir, id) {
-                warn!(model = %id, error = %cleanup, "removing cancelled staging failed");
+        let data_dir = {
+            let mut inner = self.inner.lock().await;
+            if !inner.owns_active(id, token) {
+                return Ok(false);
             }
-            inner.active = None;
-            return Ok(false);
-        }
-        // The guard stays held through the synchronous install below, so
-        // cancel() cannot set the flag after this check. A racing cancel
-        // either wins here (nothing installs) or finds no active download.
-        let install_dir = model_store::model_dir(&inner.data_dir, id);
+            if inner.active_cancelled(id, token) {
+                if let Err(cleanup) = model_store::remove_staging(&inner.data_dir, id) {
+                    warn!(model = %id, error = %cleanup, "removing cancelled staging failed");
+                }
+                inner.active = None;
+                return Ok(false);
+            }
+            inner.data_dir.clone()
+        };
+        let install_dir = model_store::model_dir(&data_dir, id);
+        let installed_at = self.clock.now_iso();
         let result = (|| -> Result<()> {
             std::fs::create_dir_all(&install_dir)
                 .with_context(|| format!("creating {}", install_dir.display()))?;
             if entry.kind == ModelKind::Runtime {
                 // The runtime downloads as a release tarball; extract only
                 // the pinned regular-file dylib member.
-                model_store::install_runtime_from_tarball(&inner.data_dir, entry, staging)?;
+                model_store::install_runtime_from_tarball(&data_dir, entry, staging)?;
             } else {
                 for file in entry.files {
                     let from = staging.join(file.name);
@@ -510,21 +513,31 @@ impl ModelManager {
                         .with_context(|| format!("installing {}", file.name))?;
                 }
             }
-            model_store::write_manifest(&inner.data_dir, entry, &self.clock.now_iso())?;
+            model_store::write_manifest(&data_dir, entry, &installed_at)?;
             Ok(())
         })();
-        match result {
-            Ok(()) => {
-                if let Err(cleanup) = std::fs::remove_dir_all(staging) {
-                    warn!(model = %id, error = %cleanup, "removing staging after install failed");
-                }
-                // A successful install supersedes any prior failure marker.
-                inner.failures.remove(id);
-                inner.active = None;
-                Ok(true)
-            }
-            Err(error) => Err(error),
+
+        let mut inner = self.inner.lock().await;
+        if !inner.owns_active(id, token) {
+            // Another shutdown cleaned up this download while it installed.
+            return result.map(|()| false);
         }
+        if inner.active_cancelled(id, token) {
+            // Cancellation won during the install; remove the committed files.
+            if let Err(cleanup) = model_store::remove_model(&inner.data_dir, id) {
+                warn!(model = %id, error = %cleanup, "rolling back cancelled install failed");
+            }
+            inner.active = None;
+            return result.map(|()| false);
+        }
+        result?;
+        if let Err(cleanup) = std::fs::remove_dir_all(staging) {
+            warn!(model = %id, error = %cleanup, "removing staging after install failed");
+        }
+        // A successful install supersedes any prior failure marker.
+        inner.failures.remove(id);
+        inner.active = None;
+        Ok(true)
     }
 
     /// Whether this exact worker (id + token) still owns the slot and has
