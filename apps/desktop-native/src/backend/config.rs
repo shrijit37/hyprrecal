@@ -65,7 +65,10 @@ pub fn save_config_value_at(path: &Path, draft: &Value) -> Result<Value> {
         crate::adapters::runtime::paths_from_env().data_dir,
     );
     let existing = if path.exists() {
-        crate::adapters::config_store::load(path, &metadata).ok()
+        Some(
+            crate::adapters::config_store::load(path, &metadata)
+                .context("reading the existing config before save")?,
+        )
     } else {
         None
     };
@@ -315,6 +318,19 @@ mod tests {
                 .unwrap();
         assert_eq!(cfg.ocr.provider, "http");
         assert_eq!(cfg.embeddings.provider, "http");
+    }
+
+    #[test]
+    fn invalid_existing_config_is_not_overwritten() {
+        let dir = temp_dir("existing-invalid");
+        let path = dir.join("config.json");
+        let corrupt = "{not valid json";
+        std::fs::write(&path, corrupt).unwrap();
+        let draft = serde_json::to_value(Config::default()).unwrap();
+
+        let error = save_config_value_at(&path, &draft).unwrap_err().to_string();
+        assert!(error.contains("existing config"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
     }
 
     #[test]
