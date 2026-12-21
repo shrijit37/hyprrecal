@@ -856,10 +856,8 @@ fn post_provider_spec(
     }
     let body = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
-        bail!(
-            "endpoint returned {status}: {}",
-            body.chars().take(300).collect::<String>()
-        );
+        // Only the status: an untrusted endpoint controls the body text.
+        bail!("endpoint returned {status}");
     }
     serde_json::from_str(&body).context("endpoint returned invalid JSON")
 }
@@ -898,10 +896,8 @@ fn post_json(endpoint: &str, api_key_env: &str, payload: &Value, timeout_ms: u64
     }
     let body = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
-        bail!(
-            "endpoint returned {status}: {}",
-            body.chars().take(300).collect::<String>()
-        );
+        // Only the status: an untrusted endpoint controls the body text.
+        bail!("endpoint returned {status}");
     }
     serde_json::from_str(&body).context("endpoint returned invalid JSON")
 }
