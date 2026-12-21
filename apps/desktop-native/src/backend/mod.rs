@@ -550,6 +550,21 @@ impl AppState {
         self.ensure_provider_models(section);
         let draft = self.config_draft;
         let provider_task = provider.clone();
+        // Values the async defaults may write. If the user edits one while the
+        // task runs, keep the edit instead of overwriting it.
+        let before = draft.get();
+        let expected_key_env = before
+            .get(section)
+            .and_then(|value| value.get("api_key_env"))
+            .cloned();
+        let expected_model = before
+            .get(section)
+            .and_then(|value| value.get("model"))
+            .cloned();
+        let expected_dimensions = before
+            .get("embeddings")
+            .and_then(|value| value.get("dimensions"))
+            .cloned();
         self.spawn_app(async move {
             let provider_for_task = provider_task.clone();
             let result = blocking(move || {
@@ -568,18 +583,30 @@ impl AppState {
             if !still_selected {
                 return;
             }
-            if !defaults.api_key_env.is_empty() {
+            let section_now = current.get(section);
+            let key_env_unchanged =
+                section_now.and_then(|value| value.get("api_key_env")) == expected_key_env.as_ref();
+            let model_unchanged =
+                section_now.and_then(|value| value.get("model")) == expected_model.as_ref();
+            let dimensions_unchanged = current
+                .get("embeddings")
+                .and_then(|value| value.get("dimensions"))
+                == expected_dimensions.as_ref();
+            if !defaults.api_key_env.is_empty() && key_env_unchanged {
                 set_draft_value(
                     draft,
                     &[section, "api_key_env"],
                     Value::String(defaults.api_key_env),
                 );
             }
-            if let Some(model) = defaults.model {
+            if let Some(model) = defaults.model
+                && model_unchanged
+            {
                 set_draft_value(draft, &[section, "model"], Value::String(model));
             }
             if category == crate::daemon::providers::Category::Embeddings
                 && let Some(dimensions) = defaults.dimensions
+                && dimensions_unchanged
             {
                 set_draft_value(
                     draft,
@@ -1176,7 +1203,7 @@ impl AppState {
             self.chat_error.set(None);
         }
         self.persist_chat_session_store(
-            moved,
+            true,
             Some(if archived {
                 "Conversation archived."
             } else {
