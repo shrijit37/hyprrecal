@@ -5,6 +5,7 @@ use nsh_core::{element::desktop::window as app_window, prelude::*};
 pub mod adapters;
 #[cfg(feature = "gui")]
 mod backend;
+pub mod composition;
 pub mod daemon;
 #[cfg(feature = "gui")]
 mod ui;

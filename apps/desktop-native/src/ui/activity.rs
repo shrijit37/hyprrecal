@@ -17,7 +17,7 @@
 
 use std::rc::Rc;
 
-use crate::daemon::activity::{ActivityBlock, ActivityStatus, ActivityWindow};
+use crate::backend::timeline::{ActivityBlock, ActivityStatus, ActivityWindow};
 use nsh_base::{button, theme, tooltip};
 use nsh_core::prelude::*;
 

@@ -11,23 +11,14 @@ use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::SystemTime;
 
 /// Gzip-compressed newline-delimited models.dev snapshot. The first line is
 /// the provider index; each later line is one provider document.
 const SEED: &[u8] = include_bytes!("../../assets/models_dev_seed.jsonl.gz");
 
-pub const INDEX_URL: &str = "https://models.dev/experimental/v2.0/index.json";
-pub const PROVIDER_URL_PREFIX: &str = "https://models.dev/experimental/v2.0/providers/";
-pub const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_PROVIDER_BYTES: usize = 8 * 1024 * 1024;
-
 const EMBEDDED_CACHE_LIMIT: usize = 32;
-const DISK_CACHE_LIMIT: usize = 64;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CatalogIndex {
@@ -211,27 +202,6 @@ pub fn valid_provider_id(id: &str) -> bool {
         })
 }
 
-/// Default HyprRecal data directory, matching `paths_from_env`.
-pub fn default_data_dir() -> PathBuf {
-    match std::env::var("HYPRRECAL_DATA_DIR") {
-        Ok(path) => PathBuf::from(path),
-        Err(_) => directories::ProjectDirs::from("dev", "hyprrecal", "hyprrecal")
-            .map(|dirs| dirs.data_local_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("data")),
-    }
-}
-
-pub fn index_cache_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("models_dev").join("index.json")
-}
-
-pub fn provider_cache_path(data_dir: &Path, provider_id: &str) -> PathBuf {
-    data_dir
-        .join("models_dev")
-        .join("providers")
-        .join(format!("{provider_id}.json"))
-}
-
 fn embedded_index_slot() -> &'static OnceLock<Option<CatalogIndex>> {
     static SLOT: OnceLock<Option<CatalogIndex>> = OnceLock::new();
     &SLOT
@@ -265,26 +235,13 @@ fn load_seed_index() -> Result<CatalogIndex> {
     bail!("bundled models.dev seed is empty")
 }
 
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 fn embedded_cache() -> &'static Mutex<BTreeMap<String, Arc<ProviderDoc>>> {
     static CACHE: OnceLock<Mutex<BTreeMap<String, Arc<ProviderDoc>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-type DiskCache = Mutex<BTreeMap<PathBuf, (DiskStamp, Arc<ProviderDoc>)>>;
-
-fn disk_cache() -> &'static DiskCache {
-    static CACHE: OnceLock<DiskCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DiskStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-}
-
-fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 fn cache_insert<K: Ord + Clone, V>(map: &mut BTreeMap<K, V>, key: K, value: V, limit: usize) {
@@ -336,86 +293,6 @@ fn load_embedded_provider(provider_id: &str) -> Result<ProviderDoc> {
     bail!("provider '{provider_id}' is not in the bundled models.dev seed")
 }
 
-/// Load the provider index, preferring a refreshed cached index over the
-/// bundled seed.
-pub fn load_index(data_dir: &Path) -> CatalogIndex {
-    let path = index_cache_path(data_dir);
-    if let Ok(meta) = fs::metadata(&path)
-        && meta.len() <= MAX_INDEX_BYTES as u64
-        && let Ok(raw) = fs::read_to_string(&path)
-        && let Ok(index) = serde_json::from_str::<CatalogIndex>(&raw)
-        && !index.providers.is_empty()
-    {
-        return index;
-    }
-    embedded_index().cloned().unwrap_or_default()
-}
-
-/// Whether a provider id exists in the bundled seed or the cached refreshed
-/// index.
-pub fn provider_known(provider_id: &str) -> bool {
-    if !valid_provider_id(provider_id) {
-        return false;
-    }
-    if embedded_index().is_some_and(|index| index.providers.contains_key(provider_id)) {
-        return true;
-    }
-    let data_dir = default_data_dir();
-    if provider_cache_path(&data_dir, provider_id).is_file() {
-        return true;
-    }
-    let index_path = index_cache_path(&data_dir);
-    let cached_index = fs::metadata(&index_path)
-        .ok()
-        .filter(|meta| meta.len() <= MAX_INDEX_BYTES as u64)
-        .and_then(|_| fs::read_to_string(&index_path).ok())
-        .and_then(|raw| serde_json::from_str::<CatalogIndex>(&raw).ok());
-    cached_index.is_some_and(|index| index.providers.contains_key(provider_id))
-}
-
-/// Load one provider document, preferring a refreshed cached shard over the
-/// bundled seed. Read-only: refresh writes happen in the GUI backend.
-pub fn load_provider(data_dir: &Path, provider_id: &str) -> Option<Arc<ProviderDoc>> {
-    if !valid_provider_id(provider_id) {
-        return None;
-    }
-    let path = provider_cache_path(data_dir, provider_id);
-    if let Ok(meta) = fs::metadata(&path) {
-        let stamp = DiskStamp {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        };
-        if let Some((cached_stamp, doc)) = lock_or_recover(disk_cache()).get(&path)
-            && *cached_stamp == stamp
-        {
-            return Some(doc.clone());
-        }
-        if meta.len() <= MAX_PROVIDER_BYTES as u64
-            && let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(doc) = serde_json::from_str::<ProviderDoc>(&raw)
-            && doc.id == provider_id
-            && !doc.models.is_empty()
-        {
-            let doc = Arc::new(doc);
-            cache_insert(
-                &mut lock_or_recover(disk_cache()),
-                path,
-                (stamp, doc.clone()),
-                DISK_CACHE_LIMIT,
-            );
-            return Some(doc);
-        }
-    }
-    embedded_provider(provider_id)
-}
-
-/// Drop a cached provider shard from the in-memory cache after a refresh
-/// writes a new file.
-pub fn evict_provider_cache(data_dir: &Path, provider_id: &str) {
-    let path = provider_cache_path(data_dir, provider_id);
-    lock_or_recover(disk_cache()).remove(&path);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,43 +341,5 @@ mod tests {
         for id in ["", "../openai", "OpenAI", "bad id", "bad/id"] {
             assert!(!valid_provider_id(id), "{id}");
         }
-        assert!(!provider_known("../secrets"));
-        assert!(provider_known("openai"));
-        assert!(!provider_known("not-a-real-provider"));
-    }
-
-    #[test]
-    fn cached_shard_overrides_bundled_seed() {
-        let dir =
-            std::env::temp_dir().join(format!("hyprrecal-models-dev-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(provider_cache_path(&dir, "openai").parent().unwrap()).unwrap();
-        let shard = r#"{
-            "id": "openai",
-            "name": "OpenAI refreshed",
-            "env": ["OPENAI_API_KEY"],
-            "models": {
-                "future-model": {
-                    "id": "future-model",
-                    "name": "Future Model",
-                    "type": "chat",
-                    "api": {
-                        "chat-completions": {
-                            "base_url": "https://api.openai.com/v1",
-                            "sdk": {"aisdk": "@ai-sdk/openai"}
-                        }
-                    }
-                }
-            }
-        }"#;
-        fs::write(provider_cache_path(&dir, "openai"), shard).unwrap();
-        let doc = load_provider(&dir, "openai").expect("cached provider");
-        assert_eq!(doc.name, "OpenAI refreshed");
-        assert!(doc.models.contains_key("future-model"));
-        evict_provider_cache(&dir, "openai");
-        fs::remove_file(provider_cache_path(&dir, "openai")).unwrap();
-        let doc = load_provider(&dir, "openai").expect("bundled provider");
-        assert!(doc.models.contains_key("gpt-4o-mini"));
-        let _ = fs::remove_dir_all(&dir);
     }
 }

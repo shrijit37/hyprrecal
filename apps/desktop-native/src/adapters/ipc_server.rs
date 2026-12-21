@@ -674,11 +674,10 @@ mod tests {
         let store: SharedStore =
             Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
         let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
-        let manager = Arc::new(ModelManager::new(
+        let repo = Arc::new(crate::adapters::model_repository::FsModelRepository::new(
             dir.path().to_path_buf(),
-            store.clone(),
-            clock.clone(),
         ));
+        let manager = Arc::new(ModelManager::new(repo, store.clone(), clock.clone()));
         let (_cfg_tx, cfg_rx) = watch::channel(Config::default());
         let (_shutdown_tx, shutdown_rx) = watch::channel(true);
         let body = format!(

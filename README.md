@@ -23,13 +23,19 @@ the records. The app can also run the daemon in the same process.
 
 The daemon core is the `apps/desktop-native/src/daemon/` module tree. It does
 focus inference, capture, change detection, OCR, embeddings, jobs, summaries,
-memory insights, project inference, and curation. It defines ports for the
-event log, artifacts, outbound inference, and PostgreSQL. The implementations
-live in `apps/desktop-native/src/adapters/`: the LevelDB event log, the local
-vector store, the stdio MCP server, the HTTPS MCP client, and the HTTP and
-PostgreSQL clients. The daemon also serves the local IPC socket. The `gui`
-feature is on by default and adds the NSH GUI. The `daemon` module never
-imports `backend` or `ui`.
+memory insights, project inference, curation, and shared copilot tools. It
+defines ports for the event log, artifacts, capture, model repository,
+metadata, outbound inference, and PostgreSQL. The implementations live in
+`apps/desktop-native/src/adapters/`: the LevelDB event log, the filesystem,
+screenshot capture, config store, model repository, models.dev metadata, the
+local vector store, the stdio MCP server, the HTTPS MCP client, and the HTTP
+and PostgreSQL clients. The composition root in
+`apps/desktop-native/src/composition.rs` wires adapters into the daemon. The
+adapters also serve the local IPC socket and own process and lock files. The
+`gui` feature is on by default and adds the NSH GUI. The `daemon` module never
+imports `adapters`, `backend`, `ui`, or `composition`. The `ui` module reads
+data and config through `backend`. `tests/architecture.rs` enforces these
+rules.
 
 ## Status
 

@@ -4,11 +4,17 @@
 //! the user picks a block or a run, and otherwise follows the newest run or
 //! the most recent activity block.
 
-use crate::daemon::activity::{ActivityBlock, ActivityWindow};
-use crate::daemon::diff::Rect;
 use crate::daemon::records;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+pub use crate::daemon::activity::{ActivityBlock, ActivityStatus, ActivityWindow};
+pub use crate::daemon::diff::Rect;
+
+/// Run ids whose OCR or capture context matches a Timeline text query.
+pub fn matching_capture_run_ids(events: &[Value], query: &str) -> HashSet<String> {
+    crate::daemon::insight::matching_capture_run_ids(events, query)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureRun {

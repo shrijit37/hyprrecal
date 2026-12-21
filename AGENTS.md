@@ -59,18 +59,22 @@ apps/desktop-native/
   nsh.json               NSH app manifest (GUI build)
   migrations/            Forward-only SQL migrations ({{schema}}.runs)
   src/
-    daemon/              Daemon core: focus, capture, diff, records, jobs, ipc, ports
-    adapters/            Port implementations: LevelDB, filesystem, HTTP, MCP
-    backend/             GUI data access (feature `gui`)
+    composition.rs       Composition root: wires adapters, IPC, PID, locks, and lifecycle
+    daemon/              Daemon core: focus, capture, diff, records, jobs, copilot, ports
+    adapters/            Port implementations: LevelDB, filesystem, HTTP, IPC server,
+                         process, locks, MCP server/client
+    backend/             GUI data access facade (feature `gui`)
     ui/                  NSH pages and components (feature `gui`)
-    lib.rs               `pub mod daemon` and `pub mod adapters`; GUI modules under `cfg(feature = "gui")`
+    lib.rs               `pub mod daemon`, `pub mod adapters`, `pub mod composition`;
+                         GUI modules under `cfg(feature = "gui")`
     main.rs              GUI entry, `hyprrecal-desktop-native` (needs `gui`)
     bin/
       hyprrecal-daemon.rs Headless CLI: run, check, reload-config, migrate-db,
                            gui-schema, init-config, summarize, mcp-server, query
   tests/
     app.rs               Headless NSH UI tests (needs `gui`)
-    daemon_integration.rs Daemon integration tests
+    architecture.rs      Dependency-direction guard test
+    daemon_integration.rs Daemon integration tests (real LevelDB)
 scripts/
   dev.sh                 Run the headless daemon alone in development
   start.sh               Run the native GUI and embedded daemon in dev
@@ -83,7 +87,15 @@ Do not add separate `core/`, `ocr/`, `embeddings/`, `storage/`, `jobs/`, or
 `mcp/` trees. Shared domain rules live in `apps/desktop-native/src/daemon/`.
 Both the GUI and the headless daemon use them. Adapters in
 `apps/desktop-native/src/adapters/` implement the ports the core defines in
-`daemon/ports.rs`. The `daemon` module must not import `ui` or `backend`.
+`daemon/ports.rs`. The composition root in
+`apps/desktop-native/src/composition.rs` wires adapters into `DaemonDeps`.
+The `daemon` module must not import `adapters`, `backend`, `ui`, or
+`composition`. It must not call filesystem, process, HTTP, database, or image
+codecs directly. The `ui` module must not import `daemon`, `adapters`, or
+`composition`; it reads data and config through the `backend` facade.
+`tests/architecture.rs` enforces these rules. Use-case tests use the in-memory
+port fakes in `daemon/test_support.rs`. Keep small real-LevelDB coverage in
+adapter and integration tests.
 Keep documentation in the READMEs unless you add a dedicated `docs/`
 directory.
 
@@ -106,8 +118,8 @@ Build the daemon alone with
    workspace rules decide if capture, OCR, embedding, and LLM context are
    allowed. The daemon evaluates skip rules before capture and again before
    network operations. It logs skipped observations without frame content.
-3. Capture: `apps/desktop-native/src/daemon/capture.rs` runs the set screenshot command (default
-   `grim -t png -`). `capture.mode = "interval"` captures every
+3. Capture: `apps/desktop-native/src/adapters/capture.rs` runs the set screenshot command (default
+   `grim -t png -`) behind the `ScreenCapture` port. `daemon/capture.rs` holds the value types. `capture.mode = "interval"` captures every
    `capture.interval_secs` (default 90 s). `capture.mode = "smart"` listens to
    Hyprland events through `adapters/hypr_events.rs`, enforces
    `capture.smart_min_interval_secs`, and uses `capture.smart_max_interval_secs`
@@ -142,7 +154,7 @@ Build the daemon alone with
    summaries enter through `JobCommand::Summarize`. LLM jobs stay disabled until
    the endpoints are set. Summaries include bounded activity groups and optional
    curation of `curated` originals through `curation.rs`.
-9. Desktop reads: `apps/desktop-native/src/daemon/ipc.rs` serves `GET /snapshot`,
+9. Desktop reads: `apps/desktop-native/src/adapters/ipc_server.rs` serves `GET /snapshot`,
    `POST /summary`, and `POST /models` on a user-only Unix socket. The snapshot has a bounded
    recent-event tail, the rolling 24-hour activity window, and the `models`
    status list. `POST /models` takes `{"action": "download"|"cancel"|"delete",
@@ -152,14 +164,19 @@ Build the daemon alone with
    config, notes, and crops directly. It starts an embedded daemon when no
    external daemon runs. `hyprrecal-daemon summarize --minutes N` sends a custom
    trigger to the running daemon.
-10. Copilot: `apps/desktop-native/src/backend/chat.rs` runs a bounded tool loop.
+10. Copilot: `apps/desktop-native/src/daemon/copilot.rs` owns the shared tool
+    specs, prompt assembly, reply parsing, and read-only capture tool execution.
     Local tools include notes, `search_captures`, `get_capture`,
     `list_summaries`, `list_projects`, `memory_insights`, `vector_query`, and
-    optional `web_search`. The loop also uses allow-listed HTTPS MCP tools from
-    `apps/desktop-native/src/adapters/mcp.rs`. The UI shows tool calls, results, sources, and errors as
-    structured components. `apps/desktop-native/src/adapters/mcp_server.rs` exposes a read-only stdio
-    MCP server with the same capture, summary, project, memory, and vector
-    views. Every reader joins canonical records and honors tombstones.
+    optional `web_search`. `apps/desktop-native/src/backend/chat.rs` runs the
+    bounded tool loop and session storage. Blocking provider calls live in
+    `apps/desktop-native/src/adapters/provider_http.rs`. The loop also uses
+    allow-listed HTTPS MCP tools from `apps/desktop-native/src/adapters/mcp.rs`.
+    The UI shows tool calls, results, sources, and errors as structured
+    components. `apps/desktop-native/src/adapters/mcp_server.rs` exposes a
+    read-only stdio MCP server with the same capture, summary, project, memory,
+    and vector views. Every reader joins canonical records and honors
+    tombstones.
 
 ## Configuration
 
@@ -246,8 +263,10 @@ Provider and model metadata comes from `https://models.dev` (MIT licensed).
 The bundled offline snapshot lives in
 `apps/desktop-native/assets/models_dev_seed.jsonl.gz` with its license in
 `assets/models_dev.LICENSE`. `scripts/update-models-dev.py` regenerates the
-snapshot. `apps/desktop-native/src/daemon/models_dev.rs` loads the snapshot and
-prefers refreshed cache files under `<data_dir>/models_dev/`.
+snapshot. `apps/desktop-native/src/daemon/models_dev.rs` parses the bundled snapshot and
+schema. `apps/desktop-native/src/adapters/metadata.rs` implements the
+`ModelMetadata` port. It loads cached files under `<data_dir>/models_dev/` and
+refreshes them over HTTPS.
 
 The shared provider registry lives in
 `apps/desktop-native/src/daemon/providers.rs`. It resolves provider choices,
@@ -338,14 +357,17 @@ ONNX Runtime dylib and the model files on demand.
   URL, sha256, byte size, and resource notes for every file. Resource notes
   cover storage, peak RAM, CPU threads, GPU use, and a quality note.
 - `apps/desktop-native/src/daemon/model_manager.rs` runs one download at a
-  time. It stages the fetch, verifies the sha256, then installs atomically.
-  Downloads come only from HTTPS hosts on the approved list (huggingface.co,
-  github.com, and their CDN redirect hosts). The ONNX Runtime entry downloads
-  a release tarball. The daemon extracts `libonnxruntime.so` from it.
+  time through the `ModelRepository` port. It owns concurrency, cancellation,
+  and milestone events.
+- `apps/desktop-native/src/adapters/model_repository.rs` stages the fetch,
+  verifies the sha256, and installs atomically. Downloads come only from HTTPS
+  hosts on the approved list (huggingface.co, github.com, and their CDN
+  redirect hosts). The ONNX Runtime entry downloads a release tarball. The
+  adapter extracts `libonnxruntime.so` from it.
 - `apps/desktop-native/src/adapters/model_store.rs` owns the `models/`
   layout. The readiness check is cheap: it compares file sizes, not hashes.
-  The daemon verifies hashes once at download.
-- The composition root in `apps/desktop-native/src/daemon/run.rs` wires both
+  The adapter verifies hashes once at download.
+- The composition root in `apps/desktop-native/src/composition.rs` wires both
   provider paths once. The routing adapters in
   `apps/desktop-native/src/adapters/provider.rs` read `ocr.provider` and
   `embeddings.provider` from the live config on every call. A reload can flip

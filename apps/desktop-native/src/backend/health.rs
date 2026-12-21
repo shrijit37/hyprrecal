@@ -48,7 +48,7 @@ pub fn probe_daemon_running_with(config: &Config) -> Result<bool> {
     let paths = crate::adapters::runtime::paths_from_env();
     probe_daemon_running_at(
         &paths.data_dir,
-        &crate::daemon::ipc::socket_path(config, &paths.data_dir),
+        &crate::adapters::ipc_server::socket_path(config, &paths.data_dir),
     )
 }
 
@@ -95,9 +95,9 @@ fn probe_daemon_running_at(data_dir: &Path, socket_path: &Path) -> Result<bool> 
 
     // The pid file is untrusted input: the daemon process helper proves it is
     // private and owned by this user before its value is used.
-    let pid = match crate::daemon::process::read_private_pid(data_dir) {
+    let pid = match crate::adapters::process::read_private_pid(data_dir) {
         Ok(pid) => pid,
-        Err(_) if !crate::daemon::process::pid_file(data_dir).exists() => return Ok(false),
+        Err(_) if !crate::adapters::process::pid_file(data_dir).exists() => return Ok(false),
         Err(error) => return Err(error).context("cannot determine daemon liveness"),
     };
     // SAFETY: kill(pid, 0) performs only an existence/permission check.

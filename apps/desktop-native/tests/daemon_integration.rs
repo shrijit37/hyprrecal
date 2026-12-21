@@ -4,7 +4,7 @@ use hyprrecal_desktop_native::adapters::descriptions::FsDescriptions;
 use hyprrecal_desktop_native::adapters::query;
 use hyprrecal_desktop_native::adapters::runtime::{FixedClock, MapSecrets};
 use hyprrecal_desktop_native::adapters::store::Store;
-use hyprrecal_desktop_native::daemon::ports::{DaemonDeps, FocusSource};
+use hyprrecal_desktop_native::daemon::ports::{DaemonDeps, SkipPolicy};
 use hyprrecal_desktop_native::daemon::{config::Config, pipeline::Pipeline};
 use std::{fs, sync::Arc, time::Duration};
 use tempfile::TempDir;
@@ -66,6 +66,15 @@ fn test_deps(data_dir: &std::path::Path) -> DaemonDeps {
         }
     }
     #[async_trait::async_trait]
+    impl hyprrecal_desktop_native::daemon::ports::ScreenCapture for DisabledWorkers {
+        async fn capture(
+            &self,
+            _: Option<hyprrecal_desktop_native::daemon::capture::CaptureRegion>,
+        ) -> anyhow::Result<hyprrecal_desktop_native::daemon::capture::CaptureResult> {
+            anyhow::bail!("disabled")
+        }
+    }
+    #[async_trait::async_trait]
     impl RunSink for DisabledWorkers {
         async fn insert_run(&self, _: &serde_json::Value) -> anyhow::Result<()> {
             Ok(())
@@ -77,6 +86,10 @@ fn test_deps(data_dir: &std::path::Path) -> DaemonDeps {
         secrets: Arc::new(MapSecrets::default()),
         artifacts: Arc::new(FsArtifacts::new(data_dir.to_path_buf())),
         descriptions: Arc::new(FsDescriptions::new(data_dir)),
+        metadata: Arc::new(hyprrecal_desktop_native::daemon::providers::EmbeddedCatalog),
+        runs: Arc::new(DisabledWorkers),
+        screenshots: Arc::new(DisabledWorkers),
+        images: Arc::new(hyprrecal_desktop_native::adapters::capture::PngEncoder),
         workers: WorkerAdapters {
             ocr: Arc::new(DisabledWorkers),
             embeddings: Arc::new(DisabledWorkers),
@@ -104,7 +117,11 @@ fn retry_while_locked<T>(mut f: impl FnMut() -> anyhow::Result<T>) -> T {
 fn config_roundtrip_and_gui_settings() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("config.json");
-    let cfg = hyprrecal_desktop_native::daemon::config::Config::load_or_default(&path).unwrap();
+    let cfg = hyprrecal_desktop_native::adapters::config_store::load_or_default(
+        &path,
+        &hyprrecal_desktop_native::daemon::providers::EmbeddedCatalog,
+    )
+    .unwrap();
     assert_eq!(cfg.capture.interval_secs, 90);
     assert_eq!(cfg.gui_settings.timeline_days, 7);
 
@@ -117,8 +134,12 @@ fn config_roundtrip_and_gui_settings() {
     gui.capture_interval_quick_presets = vec![15, 30];
     let mut updated = cfg;
     updated.gui_settings = gui;
-    updated.save(&path).unwrap();
-    let reloaded = hyprrecal_desktop_native::daemon::config::Config::load(&path).unwrap();
+    hyprrecal_desktop_native::adapters::config_store::save(&updated, &path).unwrap();
+    let reloaded = hyprrecal_desktop_native::adapters::config_store::load(
+        &path,
+        &hyprrecal_desktop_native::daemon::providers::EmbeddedCatalog,
+    )
+    .unwrap();
     assert_eq!(reloaded.gui_settings.theme, "dark");
     assert_eq!(
         reloaded.gui_settings.capture_interval_quick_presets,

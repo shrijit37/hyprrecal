@@ -1,9 +1,9 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use hyprrecal_desktop_native::adapters::api::PostgresSink;
-use hyprrecal_desktop_native::adapters::query;
-use hyprrecal_desktop_native::daemon::{config, ipc, run as daemon_run};
+use hyprrecal_desktop_native::adapters::{api::PostgresSink, ipc_server as ipc, query};
+use hyprrecal_desktop_native::composition as daemon_run;
+use hyprrecal_desktop_native::daemon::config;
 use std::{io::Write, path::PathBuf, time::Duration};
 use tracing::info;
 
@@ -66,7 +66,11 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let paths = hyprrecal_desktop_native::adapters::runtime::paths_from_env();
     let config_path = cli.config.unwrap_or_else(|| paths.config_path.clone());
-    let cfg = Config::load_or_default(&config_path)?;
+    let metadata = hyprrecal_desktop_native::adapters::metadata::FileModelMetadata::new(
+        paths.data_dir.clone(),
+    );
+    let cfg =
+        hyprrecal_desktop_native::adapters::config_store::load_or_default(&config_path, &metadata)?;
     let secrets: std::sync::Arc<dyn hyprrecal_desktop_native::daemon::ports::SecretSource> =
         std::sync::Arc::new(hyprrecal_desktop_native::adapters::runtime::EnvSecrets);
     // The environment variable is an override, not a replacement: when its
@@ -80,7 +84,7 @@ fn main() -> Result<()> {
             paths,
             std::sync::Arc::new(hyprrecal_desktop_native::adapters::runtime::SystemClock),
         ),
-        Commands::Check => check(&cfg, &config_path, resolved_uri.as_deref()),
+        Commands::Check => check(&cfg, &config_path, resolved_uri.as_deref(), &metadata),
         Commands::ReloadConfig => reload_config(&config_path),
         Commands::MigrateDb => {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -102,7 +106,7 @@ fn main() -> Result<()> {
             if !(1..=43_200).contains(&minutes) {
                 bail!("minutes must be between 1 and 43200");
             }
-            if !hyprrecal_desktop_native::daemon::providers::llm_configured(&cfg.llm) {
+            if !hyprrecal_desktop_native::daemon::providers::llm_configured(&cfg.llm, &metadata) {
                 bail!("llm provider is not configured; custom summaries need an LLM provider");
             }
             trigger_summary(&cfg, minutes, &reason)?;
@@ -113,6 +117,11 @@ fn main() -> Result<()> {
                 cfg: cfg.clone(),
                 data_dir: paths.data_dir.clone(),
                 secrets: secrets.clone(),
+                metadata: std::sync::Arc::new(
+                    hyprrecal_desktop_native::adapters::metadata::FileModelMetadata::new(
+                        paths.data_dir.clone(),
+                    ),
+                ),
             },
         ),
         Commands::Query {
@@ -129,8 +138,13 @@ fn main() -> Result<()> {
     }
 }
 
-fn check(cfg: &Config, path: &std::path::Path, resolved_uri: Option<&str>) -> Result<()> {
-    cfg.validate()?;
+fn check(
+    cfg: &Config,
+    path: &std::path::Path,
+    resolved_uri: Option<&str>,
+    metadata: &dyn hyprrecal_desktop_native::daemon::ports::ModelMetadata,
+) -> Result<()> {
+    cfg.validate_with(metadata)?;
     println!("config: {}", path.display());
     println!("status: ok");
     println!("capture mode: {}", cfg.capture.mode);
@@ -144,7 +158,7 @@ fn check(cfg: &Config, path: &std::path::Path, resolved_uri: Option<&str>) -> Re
     println!("vector store enabled: {}", cfg.vector_store.enabled);
     println!(
         "llm configured: {}",
-        hyprrecal_desktop_native::daemon::providers::llm_configured(&cfg.llm)
+        hyprrecal_desktop_native::daemon::providers::llm_configured(&cfg.llm, metadata)
     );
     println!("project threshold: {}", cfg.project_tracking.threshold);
     println!(
@@ -181,9 +195,12 @@ fn trigger_summary(cfg: &Config, minutes: u32, reason: &str) -> Result<()> {
 }
 
 fn reload_config(path: &std::path::Path) -> Result<()> {
-    Config::load(path)?;
     let paths = hyprrecal_desktop_native::adapters::runtime::paths_from_env();
-    daemon_run::signal_reload(&paths.data_dir)?;
+    let metadata = hyprrecal_desktop_native::adapters::metadata::FileModelMetadata::new(
+        paths.data_dir.clone(),
+    );
+    hyprrecal_desktop_native::adapters::config_store::load(path, &metadata)?;
+    hyprrecal_desktop_native::adapters::process::signal_reload(&paths.data_dir)?;
     info!(path = %path.display(), "sent config reload signal");
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "reload signal sent to daemon")?;

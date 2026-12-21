@@ -24,7 +24,9 @@ use crate::daemon::config::Config;
 use crate::daemon::focus::{
     FocusInfo, SkipDecision, SkipPhase, SkipPolicy, WindowContext, parse_active_window,
 };
-use crate::daemon::ports::{Clock, FocusSource, TriggerStream};
+use crate::daemon::ports::{
+    Clock, FocusConfig, FocusQuery, FocusTriggers, TriggerStream, WindowContextSource,
+};
 
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(800);
 
@@ -195,11 +197,14 @@ impl FocusInference {
 }
 
 #[async_trait]
-impl FocusSource for FocusInference {
+#[async_trait]
+impl FocusQuery for FocusInference {
     async fn current(&self) -> Result<Option<FocusInfo>> {
         self.current_offloaded().await
     }
+}
 
+impl crate::daemon::ports::SkipPolicy for FocusInference {
     fn evaluate(&self, focus: &FocusInfo) -> Vec<SkipDecision> {
         let policy = self
             .policy
@@ -215,7 +220,9 @@ impl FocusSource for FocusInference {
             .unwrap_or_else(|poison| poison.into_inner());
         policy.evaluate(focus, phase, &self.clock.now_iso())
     }
+}
 
+impl WindowContextSource for FocusInference {
     fn window_context(&self, focus: &FocusInfo) -> WindowContext {
         window_context(focus)
     }
@@ -223,11 +230,15 @@ impl FocusSource for FocusInference {
     fn process_name(&self, pid: i64) -> Option<String> {
         process_name(pid)
     }
+}
 
+impl FocusTriggers for FocusInference {
     fn triggers(&self) -> Option<TriggerStream> {
         FocusInference::triggers(self)
     }
+}
 
+impl FocusConfig for FocusInference {
     fn reload_config(&self, cfg: &Config) -> Result<()> {
         self.from_config_mut(cfg)
     }

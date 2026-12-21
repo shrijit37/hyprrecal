@@ -6,7 +6,6 @@
 //! run's epoch milliseconds, compared against the same cutoff as the event
 //! log. Missing sidecars fall back to `mtime` for legacy artifacts only.
 
-use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Sidecar inside a `crops/<run_id>/` directory.
@@ -42,17 +41,6 @@ pub fn parse_timestamp(raw: &str) -> Option<i64> {
         return None;
     }
     trimmed.parse::<i64>().ok()
-}
-
-pub async fn write_timestamp(path: &Path, timestamp_ms: i64) -> Result<()> {
-    tokio::fs::write(path, timestamp_ms.to_string())
-        .await
-        .with_context(|| format!("writing capture timestamp {}", path.display()))
-}
-
-pub async fn read_timestamp(path: &Path) -> Option<i64> {
-    let raw = tokio::fs::read_to_string(path).await.ok()?;
-    parse_timestamp(&raw)
 }
 
 #[cfg(test)]

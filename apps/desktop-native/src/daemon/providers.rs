@@ -16,13 +16,40 @@
 //! parser path.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::daemon::config::{EmbeddingsConfig, LlmConfig, OcrConfig};
-use crate::daemon::models_dev::{self, ApiEndpoint, CatalogIndex, ModelMeta, ProviderDoc};
+use crate::daemon::models_dev::{
+    ApiEndpoint, CatalogIndex, ModelMeta, ProviderDoc, embedded_index, embedded_provider,
+    valid_provider_id,
+};
+use crate::daemon::ports::ModelMetadata;
+
+/// Bundled-seed-only metadata used by pure config validation and tests.
+/// The daemon composition root injects the file-backed metadata adapter.
+pub struct EmbeddedCatalog;
+
+impl ModelMetadata for EmbeddedCatalog {
+    fn index(&self) -> CatalogIndex {
+        embedded_index().cloned().unwrap_or_default()
+    }
+
+    fn provider(&self, provider_id: &str) -> Option<Arc<ProviderDoc>> {
+        if !valid_provider_id(provider_id) {
+            return None;
+        }
+        embedded_provider(provider_id)
+    }
+
+    fn provider_known(&self, provider_id: &str) -> bool {
+        valid_provider_id(provider_id)
+            && (embedded_index().is_some_and(|index| index.providers.contains_key(provider_id))
+                || embedded_provider(provider_id).is_some())
+    }
+}
 
 pub const CUSTOM_PROVIDER: &str = "http";
 
@@ -381,20 +408,23 @@ fn provider_headers(
     headers
 }
 
-pub fn provider_supports_category(category: Category, provider_id: &str) -> bool {
+pub fn provider_supports_category(
+    category: Category,
+    provider_id: &str,
+    metadata: &dyn ModelMetadata,
+) -> bool {
     let provider_id = normalized_provider(provider_id);
     if is_custom(provider_id) {
         return true;
     }
-    let data_dir = models_dev::default_data_dir();
-    let index = models_dev::load_index(&data_dir);
+    let index = metadata.index();
     if let Some(summary) = index.providers.get(provider_id) {
         return summary
             .types
             .iter()
             .any(|kind| kind == category.index_type());
     }
-    models_dev::load_provider(&data_dir, provider_id).is_some_and(|doc| {
+    metadata.provider(provider_id).is_some_and(|doc| {
         doc.models
             .iter()
             .any(|(_, meta)| model_supports(category, provider_id, meta))
@@ -402,19 +432,23 @@ pub fn provider_supports_category(category: Category, provider_id: &str) -> bool
     })
 }
 
-pub fn is_valid_provider(category: Category, provider_id: &str) -> bool {
+pub fn is_valid_provider(
+    category: Category,
+    provider_id: &str,
+    metadata: &dyn ModelMetadata,
+) -> bool {
     let provider_id = normalized_provider(provider_id);
     match category {
         Category::Ocr | Category::Embeddings => {
             provider_id == "local"
                 || is_custom(provider_id)
-                || (models_dev::provider_known(provider_id)
-                    && provider_supports_category(category, provider_id))
+                || (metadata.provider_known(provider_id)
+                    && provider_supports_category(category, provider_id, metadata))
         }
         Category::Llm => {
             is_custom(provider_id)
-                || (models_dev::provider_known(provider_id)
-                    && provider_supports_category(category, provider_id))
+                || (metadata.provider_known(provider_id)
+                    && provider_supports_category(category, provider_id, metadata))
         }
     }
 }
@@ -425,8 +459,7 @@ pub fn provider_options(index: &CatalogIndex, category: Category) -> Vec<(String
         .providers
         .iter()
         .filter(|(id, summary)| {
-            models_dev::valid_provider_id(id)
-                && summary.types.iter().any(|candidate| candidate == kind)
+            valid_provider_id(id) && summary.types.iter().any(|candidate| candidate == kind)
         })
         .map(|(id, summary)| {
             let label = summary.name.trim();
@@ -466,17 +499,20 @@ pub fn api_key_env_for_provider_env(category: Category, env: &[String]) -> Strin
     preferred_api_key_env(env).unwrap_or_else(|| category.custom_key_env().to_string())
 }
 
-pub fn default_api_key_env(category: Category, provider_id: &str) -> String {
+pub fn default_api_key_env(
+    category: Category,
+    provider_id: &str,
+    metadata: &dyn ModelMetadata,
+) -> String {
     let provider_id = normalized_provider(provider_id);
     if !is_custom(provider_id) && provider_id != "local" {
-        let data_dir = models_dev::default_data_dir();
-        let index = models_dev::load_index(&data_dir);
+        let index = metadata.index();
         if let Some(summary) = index.providers.get(provider_id)
             && let Some(env) = preferred_api_key_env(&summary.env)
         {
             return env;
         }
-        if let Some(doc) = models_dev::load_provider(&data_dir, provider_id)
+        if let Some(doc) = metadata.provider(provider_id)
             && let Some(env) = preferred_api_key_env(&doc.env)
         {
             return env;
@@ -573,19 +609,23 @@ pub fn default_model_from_doc(
     stable_models.first().map(|(id, _)| (*id).to_string())
 }
 
-pub fn default_model(category: Category, provider_id: &str, data_dir: &Path) -> Option<String> {
+pub fn default_model(
+    category: Category,
+    provider_id: &str,
+    metadata: &dyn ModelMetadata,
+) -> Option<String> {
     let provider_id = normalized_provider(provider_id);
     if is_custom(provider_id) || provider_id == "local" {
         return None;
     }
-    let doc = models_dev::load_provider(data_dir, provider_id)?;
+    let doc = metadata.provider(provider_id)?;
     default_model_from_doc(category, provider_id, &doc)
 }
 
 pub fn provider_models(
     category: Category,
     provider_id: &str,
-    data_dir: &Path,
+    metadata: &dyn ModelMetadata,
 ) -> Result<Vec<ModelOption>> {
     let provider_id = normalized_provider(provider_id);
     if provider_id == "local" {
@@ -594,7 +634,7 @@ pub fn provider_models(
     if is_custom(provider_id) {
         return Ok(Vec::new());
     }
-    let doc = models_dev::load_provider(data_dir, provider_id).with_context(|| {
+    let doc = metadata.provider(provider_id).with_context(|| {
         format!(
             "no models.dev metadata cached for provider '{provider_id}'; refresh models.dev metadata in Settings"
         )
@@ -616,23 +656,23 @@ pub fn model_option(
     category: Category,
     provider_id: &str,
     model_id: &str,
-    data_dir: &Path,
+    metadata: &dyn ModelMetadata,
 ) -> Option<ModelOption> {
     let provider_id = normalized_provider(provider_id);
     if is_custom(provider_id) || provider_id == "local" {
         return None;
     }
-    let doc = models_dev::load_provider(data_dir, provider_id)?;
+    let doc = metadata.provider(provider_id)?;
     let meta = doc.models.get(model_id)?;
     model_supports(category, provider_id, meta).then(|| ModelOption::from_meta(model_id, meta))
 }
 
-pub fn llm_configured(cfg: &LlmConfig) -> bool {
+pub fn llm_configured(cfg: &LlmConfig, metadata: &dyn ModelMetadata) -> bool {
     let provider = normalized_provider(&cfg.provider);
     if is_custom(provider) {
         !cfg.endpoint.trim().is_empty()
     } else {
-        is_valid_provider(Category::Llm, provider)
+        is_valid_provider(Category::Llm, provider, metadata)
     }
 }
 
@@ -640,9 +680,9 @@ fn resolve_builtin_endpoint(
     category: Category,
     provider_id: &str,
     configured_model: &str,
-    data_dir: &Path,
+    metadata: &dyn ModelMetadata,
 ) -> Result<(String, EndpointChoice)> {
-    let doc = models_dev::load_provider(data_dir, provider_id).with_context(|| {
+    let doc = metadata.provider(provider_id).with_context(|| {
         format!(
             "no models.dev metadata cached for provider '{provider_id}'; refresh models.dev metadata in Settings"
         )
@@ -971,7 +1011,7 @@ pub fn build_llm_request(
     key: Option<&str>,
     messages: Vec<Value>,
     tools: Vec<Value>,
-    data_dir: &Path,
+    metadata: &dyn ModelMetadata,
 ) -> Result<RequestSpec> {
     let provider = normalized_provider(&cfg.provider);
     let mut effective = cfg.clone();
@@ -987,7 +1027,7 @@ pub fn build_llm_request(
         )
     } else {
         let (model_id, resolved) =
-            resolve_builtin_endpoint(Category::Llm, provider, &cfg.model, data_dir)?;
+            resolve_builtin_endpoint(Category::Llm, provider, &cfg.model, metadata)?;
         effective.model = model_id;
         let url = resolve_url(&resolved, &effective.model)?;
         let auth = auth_for(resolved.style, &resolved.sdk);
@@ -1108,7 +1148,7 @@ pub fn build_embeddings_request(
     cfg: &EmbeddingsConfig,
     key: Option<&str>,
     texts: &[String],
-    data_dir: &Path,
+    metadata: &dyn ModelMetadata,
 ) -> Result<RequestSpec> {
     let provider = normalized_provider(&cfg.provider);
     let mut effective = cfg.clone();
@@ -1126,7 +1166,7 @@ pub fn build_embeddings_request(
         )
     } else {
         let (model_id, resolved) =
-            resolve_builtin_endpoint(Category::Embeddings, provider, &cfg.model, data_dir)?;
+            resolve_builtin_endpoint(Category::Embeddings, provider, &cfg.model, metadata)?;
         effective.model = model_id;
         let url = resolve_url(&resolved, &effective.model)?;
         let auth = auth_for(resolved.style, &resolved.sdk);
@@ -1207,7 +1247,7 @@ pub fn build_ocr_request(
     key: Option<&str>,
     png_crop: &[u8],
     language: &str,
-    data_dir: &Path,
+    metadata: &dyn ModelMetadata,
 ) -> Result<RequestSpec> {
     let provider = normalized_provider(&cfg.provider);
     let mut effective = cfg.clone();
@@ -1226,7 +1266,7 @@ pub fn build_ocr_request(
         )
     } else {
         let (model_id, resolved) =
-            resolve_builtin_endpoint(Category::Ocr, provider, &cfg.model, data_dir)?;
+            resolve_builtin_endpoint(Category::Ocr, provider, &cfg.model, metadata)?;
         effective.model = model_id;
         let url = resolve_url(&resolved, &effective.model)?;
         let auth = auth_for(resolved.style, &resolved.sdk);
@@ -1418,7 +1458,8 @@ pub fn base64_encode(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::models_dev;
+    use crate::adapters::metadata::{FileModelMetadata, provider_cache_path};
+    use crate::daemon::models_dev::embedded_provider;
 
     fn header<'a>(spec: &'a RequestSpec, name: &str) -> Option<&'a str> {
         spec.headers
@@ -1435,16 +1476,16 @@ mod tests {
         dir
     }
 
-    fn write_shard(dir: &Path, provider: &str, shard: &str) {
-        let path = models_dev::provider_cache_path(dir, provider);
+    fn write_shard(dir: &std::path::Path, provider: &str, shard: &str) {
+        let path = provider_cache_path(dir, provider);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, shard).unwrap();
-        models_dev::evict_provider_cache(dir, provider);
+        FileModelMetadata::new(dir.to_path_buf()).evict_provider_cache(provider);
     }
 
     fn sample_shard(provider: &str) -> String {
         let dir = temp_dir(&format!("shard-{provider}"));
-        let seed = models_dev::embedded_provider(provider).expect("bundled provider");
+        let seed = embedded_provider(provider).expect("bundled provider");
         let json = serde_json::to_string(&json!({
             "id": seed.id,
             "name": seed.name,
@@ -1476,7 +1517,8 @@ mod tests {
     #[test]
     fn provider_lists_come_from_models_dev_index() {
         let data_dir = temp_dir("index");
-        let index = models_dev::load_index(&data_dir);
+        let metadata = FileModelMetadata::new(data_dir.clone());
+        let index = metadata.load_index();
         let llm = provider_options(&index, Category::Llm);
         assert!(
             llm.iter()
@@ -1488,15 +1530,15 @@ mod tests {
         assert!(embeddings.iter().any(|(id, _)| id == "openai"));
         assert!(!embeddings.iter().any(|(id, _)| id == "anthropic"));
         assert_eq!(
-            default_api_key_env(Category::Llm, "openai"),
+            default_api_key_env(Category::Llm, "openai", &metadata),
             "OPENAI_API_KEY"
         );
         assert_eq!(
-            default_api_key_env(Category::Llm, "google"),
+            default_api_key_env(Category::Llm, "google", &metadata),
             "GEMINI_API_KEY"
         );
         assert_eq!(
-            default_api_key_env(Category::Llm, "http"),
+            default_api_key_env(Category::Llm, "http", &metadata),
             "HYPRRECAL_LLM_API_KEY"
         );
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -1505,27 +1547,28 @@ mod tests {
     #[test]
     fn model_catalog_and_defaults_use_models_dev_metadata() {
         let data_dir = temp_dir("models");
-        let llm = provider_models(Category::Llm, "openai", &data_dir).unwrap();
+        let metadata = FileModelMetadata::new(data_dir.clone());
+        let llm = provider_models(Category::Llm, "openai", &metadata).unwrap();
         assert!(llm.iter().any(|model| model.id == "gpt-4o-mini"));
         assert!(llm.iter().all(|model| model.id != "text-embedding-3-small"));
-        let embeddings = provider_models(Category::Embeddings, "openai", &data_dir).unwrap();
+        let embeddings = provider_models(Category::Embeddings, "openai", &metadata).unwrap();
         let small = embeddings
             .iter()
             .find(|model| model.id == "text-embedding-3-small")
             .expect("embedding model");
         assert_eq!(small.output, Some(1536));
         assert_eq!(
-            default_model(Category::Embeddings, "openai", &data_dir).as_deref(),
+            default_model(Category::Embeddings, "openai", &metadata).as_deref(),
             Some("text-embedding-3-small")
         );
-        let ocr = provider_models(Category::Ocr, "mistral", &data_dir).unwrap();
+        let ocr = provider_models(Category::Ocr, "mistral", &metadata).unwrap();
         assert!(ocr.iter().any(|model| model.id.contains("mistral-ocr")));
         assert_eq!(
-            default_model(Category::Ocr, "mistral", &data_dir).as_deref(),
+            default_model(Category::Ocr, "mistral", &metadata).as_deref(),
             Some("mistral-ocr-4-1")
         );
         assert_eq!(
-            default_model(Category::Llm, "openrouter", &data_dir).as_deref(),
+            default_model(Category::Llm, "openrouter", &metadata).as_deref(),
             Some("openrouter/auto")
         );
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -1534,6 +1577,7 @@ mod tests {
     #[test]
     fn openai_chat_request_uses_models_dev_base_url_and_bearer() {
         let data_dir = temp_dir("openai");
+        let metadata = FileModelMetadata::new(data_dir.clone());
         let cfg = LlmConfig {
             provider: "openai".into(),
             model: "gpt-4o-mini".into(),
@@ -1544,7 +1588,7 @@ mod tests {
             Some("sk-test"),
             vec![json!({"role": "user", "content": "hi"})],
             vec![],
-            &data_dir,
+            &metadata,
         )
         .unwrap();
         assert_eq!(spec.url, "https://api.openai.com/v1/chat/completions");
@@ -1558,6 +1602,7 @@ mod tests {
     #[test]
     fn anthropic_chat_request_maps_tools_and_normalizes_response() {
         let data_dir = temp_dir("anthropic");
+        let metadata = FileModelMetadata::new(data_dir.clone());
         let cfg = LlmConfig {
             provider: "anthropic".into(),
             model: "claude-sonnet-4-6".into(),
@@ -1578,7 +1623,7 @@ mod tests {
             "type": "function",
             "function": {"name": "read_note", "description": "Read a note", "parameters": {"type": "object"}}
         })];
-        let spec = build_llm_request(&cfg, Some("key"), messages, tools, &data_dir).unwrap();
+        let spec = build_llm_request(&cfg, Some("key"), messages, tools, &metadata).unwrap();
         assert_eq!(spec.url, "https://api.anthropic.com/v1/messages");
         assert_eq!(header(&spec, "x-api-key"), Some("key"));
         assert_eq!(header(&spec, "anthropic-version"), Some("2023-06-01"));
@@ -1609,6 +1654,7 @@ mod tests {
     #[test]
     fn gemini_chat_request_maps_history_and_tool_calls() {
         let data_dir = temp_dir("gemini");
+        let metadata = FileModelMetadata::new(data_dir.clone());
         let cfg = LlmConfig {
             provider: "google".into(),
             model: "gemini-2.5-flash".into(),
@@ -1629,7 +1675,7 @@ mod tests {
             "type": "function",
             "function": {"name": "read_note", "description": "Read a note", "parameters": {"type": "object"}}
         })];
-        let spec = build_llm_request(&cfg, Some("key"), messages, tools, &data_dir).unwrap();
+        let spec = build_llm_request(&cfg, Some("key"), messages, tools, &metadata).unwrap();
         assert_eq!(
             spec.url,
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
@@ -1668,13 +1714,14 @@ mod tests {
     #[test]
     fn custom_llm_uses_configured_url_and_openai_shape() {
         let data_dir = temp_dir("custom");
+        let metadata = FileModelMetadata::new(data_dir.clone());
         let cfg = LlmConfig {
             provider: "custom".into(),
             endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(),
             model: "local-model".into(),
             ..LlmConfig::default()
         };
-        let spec = build_llm_request(&cfg, None, vec![], vec![], &data_dir).unwrap();
+        let spec = build_llm_request(&cfg, None, vec![], vec![], &metadata).unwrap();
         assert_eq!(spec.url, "http://127.0.0.1:11434/v1/chat/completions");
         assert_eq!(spec.wire, WireStyle::OpenAiChat);
         assert_eq!(header(&spec, "Authorization"), None);
@@ -1684,6 +1731,7 @@ mod tests {
     #[test]
     fn embeddings_requests_use_models_dev_openai_compatible_endpoints() {
         let data_dir = temp_dir("embeddings");
+        let metadata = FileModelMetadata::new(data_dir.clone());
         let texts = vec!["hello".to_string()];
         let cfg = EmbeddingsConfig {
             provider: "openai".into(),
@@ -1691,7 +1739,7 @@ mod tests {
             dimensions: 512,
             ..EmbeddingsConfig::default()
         };
-        let spec = build_embeddings_request(&cfg, Some("key"), &texts, &data_dir).unwrap();
+        let spec = build_embeddings_request(&cfg, Some("key"), &texts, &metadata).unwrap();
         assert_eq!(spec.url, "https://api.openai.com/v1/embeddings");
         assert_eq!(header(&spec, "Authorization"), Some("Bearer key"));
         let body = spec.body.as_ref().unwrap();
@@ -1705,7 +1753,7 @@ mod tests {
             dimensions: 1536,
             ..EmbeddingsConfig::default()
         };
-        let spec = build_embeddings_request(&cohere, Some("k"), &texts, &data_dir).unwrap();
+        let spec = build_embeddings_request(&cohere, Some("k"), &texts, &metadata).unwrap();
         assert_eq!(
             spec.url,
             "https://api.cohere.ai/compatibility/v1/embeddings"
@@ -1718,7 +1766,7 @@ mod tests {
             dimensions: 1024,
             ..EmbeddingsConfig::default()
         };
-        let spec = build_embeddings_request(&mistral, Some("m"), &texts, &data_dir).unwrap();
+        let spec = build_embeddings_request(&mistral, Some("m"), &texts, &metadata).unwrap();
         assert_eq!(spec.url, "https://api.mistral.ai/v1/embeddings");
         let _ = std::fs::remove_dir_all(&data_dir);
     }
@@ -1736,13 +1784,14 @@ mod tests {
     #[test]
     fn ocr_requests_use_models_dev_wire_formats_and_parse_text() {
         let data_dir = temp_dir("ocr");
+        let metadata = FileModelMetadata::new(data_dir.clone());
         let png = [1_u8, 2, 3];
         let mistral = OcrConfig {
             provider: "mistral".into(),
             model: "mistral-ocr-4-1".into(),
             ..OcrConfig::default()
         };
-        let spec = build_ocr_request(&mistral, Some("mk"), &png, "eng", &data_dir).unwrap();
+        let spec = build_ocr_request(&mistral, Some("mk"), &png, "eng", &metadata).unwrap();
         assert_eq!(spec.url, "https://api.mistral.ai/v1/ocr");
         assert_eq!(spec.wire, WireStyle::MistralOcr);
         assert_eq!(spec.body.as_ref().unwrap()["model"], "mistral-ocr-4-1");
@@ -1758,7 +1807,7 @@ mod tests {
             model: "gpt-4o-mini".into(),
             ..OcrConfig::default()
         };
-        let spec = build_ocr_request(&openai, Some("ok"), &png, "eng", &data_dir).unwrap();
+        let spec = build_ocr_request(&openai, Some("ok"), &png, "eng", &metadata).unwrap();
         assert_eq!(spec.url, "https://api.openai.com/v1/chat/completions");
         assert_eq!(spec.wire, WireStyle::OpenAiChat);
         assert_eq!(
@@ -1777,7 +1826,7 @@ mod tests {
             model: "claude-sonnet-4-6".into(),
             ..OcrConfig::default()
         };
-        let spec = build_ocr_request(&anthropic, Some("ak"), &png, "eng", &data_dir).unwrap();
+        let spec = build_ocr_request(&anthropic, Some("ak"), &png, "eng", &metadata).unwrap();
         assert_eq!(spec.url, "https://api.anthropic.com/v1/messages");
         assert_eq!(spec.wire, WireStyle::AnthropicChat);
         assert_eq!(header(&spec, "x-api-key"), Some("ak"));
@@ -1787,7 +1836,7 @@ mod tests {
             model: "gemini-2.5-flash".into(),
             ..OcrConfig::default()
         };
-        let spec = build_ocr_request(&google, Some("gk"), &png, "eng", &data_dir).unwrap();
+        let spec = build_ocr_request(&google, Some("gk"), &png, "eng", &metadata).unwrap();
         assert!(
             spec.url
                 .ends_with("/v1beta/models/gemini-2.5-flash:generateContent")
@@ -1800,7 +1849,7 @@ mod tests {
             model: "custom-ocr".into(),
             ..OcrConfig::default()
         };
-        let spec = build_ocr_request(&custom, None, &png, "eng", &data_dir).unwrap();
+        let spec = build_ocr_request(&custom, None, &png, "eng", &metadata).unwrap();
         assert_eq!(spec.url, "http://127.0.0.1:9000/ocr");
         assert_eq!(spec.wire, WireStyle::CustomOcr);
         assert_eq!(
@@ -1819,12 +1868,13 @@ mod tests {
     #[test]
     fn cached_provider_shard_extends_supported_providers_and_models() {
         let data_dir = temp_dir("cached-shard");
+        let metadata = FileModelMetadata::new(data_dir.clone());
         write_shard(
             &data_dir,
             "acme",
             &sample_shard("openai").replace("\"openai\"", "\"acme\""),
         );
-        let models = provider_models(Category::Llm, "acme", &data_dir).unwrap();
+        let models = provider_models(Category::Llm, "acme", &metadata).unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "sample");
         assert!(models[0].vision);
@@ -1834,7 +1884,7 @@ mod tests {
             model: "sample".into(),
             ..LlmConfig::default()
         };
-        let spec = build_llm_request(&cfg, Some("k"), vec![], vec![], &data_dir).unwrap();
+        let spec = build_llm_request(&cfg, Some("k"), vec![], vec![], &metadata).unwrap();
         assert_eq!(spec.url, "https://example.test/v1/chat/completions");
         assert_eq!(header(&spec, "Authorization"), Some("Bearer k"));
         let ocr_cfg = OcrConfig {
@@ -1842,7 +1892,7 @@ mod tests {
             model: "sample".into(),
             ..OcrConfig::default()
         };
-        let ocr = build_ocr_request(&ocr_cfg, Some("k"), &[1, 2], "eng", &data_dir).unwrap();
+        let ocr = build_ocr_request(&ocr_cfg, Some("k"), &[1, 2], "eng", &metadata).unwrap();
         assert_eq!(ocr.url, "https://example.test/v1/chat/completions");
         // A manual model id not listed by models.dev still uses the provider's
         // compatible wire contract.
@@ -1851,7 +1901,7 @@ mod tests {
             model: "newer-model".into(),
             ..LlmConfig::default()
         };
-        let spec = build_llm_request(&manual, Some("k"), vec![], vec![], &data_dir).unwrap();
+        let spec = build_llm_request(&manual, Some("k"), vec![], vec![], &metadata).unwrap();
         assert_eq!(spec.body.as_ref().unwrap()["model"], "newer-model");
         let _ = std::fs::remove_dir_all(&data_dir);
     }
@@ -1859,12 +1909,13 @@ mod tests {
     #[test]
     fn uncached_custom_provider_names_and_unconfigured_endpoints_fail_clearly() {
         let data_dir = temp_dir("unknown");
+        let metadata = FileModelMetadata::new(data_dir.clone());
         let missing = LlmConfig {
             provider: "not-a-provider".into(),
             model: "model".into(),
             ..LlmConfig::default()
         };
-        let err = build_llm_request(&missing, None, vec![], vec![], &data_dir)
+        let err = build_llm_request(&missing, None, vec![], vec![], &metadata)
             .unwrap_err()
             .to_string();
         assert!(err.contains("no models.dev metadata"), "{err}");
@@ -1874,7 +1925,7 @@ mod tests {
             model: "m".into(),
             ..EmbeddingsConfig::default()
         };
-        let err = build_embeddings_request(&custom, None, &[], &data_dir)
+        let err = build_embeddings_request(&custom, None, &[], &metadata)
             .unwrap_err()
             .to_string();
         assert!(err.contains("endpoint is not configured"), "{err}");
@@ -1895,19 +1946,33 @@ mod tests {
 
     #[test]
     fn provider_config_validation_uses_models_dev_metadata() {
-        assert!(is_valid_provider(Category::Llm, "openai"));
-        assert!(is_valid_provider(Category::Llm, "openrouter"));
-        assert!(is_valid_provider(Category::Embeddings, "cohere"));
-        assert!(is_valid_provider(Category::Ocr, "local"));
-        assert!(!is_valid_provider(Category::Llm, "local"));
-        assert!(!is_valid_provider(Category::Llm, "not-a-real-provider"));
-        assert!(!is_valid_provider(Category::Embeddings, "anthropic"));
-        assert!(is_valid_provider(Category::Llm, "http"));
-        assert!(!llm_configured(&LlmConfig::default()));
-        assert!(llm_configured(&LlmConfig {
-            provider: "openai".into(),
-            ..LlmConfig::default()
-        }));
+        let data_dir = temp_dir("validation");
+        let metadata = FileModelMetadata::new(data_dir.clone());
+        assert!(is_valid_provider(Category::Llm, "openai", &metadata));
+        assert!(is_valid_provider(Category::Llm, "openrouter", &metadata));
+        assert!(is_valid_provider(Category::Embeddings, "cohere", &metadata));
+        assert!(is_valid_provider(Category::Ocr, "local", &metadata));
+        assert!(!is_valid_provider(Category::Llm, "local", &metadata));
+        assert!(!is_valid_provider(
+            Category::Llm,
+            "not-a-real-provider",
+            &metadata
+        ));
+        assert!(!is_valid_provider(
+            Category::Embeddings,
+            "anthropic",
+            &metadata
+        ));
+        assert!(is_valid_provider(Category::Llm, "http", &metadata));
+        assert!(!llm_configured(&LlmConfig::default(), &metadata));
+        assert!(llm_configured(
+            &LlmConfig {
+                provider: "openai".into(),
+                ..LlmConfig::default()
+            },
+            &metadata
+        ));
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[test]

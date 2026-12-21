@@ -144,9 +144,17 @@ mod tests {
         cfg.embeddings.provider = "http".to_string();
         let (tx, rx) = tokio::sync::watch::channel(cfg.clone());
         let http = Arc::new(
-            ApiAdapters::new(cfg, store, Arc::new(EnvSecrets), dir.path().to_path_buf())
-                .expect("http adapters")
-                .with_config(rx.clone()),
+            ApiAdapters::new(
+                cfg,
+                store,
+                Arc::new(EnvSecrets),
+                dir.path().to_path_buf(),
+                Arc::new(crate::adapters::metadata::FileModelMetadata::new(
+                    dir.path().to_path_buf(),
+                )),
+            )
+            .expect("http adapters")
+            .with_config(rx.clone()),
         );
         let readiness = LocalModelReadiness::new(
             dir.path().to_path_buf(),

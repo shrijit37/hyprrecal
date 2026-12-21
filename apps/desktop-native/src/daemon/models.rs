@@ -377,7 +377,7 @@ pub fn runtime_entry() -> Option<&'static ModelEntry> {
 /// Whether a URL host is one of the allowlisted download sources. Includes
 /// the CDN hosts GitHub and HuggingFace redirect large files to.
 pub fn url_is_allowed(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
     if parsed.scheme() != "https" {
