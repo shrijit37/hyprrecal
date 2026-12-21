@@ -395,7 +395,14 @@ fn parse_request_line(line: &str) -> Result<IpcRequest> {
 /// Read `Content-Length` from the complete header block. Parsing only after
 /// the blank-line terminator avoids missing a header split across reads.
 fn parse_content_length(headers: &[u8]) -> Result<Option<usize>> {
-    let text = String::from_utf8_lossy(headers);
+    // Ignore anything after the header terminator so a body line that looks
+    // like a header cannot be parsed as one.
+    let header_end = headers
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .or_else(|| headers.windows(2).position(|window| window == b"\n\n"))
+        .unwrap_or(headers.len());
+    let text = String::from_utf8_lossy(&headers[..header_end]);
     let mut content_length: Option<usize> = None;
     for line in text.lines() {
         let Some((name, raw_value)) = line.split_once(':') else {
@@ -563,6 +570,13 @@ mod tests {
         assert!(parse_content_length(duplicate).is_err());
         let invalid = b"POST /models HTTP/1.1\r\nContent-Length: nope\r\n\r\n";
         assert!(parse_content_length(invalid).is_err());
+        // A body line that resembles Content-Length is not a header.
+        let body_lookalike =
+            b"POST /models HTTP/1.1\r\nContent-Length: 12\r\n\r\nContent-Length: 99\r\n";
+        assert_eq!(parse_content_length(body_lookalike).unwrap(), Some(12));
+        let body_only_field =
+            b"POST /models HTTP/1.1\r\nHost: hyprrecal\r\n\r\nContent-Length: 99\r\n";
+        assert_eq!(parse_content_length(body_only_field).unwrap(), None);
     }
 
     #[tokio::test]

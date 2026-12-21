@@ -154,15 +154,17 @@ impl ModelManager {
     /// covers a stalled network read, after which the task is aborted and the
     /// same cleanup runs from here.
     pub async fn shutdown(&self) {
-        let (worker, data_dir, active_id) = {
+        let (worker, active) = {
             let mut inner = self.inner.lock().await;
             if let Some(active) = inner.active.as_mut() {
                 active.cancelled = true;
             }
             (
                 inner.worker.take(),
-                inner.data_dir.clone(),
-                inner.active.as_ref().map(|active| active.id.clone()),
+                inner
+                    .active
+                    .as_ref()
+                    .map(|active| (active.id.clone(), active.token)),
             )
         };
         if let Some(mut worker) = worker
@@ -174,13 +176,24 @@ impl ModelManager {
             worker.abort();
             let _ = worker.await;
         }
-        if let Some(id) = active_id {
-            let _ = model_store::remove_model(&data_dir, &id);
-        }
+        // Only clear partial state for the download this shutdown stopped. A
+        // worker that finished installing already cleared the active slot
+        // under the same lock, so its verified model must never be deleted.
         {
             let mut inner = self.inner.lock().await;
-            inner.active = None;
-            inner.worker = None;
+            if let Some((id, token)) = active
+                && inner.owns_active(&id, token)
+            {
+                if let Err(error) = model_store::remove_staging(&inner.data_dir, &id) {
+                    warn!(model = %id, error = %error, "removing cancelled staging failed");
+                }
+                let installed = models::entry(&id)
+                    .is_some_and(|entry| model_store::is_installed(&inner.data_dir, entry));
+                if !installed && let Err(error) = model_store::remove_model(&inner.data_dir, &id) {
+                    warn!(model = %id, error = %error, "removing partial model files failed");
+                }
+                inner.active = None;
+            }
         }
         self.persist_state_current().await;
     }
@@ -208,10 +221,29 @@ impl ModelManager {
                 inner.failures.clone(),
             )
         };
+        // Directory walks touch the filesystem, so keep them off the async
+        // executor that serves IPC snapshots.
+        let walk_dir = data_dir.clone();
+        let measured = tokio::task::spawn_blocking(move || {
+            models::MODELS
+                .iter()
+                .map(|entry| {
+                    (
+                        model_store::is_installed(&walk_dir, entry),
+                        model_store::disk_usage(&walk_dir, entry.id),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_else(|error| {
+            warn!(error = %error, "model status scan task failed");
+            models::MODELS.iter().map(|_| (false, 0)).collect()
+        });
         models::MODELS
             .iter()
-            .map(|entry| {
-                let installed = model_store::is_installed(&data_dir, entry);
+            .zip(measured)
+            .map(|(entry, (installed, disk_used))| {
                 let (state, progress) = if Some(entry.id) == active_id.as_deref() {
                     (DownloadState::Downloading, active_progress.unwrap_or(0.0))
                 } else if failures.contains_key(entry.id) {
@@ -231,7 +263,7 @@ impl ModelManager {
                     languages: entry.languages.to_string(),
                     dimensions: entry.dimensions,
                     disk_bytes: entry.disk_bytes,
-                    disk_used: model_store::disk_usage(&data_dir, entry.id),
+                    disk_used,
                     state,
                     progress,
                     error: failures.get(entry.id).cloned(),
@@ -486,6 +518,8 @@ impl ModelManager {
                 if let Err(cleanup) = std::fs::remove_dir_all(staging) {
                     warn!(model = %id, error = %cleanup, "removing staging after install failed");
                 }
+                // A successful install supersedes any prior failure marker.
+                inner.failures.remove(id);
                 inner.active = None;
                 Ok(true)
             }
@@ -951,6 +985,87 @@ mod tests {
         assert!(!manager.is_downloading().await);
         assert!(!install_dir.exists());
         assert!(!staging.exists());
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_an_installed_model() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        let id = models::DEFAULT_EMBEDDING_MODEL;
+        let entry = models::entry(id).unwrap();
+        let install_dir = model_store::model_dir(dir.path(), id);
+        std::fs::create_dir_all(&install_dir).unwrap();
+        for file in entry.files {
+            let path = install_dir.join(file.name);
+            std::fs::File::create(path)
+                .unwrap()
+                .set_len(file.bytes)
+                .unwrap();
+        }
+        model_store::write_manifest(dir.path(), entry, "2026-01-01T00:00:00Z").unwrap();
+        let staging = model_store::reset_staging(dir.path(), id).unwrap();
+        std::fs::write(staging.join("partial.part"), b"partial").unwrap();
+        {
+            let mut inner = manager.inner.lock().await;
+            inner.generation = 1;
+            inner.active = Some(ActiveDownload {
+                id: id.to_string(),
+                token: 1,
+                bytes_done: 100,
+                bytes_total: 100,
+                cancelled: false,
+            });
+        }
+        manager.shutdown().await;
+        assert!(!manager.is_downloading().await);
+        assert!(model_store::is_installed(dir.path(), entry));
+        assert!(install_dir.exists());
+        assert!(!staging.exists());
+    }
+
+    #[tokio::test]
+    async fn successful_install_clears_stale_failure_marker() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::adapters::runtime::FixedClock(0));
+        let store: SharedStore =
+            Arc::new(crate::adapters::store::Store::open(&dir.path().join("ldb")).unwrap());
+        let manager = ModelManager::new(dir.path().to_path_buf(), store, clock);
+        let id = models::DEFAULT_EMBEDDING_MODEL;
+        let entry = models::entry(id).unwrap();
+        let staging = model_store::reset_staging(dir.path(), id).unwrap();
+        for file in entry.files {
+            std::fs::File::create(staging.join(file.name))
+                .unwrap()
+                .set_len(file.bytes)
+                .unwrap();
+        }
+        {
+            let mut inner = manager.inner.lock().await;
+            inner.generation = 1;
+            inner
+                .failures
+                .insert(id.to_string(), "earlier failure".to_string());
+            inner.active = Some(ActiveDownload {
+                id: id.to_string(),
+                token: 1,
+                bytes_done: 0,
+                bytes_total: 100,
+                cancelled: false,
+            });
+        }
+        assert!(
+            manager
+                .install_verified(id, 1, entry, &staging)
+                .await
+                .unwrap()
+        );
+        let status = manager.status().await;
+        let model = status.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(model.state, DownloadState::Installed);
+        assert_eq!(model.error, None);
     }
 
     #[tokio::test]
