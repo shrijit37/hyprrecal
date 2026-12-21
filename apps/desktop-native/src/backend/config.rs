@@ -57,6 +57,7 @@ pub fn save_config_value_at(path: &Path, draft: &Value) -> Result<Value> {
     preserve_redacted_secret(&mut incoming, existing.as_ref());
     crate::daemon::config::preserve_legacy_providers(&mut incoming);
     let mut cfg: Config = serde_json::from_value(incoming).context("invalid config")?;
+    cfg.normalize_providers();
     cfg.normalize_local_model_ids();
     if cfg.version == 0 {
         cfg.version = existing

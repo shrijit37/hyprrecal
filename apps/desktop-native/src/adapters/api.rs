@@ -9,7 +9,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
@@ -21,6 +21,7 @@ use crate::daemon::ports::{
     Clock, EmbeddingClient, EmbeddingResponse, LlmClient, OcrClient, OcrResponse, RunSink,
     SecretSource, SharedStore, VectorSink,
 };
+use crate::daemon::providers::RequestSpec;
 
 /// Hard cap for every HTTP response body. Keeps a hostile endpoint from
 /// exhausting daemon memory.
@@ -332,25 +333,45 @@ impl ApiAdapters {
         )
     }
 
+    /// Build request headers from a provider request spec. Credential
+    /// headers are marked sensitive so they cannot leak in debug output.
+    fn provider_headers(headers: &[(String, String)]) -> Result<HeaderMap> {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())?;
+            let mut value = HeaderValue::from_str(value)?;
+            if !matches!(
+                name.as_str(),
+                "content-type" | "anthropic-version" | "accept"
+            ) {
+                value.set_sensitive(true);
+            }
+            map.insert(name, value);
+        }
+        Ok(map)
+    }
+
     pub async fn ocr(&self, png_crop: &[u8], language: &str) -> Result<OcrResponse> {
         let cfg = self.cfg();
         if !cfg.ocr.enabled {
             bail!("OCR adapter disabled");
         }
         let key = api_key(self.secrets.as_ref(), &cfg.ocr.api_key_env);
-        let headers = auth_headers(key.as_deref())?;
-        let payload = serde_json::json!({
-            "image_base64": base64_encode(png_crop),
-            "model": cfg.ocr.model,
-            "language": language,
-        });
-        let body = serde_json::to_vec(&payload)?;
-        let mut record = ApiCallRecord::new("ocr", &cfg.ocr.endpoint, "POST", self.clock.as_ref());
+        let spec = crate::daemon::providers::build_ocr_request(
+            &cfg.ocr,
+            key.as_deref(),
+            png_crop,
+            language,
+            &self.data_dir,
+        )?;
+        let headers = Self::provider_headers(&spec.headers)?;
+        let body = serde_json::to_vec(spec.body.as_ref().unwrap_or(&Value::Null))?;
+        let mut record = ApiCallRecord::new("ocr", &spec.url, "POST", self.clock.as_ref());
         record.bytes_sent = body.len();
         let started = std::time::Instant::now();
         let result = self
             .send_with_retries(
-                &cfg.ocr.endpoint,
+                &spec.url,
                 headers,
                 &body,
                 cfg.ocr.timeout_ms,
@@ -362,19 +383,15 @@ impl ApiAdapters {
         let ts = self.clock.now_ms();
         let payload = serde_json::to_value(&record)?;
         self.store.append_json("api_call", ts, &payload).await?;
-        // Reuse the single response body from send_with_retries. Issuing a
-        // second request here doubled OCR cost and latency for every crop.
         let (_, _, body) = result?;
-        let OcrResponseBody {
-            text,
-            confidence,
-            language,
-        } = ocr_response_from_body(&body)?;
+        let raw: Value = serde_json::from_str(&body).context("OCR returned invalid JSON")?;
+        let (text, confidence, response_language) =
+            crate::daemon::providers::parse_ocr_response(spec.wire, &raw, language)?;
         Ok(OcrResponse {
             model_id: cfg.ocr.model.clone(),
             text,
             confidence,
-            language,
+            language: response_language,
         })
     }
 
@@ -401,26 +418,49 @@ impl ApiAdapters {
         Ok(value)
     }
 
+    async fn send_prepared_json(&self, spec: &RequestSpec, timeout_ms: u64) -> Result<Value> {
+        let headers = Self::provider_headers(&spec.headers)?;
+        let bytes = serde_json::to_vec(spec.body.as_ref().unwrap_or(&Value::Null))?;
+        let timeout = Duration::from_millis(timeout_ms.max(100));
+        let value = tokio::time::timeout(timeout, async {
+            let mut resp = self
+                .http
+                .post(&spec.url)
+                .headers(headers)
+                .body(bytes)
+                .send()
+                .await?;
+            let status = resp.status();
+            let bounded = read_bounded_body(&mut resp, MAX_RESPONSE_BYTES).await?;
+            if !status.is_success() {
+                bail!("request failed: HTTP {}", status.as_u16());
+            }
+            let parsed = serde_json::from_slice::<Value>(&bounded)?;
+            Ok::<_, anyhow::Error>(parsed)
+        })
+        .await
+        .context("request timed out")??;
+        Ok(value)
+    }
+
     pub async fn embed(&self, texts: &[String]) -> Result<EmbeddingResponse> {
         let cfg = self.cfg();
         if !cfg.embeddings.enabled {
             bail!("embeddings adapter disabled");
         }
-        let payload = serde_json::json!({
-            "model": cfg.embeddings.model,
-            "input": texts,
-            "dimensions": cfg.embeddings.dimensions,
-        });
+        let key = api_key(self.secrets.as_ref(), &cfg.embeddings.api_key_env);
+        let spec = crate::daemon::providers::build_embeddings_request(
+            &cfg.embeddings,
+            key.as_deref(),
+            texts,
+            &self.data_dir,
+        )?;
         let resp = self
-            .send_json(
-                &cfg.embeddings.endpoint,
-                &cfg.embeddings.api_key_env,
-                &payload,
-            )
+            .send_prepared_json(&spec, cfg.embeddings.timeout_ms)
             .await?;
         Ok(EmbeddingResponse {
             model_id: cfg.embeddings.model.clone(),
-            vectors: parse_embeddings_response(&resp)?,
+            vectors: crate::daemon::providers::parse_embeddings_response(&resp)?,
         })
     }
 
@@ -465,15 +505,16 @@ impl ApiAdapters {
 
     pub async fn llm(&self, messages: Vec<Value>, tools: Vec<Value>) -> Result<Value> {
         let cfg = self.cfg();
-        let payload = serde_json::json!({
-            "model": cfg.llm.model,
-            "messages": messages,
-            "tools": tools,
-            "max_tokens": cfg.llm.max_tokens,
-            "temperature": cfg.llm.temperature,
-        });
-        self.send_json(&cfg.llm.endpoint, &cfg.llm.api_key_env, &payload)
-            .await
+        let key = api_key(self.secrets.as_ref(), &cfg.llm.api_key_env);
+        let spec = crate::daemon::providers::build_llm_request(
+            &cfg.llm,
+            key.as_deref(),
+            messages,
+            tools,
+            &self.data_dir,
+        )?;
+        let response = self.send_prepared_json(&spec, cfg.llm.timeout_ms).await?;
+        crate::daemon::providers::parse_llm_response(spec.wire, response)
     }
 
     fn data_dir(&self) -> std::path::PathBuf {
@@ -527,80 +568,6 @@ impl LlmClient for ApiAdapters {
     async fn llm(&self, messages: Vec<Value>, tools: Vec<Value>) -> Result<Value> {
         ApiAdapters::llm(self, messages, tools).await
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OcrResponseBody {
-    pub text: String,
-    pub confidence: f32,
-    pub language: String,
-}
-
-/// Parse the body of the single OCR HTTP response.
-fn ocr_response_from_body(body: &str) -> Result<OcrResponseBody> {
-    let raw: Value = serde_json::from_str(body).context("OCR returned invalid JSON")?;
-    Ok(parse_ocr_response(&raw))
-}
-
-fn parse_ocr_response(v: &Value) -> OcrResponseBody {
-    if let Some(arr) = v.get("texts").and_then(|x| x.as_array()) {
-        let text = arr
-            .iter()
-            .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        return OcrResponseBody {
-            text,
-            confidence: v.get("confidence").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-            language: v
-                .get("language")
-                .and_then(|x| x.as_str())
-                .unwrap_or("unknown")
-                .to_string(),
-        };
-    }
-    let text = v
-        .get("text")
-        .or_else(|| v.get("content"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    OcrResponseBody {
-        text,
-        confidence: v.get("confidence").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-        language: v
-            .get("language")
-            .and_then(|x| x.as_str())
-            .unwrap_or("unknown")
-            .to_string(),
-    }
-}
-
-fn parse_embeddings_response(v: &Value) -> Result<Vec<Vec<f32>>> {
-    if let Some(data) = v.get("data").and_then(|x| x.as_array()) {
-        let mut out = Vec::with_capacity(data.len());
-        for item in data {
-            let vec = item
-                .get("embedding")
-                .and_then(|x| x.as_array())
-                .ok_or_else(|| anyhow::anyhow!("missing embedding in response"))?
-                .iter()
-                .filter_map(|x| x.as_f64())
-                .map(|x| x as f32)
-                .collect();
-            out.push(vec);
-        }
-        return Ok(out);
-    }
-    if let Some(vec) = v.get("embedding").and_then(|x| x.as_array()) {
-        return Ok(vec![
-            vec.iter()
-                .filter_map(|x| x.as_f64())
-                .map(|x| x as f32)
-                .collect(),
-        ]);
-    }
-    bail!("unrecognized embeddings response shape")
 }
 
 /// Convert a libpq connection URI into PG* variables. The child process then
@@ -833,50 +800,9 @@ fn render_migration(sql: &str, schema: &str) -> String {
     sql.replace("{{schema}}", schema)
 }
 
-fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_ocr_shapes() {
-        let v = serde_json::json!({"text": "hello", "confidence": 0.9, "language": "eng"});
-        let r = parse_ocr_response(&v);
-        assert_eq!(r.text, "hello");
-        let v2 = serde_json::json!({"texts": [{"text": "a"}, {"text": "b"}]});
-        assert_eq!(parse_ocr_response(&v2).text, "a\nb");
-    }
-
-    #[test]
-    fn parses_embedding_shapes() {
-        let v = serde_json::json!({"data": [{"embedding": [1.0, 2.0]}]});
-        assert_eq!(parse_embeddings_response(&v).unwrap()[0].len(), 2);
-        let v2 = serde_json::json!({"embedding": [1.0]});
-        assert_eq!(parse_embeddings_response(&v2).unwrap().len(), 1);
-    }
 
     #[test]
     fn dollar_quoting_handles_backslashes_and_quotes() {
@@ -1038,15 +964,6 @@ mod tests {
     }
 
     #[test]
-    fn ocr_body_is_parsed_from_one_response() {
-        let body = r#"{"text":"hello","confidence":0.9,"language":"eng"}"#;
-        let parsed = ocr_response_from_body(body).unwrap();
-        assert_eq!(parsed.text, "hello");
-        assert_eq!(parsed.language, "eng");
-        assert!(ocr_response_from_body("not json").is_err());
-    }
-
-    #[test]
     fn schema_identifier_validation() {
         assert!(valid_schema_identifier("public"));
         assert!(valid_schema_identifier("data_2024"));
@@ -1068,12 +985,5 @@ mod tests {
         assert!(!fail_fast_status(429));
         assert!(!fail_fast_status(200));
         assert!(!fail_fast_status(500));
-    }
-
-    #[test]
-    fn base64_known_values() {
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
     }
 }

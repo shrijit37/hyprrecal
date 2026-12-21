@@ -81,38 +81,61 @@ HyprRecal is early but runnable.
   width, navigation compacts into a header strip and pages reflow. In short
   windows the Timeline keeps its time bar pinned and scrolls the stage. One
   embedded daemon process:
-  - Dashboard: live snapshot and health, today's timeline, idle ratio, and
-    skipped windows.
+  - Timeline is the default landing page and first primary item. Dashboard:
+    live snapshot and health, today's timeline, idle ratio, and skipped
+    windows. Projects (`Inferred projects`, `Tracking rules`), Summaries
+    (`Summary events`, `Memory insights`, `Summary schedule`), Copilot (`Chat`,
+    `Notes`), Privacy / Data (`Privacy & retention`, `Skip audit`,
+    `Local data`), and Settings (`Capture & diff`, `Models & runtime`,
+    `Automations`, `Integrations`, `Desktop & daemon`) use shared in-page tabs
+    with arrow-key navigation, visible focus, and accessible names.
   - Timeline: selectable 24-hour activity bar with status blocks, keyboard
-    selection, and hover or focus tooltips. The screenshot stage shows the
-    selected run's full screenshot and draws changed regions as overlay blocks.
-    Hover or focus a region block to blur the background and show that region's
-    extracted OCR text and capture details. If the full screenshot was not
-    retained, the stage maps retained regions on the original frame geometry and
-    shows a retention notice. It does not show a crop as a separate fallback
-    image. An Enlarge full screenshot control opens a retained full frame. One
-    expandable activity section shows block status, run details, editable
-    descriptions, and bounded events.
-  - Projects: inferred projects with confidence and threshold meters, and
-    tracking rules.
-  - Summaries: summary cards with ranges, model, token metadata, curation
-    outcomes, and advisory memory insights.
-  - Chat: structured tool-call and tool-result cards, notes, capture search,
-    summaries, projects, memory insights, vector query, web search, and MCP
-    tools.
-  - Notes: local `notes.json` with create, edit, and delete.
+    selection, and hover or focus tooltips. The stage header has previous/next
+    day controls and a jump-to-date field. A collapsible capture history lists
+    captures for the selected day with app, project, status, changed-region,
+    and bounded OCR filters. The screenshot stage shows the selected run's full
+    screenshot and draws changed regions as overlay blocks. Hover or focus a
+    region block to blur the background and show that region's extracted OCR
+    text and capture details. If the full screenshot was not retained, the stage
+    maps retained regions on the original frame geometry and shows a retention
+    notice. It does not show a crop as a separate fallback image. An Enlarge
+    full screenshot control opens a retained full frame. One expandable
+    activity section shows block status, run details, editable descriptions,
+    and bounded events.
+  - Projects: virtualized inferred projects with confidence and threshold
+    meters, search, status filter, Load more, and tracking rules with save.
+  - Summaries: virtualized summary cards with period, date range, and search
+    filters; memory insights with confidence, date, and search filters grouped
+    by evidence run; and the summary schedule form.
+  - Copilot: Chat has structured tool-call and tool-result cards, saved
+    conversation sessions with search, archive, confirmed delete, older-message
+    paging, and active-session Clear. Notes has a virtualized list with search,
+    project and updated date filters, archive, confirmed delete, and an editor
+    (`notes.json`). Archived and deleted notes are excluded from chat tools.
   - Settings: typed controls bound to the real `config.json`. The page validates
-    values, keeps redacted secrets, and signals a daemon reload. It includes
-    capture mode, smart intervals, crop TTL, retention, summaries, memory, web
-    search, and MCP controls. OCR and embeddings have a local/HTTP provider
-    picker, a field for the local model id, and thread controls. When the
-    provider is
-    local, the OCR section shows its OCR model card and the embeddings section
-    shows one card per embedding model. A Local runtime section shows the
-    shared ONNX Runtime card. Each card shows measured storage, RAM, CPU, GPU,
-    and quality notes with Download, Cancel, and Delete buttons.
-  - Privacy / Data: skip audit grouped by reason, rule cards, retention
-    controls, export, and confirmed delete.
+    values, keeps redacted secrets, and signals a daemon reload. Tabs hold
+    Capture & diff, Models & runtime, Automations (capture descriptions, memory
+    patterns, and links to the Projects and Summaries owners), Integrations,
+    and Desktop & daemon. Models & runtime holds LLM, OCR, embeddings, and the
+    vector store. OCR, embeddings, and LLM each have a provider dropdown with
+    local models (OCR and embeddings), models.dev built-in providers, or Custom
+    URL. A built-in provider applies its default API-key env var, model, and
+    embedding dimensions from models.dev metadata. The model dropdown merges
+    cached or bundled models.dev models with the current model id and shows
+    selected-model metadata. Fetch models refreshes the provider shard from
+    models.dev and Refresh catalog refreshes the provider index; both run off
+    the UI thread and fall back to cached or bundled metadata offline. Custom
+    URL adds the endpoint field. Optional fields stay collapsed under
+    Additional fields. A local provider shows the local model dropdown and
+    thread controls. When the provider is local, the OCR section shows its OCR model
+    card and the embeddings section shows its selected embedding model card. A
+    model dropdown in each local section selects the one card shown below it. A
+    Local runtime section shows the shared ONNX Runtime card. Each card shows
+    measured storage, RAM, CPU, GPU, and quality notes with Download, Cancel,
+    and Delete buttons.
+  - Privacy / Data: privacy and retention controls, rule cards, skip audit
+    grouped by reason, and local data export plus confirmed log delete. These
+    settings are not duplicated in Settings.
 - Local OCR and embeddings: models run on this device through the ONNX
   Runtime. The app downloads models from HTTPS sources on the approved list,
   verifies
@@ -128,9 +151,13 @@ HyprRecal is early but runnable.
 
 ### Implemented but needs endpoints or credentials
 
-- OCR and embeddings over HTTP: the local provider runs on this device and
-  needs no endpoint or key. Set `ocr.provider` or `embeddings.provider` to
-  `http`. Set the endpoint to the remote service.
+- Remote OCR, embeddings, and LLM: the local provider runs on this device and
+  needs no endpoint or key. Select a models.dev built-in provider such as
+  OpenAI, Anthropic, Google Gemini, OpenRouter, Mistral, or Cohere, or select
+  Custom URL and set the endpoint. Built-in providers use the models.dev base
+  URL and metadata. The Settings model dropdown uses cached or bundled
+  models.dev metadata immediately and refreshes provider shards and the
+  provider index on request over HTTPS, keeping offline metadata as fallback.
 - PostgreSQL persistence: forward-only embedded migrations
   (`apps/desktop-native/migrations/`, `hyprrecal-daemon migrate-db`), an idempotent schema
   with a `runs` table and indexes, and a bounded background writer through the
@@ -267,11 +294,23 @@ Important settings:
 
 - `capture.mode`: `interval` or `smart`.
 - `capture.smart_min_interval_secs` and `capture.smart_max_interval_secs`.
-- `ocr.provider` and `embeddings.provider`: `local` (default) or `http`.
+- `ocr.provider` and `embeddings.provider`: `local` (default), `http`, `custom`
+  (alias for `http`), or a models.dev provider id such as `openai`, `google`,
+  `mistral`, `anthropic`, or `cohere`. Built-in provider choices, default
+  models, API-key env vars, and model capabilities come from models.dev
+  metadata. `voyage` and `jina` are not in models.dev. Use Custom URL for them.
+- `llm.provider`: `http` (default), `custom` (alias for `http`), or a
+  models.dev provider id such as `openai`, `anthropic`, `google`, `openrouter`,
+  `xai`, `deepseek`, `groq`, `mistral`, `together`, `fireworks-ai`, or
+  `cerebras`. Custom providers require `llm.endpoint`. Built-in providers
+  ignore the stored endpoint.
 - `ocr.model_id` and `embeddings.model_id`: the catalog id used by the local
-  provider. For the http provider, set `ocr.model` or `embeddings.model` to
-  the remote model name. `ocr.threads` and `embeddings.threads` set local
-  inference threads (default 2).
+  provider. For remote providers, `ocr.model`, `embeddings.model`, and
+  `llm.model` hold the model id (the Settings model dropdown edits it).
+  `ocr.threads` and `embeddings.threads` set local inference threads (default
+  2). Built-in providers use the models.dev base URL and default model.
+  Selecting one in Settings also sets its default API-key env var and, for
+  embeddings, its default dimensions from the model metadata.
 - `privacy.retention_mode`: `off`, `hash_only`, `cropped_diff`, `curated`, or
   `full_frame`.
 - `privacy.crop_ttl_hours`: crop lifetime (default 3).
@@ -284,10 +323,16 @@ Important settings:
   maximum results.
 
 API keys come from environment variables named by each service's `api_key_env`
-field. The defaults are `HYPRRECAL_OCR_API_KEY`, `HYPRRECAL_EMBEDDING_API_KEY`,
-`HYPRRECAL_VECTOR_API_KEY`, `HYPRRECAL_LLM_API_KEY`, and
-`HYPRRECAL_WEB_SEARCH_API_KEY`. The database URI resolves from `DATABASE_URL`
-first.
+field. Custom URLs default to `HYPRRECAL_OCR_API_KEY`,
+`HYPRRECAL_EMBEDDING_API_KEY`, `HYPRRECAL_VECTOR_API_KEY`,
+`HYPRRECAL_LLM_API_KEY`, and `HYPRRECAL_WEB_SEARCH_API_KEY`. Built-in
+provider env vars come from models.dev provider metadata (for example
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`,
+`MISTRAL_API_KEY`, `COHERE_API_KEY`, `XAI_API_KEY`, `DEEPSEEK_API_KEY`,
+`GROQ_API_KEY`, `FIREWORKS_API_KEY`, `TOGETHER_API_KEY`, and
+`CEREBRAS_API_KEY`). The database URI resolves from `DATABASE_URL` first. Key
+values are read from the environment at call time. They are not stored in
+`config.json` or event logs.
 
 ## Local data
 
@@ -305,10 +350,15 @@ Default data directory: `~/.local/share/hyprrecal/` (or
   modes. Summaries can delete curated originals and write tombstones.
 - `vectors/<collection>.jsonl`: local vector records when the local adapter is
   enabled.
+- `models_dev/index.json` and `models_dev/providers/<provider_id>.json`: cached
+  models.dev provider index and shards refreshed over HTTPS. The app prefers
+  them over the bundled snapshot.
 - `models/<model_id>/`: downloaded model files with an `install.json`
   manifest. `models/state.json` tracks the active download.
 - `capture_descriptions.json`: editable capture descriptions.
-- `chat_history.json`: bounded chat transcript.
+- `chat_sessions.json`: saved conversation sessions.
+- `chat_history.json`: active transcript copy kept for compatibility, bounded
+  to 200 messages in model context.
 
 Retention cleanup removes expired events and artifacts according to
 `privacy.retention_days` (default 30). Crops use `privacy.crop_ttl_hours`
@@ -349,13 +399,17 @@ Artifacts go to `dist/`:
   metadata. `curated` keeps original images in `frames/` and lets summaries
   delete them. `full_frame` keeps full screenshots under the normal retention
   window.
-- OCR and embeddings can run on this device when you enable them. The `local`
-  provider is the default and needs no endpoint or key. Their HTTP variants,
-  LLM, web search, and MCP stay off until you set their endpoints and enable
-  flags. The daemon downloads models only from HTTPS hosts on the approved
-  list and verifies their sha256 hashes. Network calls are explicit and
-  bounded: timeouts, retries, and payload limits. Capture never waits for
-  network or database work.
+- OCR and embeddings run fully on this device with the default `local`
+  provider. Remote models.dev providers, custom URLs, LLM, web search, and MCP
+  stay off until you select a provider, set its key env var, and set its enable
+  flags. Models.dev metadata refreshes fetch only public JSON from
+  `https://models.dev` over HTTPS with a host allowlist, no redirects, and a
+  bounded response size. They never send API keys. Provider requests send only
+  the configured API key to the selected provider and bound the response size.
+  The daemon downloads local models only from allowlisted HTTPS hosts and
+  verifies their sha256 hashes. Network calls are explicit and bounded:
+  timeouts, retries, and payload limits. Capture never waits for network or
+  database work.
 - Web search sends only a bounded query text. It never forwards capture text or
   notes automatically.
 - Secrets are never written to source files, config snapshots, or exports. The

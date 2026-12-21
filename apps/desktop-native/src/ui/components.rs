@@ -8,11 +8,11 @@
 use std::rc::Rc;
 
 use nsh_base::{
-    Input, accordion, accordion_header, accordion_item, accordion_panel, accordion_trigger, button,
-    dialog, input, progress, switch, tab, table, table_body, table_cell, table_head, table_header,
-    table_row, tabs, theme,
+    Input, SelectItem, accordion, accordion_header, accordion_item, accordion_panel,
+    accordion_trigger, button, dialog, input, progress, select, switch, tab, table, table_body,
+    table_cell, table_head, table_header, table_row, tabs, theme,
 };
-use nsh_core::{element::ImageSrc, prelude::*};
+use nsh_core::{ScrollbarSetting, element::ImageSrc, geometry::Axis, prelude::*};
 use serde_json::Value;
 
 use crate::backend::SaveStatus;
@@ -509,8 +509,19 @@ pub fn primary_button_enabled(
 }
 
 pub fn secondary_button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    secondary_button_enabled(label, || true, on_press)
+}
+
+/// A secondary button that disables while `enabled` is false.
+pub fn secondary_button_enabled(
+    label: &'static str,
+    enabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
     button()
         .on_press(on_press)
+        .disabled(move || !enabled())
+        .disabled_style(|s| s.opacity(0.45))
         .h(px(32.0))
         .px(px(12.0))
         .items_center()
@@ -531,8 +542,19 @@ pub fn secondary_button(label: &'static str, on_press: impl Fn() + 'static) -> i
 }
 
 pub fn danger_button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    danger_button_enabled(label, || true, on_press)
+}
+
+/// A destructive button that disables while `enabled` is false.
+pub fn danger_button_enabled(
+    label: &'static str,
+    enabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
     button()
         .on_press(on_press)
+        .disabled(move || !enabled())
+        .disabled_style(|s| s.opacity(0.45))
         .h(px(32.0))
         .px(px(12.0))
         .items_center()
@@ -752,6 +774,91 @@ pub fn segmented(
     row
 }
 
+/// One entry in the shared in-page tab bar. Keys are stable logical slugs;
+/// labels may be changed without changing the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+}
+
+/// Shared secondary navigation: a horizontally scrollable tab bar with
+/// stable keys, roving keyboard focus, arrow-key navigation (provided by the
+/// native `Tabs` behavior), visible focus, and accessible tab names.
+pub fn tabs_bar(
+    selected: Signal<&'static str>,
+    label: &'static str,
+    items: &'static [TabSpec],
+) -> impl IntoElement {
+    let mut row = tabs()
+        .orientation(Axis::Horizontal)
+        .accessibility_label(SharedString::from(label))
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(3.0))
+        .flex_shrink_0()
+        .rounded(move || theme().radius)
+        .bg(move || theme().muted.opacity(0.55))
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .indicator_style(|s| {
+            s.top(px(3.0))
+                .bottom(px(3.0))
+                .rounded(px(7.0))
+                .bg(move || theme().card)
+                .border(px(1.0))
+                .border_color(move || theme().border)
+        });
+    for item in items {
+        let key = item.key;
+        let is_selected = move || selected.get() == key;
+        let text_selected = is_selected;
+        row = row.child(
+            tab()
+                .selected(is_selected)
+                .on_press(move |_: &()| {
+                    if selected.get() != key {
+                        selected.set(key);
+                    }
+                })
+                .accessibility_label(Some(SharedString::from(item.label)))
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .focus_visible(|s| {
+                    s.outline(px(2.0))
+                        .outline_color(move || theme().ring)
+                        .outline_offset(px(1.0))
+                })
+                .child(
+                    text(item.label)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if text_selected() {
+                                theme().foreground
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                ),
+        );
+    }
+    scroll()
+        .horizontal()
+        .scrollbar(ScrollbarSetting::Hidden)
+        .w_full()
+        .min_w(px(0.0))
+        .child(row)
+}
+
+/// A single-line text field bound to a page-owned string signal.
+pub fn text_field(value: Signal<String>, label: &'static str, placeholder: &'static str) -> Input {
+    field(value, false).label(label).placeholder(placeholder)
+}
+
 /// A reactive banner for a save/action status. Hidden while there is none.
 pub fn status_banner(status: Signal<Option<SaveStatus>>) -> impl IntoElement {
     dynamic(move || match status.get() {
@@ -861,6 +968,7 @@ pub fn compact_nav_button(
         .selected(selected.clone())
         .selected_style(|s| s.bg(move || theme().sidebar_accent))
         .flex_shrink_0()
+        .flex_row()
         .px(px(9.0))
         .py(px(6.0))
         .items_center()
@@ -892,9 +1000,11 @@ pub fn nav_button(
         .selected(selected.clone())
         .selected_style(|s| s.bg(move || theme().sidebar_accent))
         .w_full()
+        .flex_row()
+        .items_center()
+        .justify_start()
         .px(px(10.0))
         .py(px(8.0))
-        .items_center()
         .rounded(move || theme().radius)
         .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
         .active(|s| s.opacity(0.8))
@@ -985,7 +1095,7 @@ pub fn draft_text(draft: Signal<Value>, path: &'static [&'static str], multiline
 /// draft changes from elsewhere (initial load, reload) the visible text follows
 /// it.
 pub fn draft_number(draft: Signal<Value>, path: &'static [&'static str], integer: bool) -> Input {
-    let text = signal(json_str(&draft.get(), path));
+    let text = signal(json_str(&draft.get_untracked(), path));
     let draft_text = computed(move || json_str(&draft.get(), path));
     let own_write = Rc::new(std::cell::RefCell::new(None::<String>));
     let own_effect = own_write.clone();
@@ -1096,6 +1206,77 @@ pub fn draft_toggle(
     toggle_row(label, hint, checked, move |next| {
         json_set(draft, path, Value::Bool(next));
     })
+}
+
+/// A styled dropdown select bound to a string value: the app draws the
+/// trigger and rows, while focus, typeahead, search, and screen readers come
+/// from the native `Select`.
+pub fn select_control(
+    accessibility_label: &'static str,
+    items: impl Fn() -> Vec<SelectItem> + 'static,
+    value: impl Fn() -> Option<String> + 'static,
+    display: impl Fn() -> String + 'static,
+    on_change: impl Fn(String) + 'static,
+) -> impl IntoElement {
+    let label: SharedString = accessibility_label.into();
+    let search_label: SharedString = format!("Search {accessibility_label}").into();
+    select()
+        .items(items)
+        .searchable(true)
+        .search_placeholder("Search…")
+        .search_accessibility_label(Some(search_label))
+        .value(move || value().map(SharedString::from))
+        .accessibility_label(Some(label))
+        .trigger(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .min_w(px(180.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(move || theme().radius)
+                .border(px(1.0))
+                .border_color(move || theme().input)
+                .bg(move || theme().background)
+                .hover(|s| s.bg(move || theme().muted.opacity(0.4)))
+                .focus_visible(|s| {
+                    s.outline(px(2.0))
+                        .outline_color(move || theme().ring)
+                        .outline_offset(px(1.0))
+                })
+                .child(
+                    text(display)
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground)
+                        .flex_1()
+                        .min_w(px(0.0)),
+                )
+                .child(icon(Icon::ChevronDown)),
+        )
+        .popup_style(|s| {
+            s.p(px(4.0))
+                .rounded(move || theme().radius)
+                .border(px(1.0))
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+        })
+        .list_style(|s| s.max_h(px(260.0)))
+        .item_style(|s| {
+            s.px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .text_size(px(12.0))
+                .text_color(move || theme().foreground)
+        })
+        .item_class("focus:bg-muted selected:bg-muted")
+        .on_change(move |next: &Option<SharedString>| {
+            if let Some(next) = next {
+                on_change(next.to_string());
+            }
+        })
 }
 
 /// A segmented option picker bound to a string config path.

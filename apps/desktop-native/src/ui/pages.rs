@@ -6,26 +6,29 @@
 
 use std::collections::BTreeMap;
 
-use nsh_base::theme;
+use nsh_base::{SelectItem, button, theme};
 use nsh_core::prelude::*;
 use serde_json::Value;
 
-use crate::backend::AppState;
 use crate::backend::SaveStatus;
 use crate::backend::health::HealthLevel;
 use crate::backend::models::UiModelStatus;
-use crate::ui::compact_window;
+use crate::backend::providers as backend_providers;
+use crate::backend::{AppState, Page};
+use crate::daemon::providers::{self as provider_catalog, Category};
 use crate::ui::components::{
-    Tone, caption, chip, danger_button, danger_button_dyn, draft_field, draft_list_field,
-    draft_number_field, draft_segmented, draft_toggle, empty_state, field, form_field, heading,
-    info_row, json_bool, json_get, json_str, kv_row, meter, muted, panel, primary_button,
-    secondary_button, section_title, stat_tile, status_banner, subtle_panel, table_shell, tag,
-    tag_dyn,
+    TabSpec, Tone, caption, chip, danger_button, danger_button_dyn, danger_button_enabled,
+    disclosure, draft_field, draft_list_field, draft_number_field, draft_segmented, draft_toggle,
+    empty_state, field, form_field, heading, info_row, json_bool, json_get, json_set, json_str,
+    kv_row, meter, muted, panel, primary_button, primary_button_enabled, secondary_button,
+    secondary_button_enabled, section_title, select_control, stat_tile, status_banner,
+    subtle_panel, table_shell, tabs_bar, tag, tag_dyn, text_field, toggle_row,
 };
 use crate::ui::events::{
     event_tone, kind as event_kind, kind_label, llm_text, local_time, payload as event_payload,
     project_fields, skipped_reason, summarize_event, summary_text, time as event_time, truncate,
 };
+use crate::ui::two_column_layout;
 
 const KIND_ADAPTER: &[(&str, &str)] = &[("local", "Local"), ("http", "HTTP")];
 
@@ -45,6 +48,182 @@ const WEB_SEARCH_PROVIDERS: &[(&str, &str)] = &[
     ("tavily", "Tavily"),
     ("custom", "Custom JSON"),
 ];
+
+const PROJECT_TABS: &[TabSpec] = &[
+    TabSpec {
+        key: "inferred",
+        label: "Inferred projects",
+    },
+    TabSpec {
+        key: "rules",
+        label: "Tracking rules",
+    },
+];
+const PROJECT_STATUS_TABS: &[TabSpec] = &[
+    TabSpec {
+        key: "all",
+        label: "All",
+    },
+    TabSpec {
+        key: "accepted",
+        label: "Accepted",
+    },
+    TabSpec {
+        key: "below",
+        label: "Below threshold",
+    },
+];
+const SUMMARY_TABS: &[TabSpec] = &[
+    TabSpec {
+        key: "list",
+        label: "Summary events",
+    },
+    TabSpec {
+        key: "memory",
+        label: "Memory insights",
+    },
+    TabSpec {
+        key: "settings",
+        label: "Summary schedule",
+    },
+];
+const SUMMARY_PERIOD_TABS: &[TabSpec] = &[
+    TabSpec {
+        key: "all",
+        label: "All periods",
+    },
+    TabSpec {
+        key: "hourly",
+        label: "Hourly",
+    },
+    TabSpec {
+        key: "daily",
+        label: "Daily",
+    },
+    TabSpec {
+        key: "weekly",
+        label: "Weekly",
+    },
+];
+const MEMORY_CONFIDENCE_TABS: &[TabSpec] = &[
+    TabSpec {
+        key: "all",
+        label: "All confidence",
+    },
+    TabSpec {
+        key: "50",
+        label: "50%+",
+    },
+    TabSpec {
+        key: "70",
+        label: "70%+",
+    },
+    TabSpec {
+        key: "80",
+        label: "80%+",
+    },
+];
+const COPILOT_TABS: &[TabSpec] = &[
+    TabSpec {
+        key: "chat",
+        label: "Chat",
+    },
+    TabSpec {
+        key: "notes",
+        label: "Notes",
+    },
+];
+const PRIVACY_TABS: &[TabSpec] = &[
+    TabSpec {
+        key: "rules",
+        label: "Privacy & retention",
+    },
+    TabSpec {
+        key: "audit",
+        label: "Skip audit",
+    },
+    TabSpec {
+        key: "local-data",
+        label: "Local data",
+    },
+];
+const SETTINGS_TABS: &[TabSpec] = &[
+    TabSpec {
+        key: "capture",
+        label: "Capture & diff",
+    },
+    TabSpec {
+        key: "models",
+        label: "Models & runtime",
+    },
+    TabSpec {
+        key: "automations",
+        label: "Automations",
+    },
+    TabSpec {
+        key: "integrations",
+        label: "Integrations",
+    },
+    TabSpec {
+        key: "desktop-daemon",
+        label: "Desktop & daemon",
+    },
+];
+
+/// Start of a local calendar day (`YYYY-MM-DD`) in epoch milliseconds.
+fn local_day_start_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let date = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()?;
+    let naive = date.and_hms_opt(0, 0, 0)?;
+    naive
+        .and_local_timezone(chrono::Local)
+        .single()
+        .map(|at| at.timestamp_millis())
+}
+
+/// Exclusive end of a local calendar day (`YYYY-MM-DD`).
+fn local_day_end_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let date = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()?;
+    let next = date.checked_add_days(chrono::Days::new(1))?;
+    let naive = next.and_hms_opt(0, 0, 0)?;
+    naive
+        .and_local_timezone(chrono::Local)
+        .single()
+        .map(|at| at.timestamp_millis())
+}
+
+fn event_ms(event: &Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(event_time(event))
+        .ok()
+        .map(|at| at.timestamp_millis())
+}
+
+fn rfc3339_ms(raw: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|at| at.timestamp_millis())
+}
+
+fn count_label(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
+fn matches_date_range(ms: Option<i64>, from: Option<i64>, to: Option<i64>) -> bool {
+    if from.is_none() && to.is_none() {
+        return true;
+    }
+    let Some(ms) = ms else {
+        return false;
+    };
+    from.is_none_or(|start| ms >= start) && to.is_none_or(|end| ms < end)
+}
 
 fn health_tag(level: HealthLevel) -> (String, Tone) {
     match level {
@@ -541,9 +720,8 @@ pub fn project_tracking_controls(draft: Signal<Value>) -> AnyElement {
 }
 
 pub fn projects(state: AppState) -> impl IntoElement {
-    let events = state.snapshot;
-    let draft = state.config_draft;
-    let save = state.clone();
+    let tabs = state.projects_tab;
+    let content_state = state.clone();
     view()
         .flex_col()
         .gap(px(16.0))
@@ -552,103 +730,203 @@ pub fn projects(state: AppState) -> impl IntoElement {
             "Inferred projects recorded by the daemon's job pipeline, plus the project-tracking rules and threshold.",
         ))
         .child(status_banner(state.save_status))
-        .child(projects_panel(events))
-        .child(panel(
-            view()
-                .flex_col()
-                .gap(px(8.0))
-                .child(section_title("Project tracking settings"))
-                .child(when(move || !draft.get().is_null(), move || {
-                    project_tracking_controls(draft)
-                }))
-                .child(primary_button("Save project settings", move || save.save_config())),
-        ))
+        .child(tabs_bar(tabs, "Projects sections", PROJECT_TABS))
+        .child(dynamic(move || match tabs.get() {
+            "rules" => projects_rules_tab(content_state.clone()),
+            _ => projects_inferred_tab(content_state.clone()),
+        }))
 }
 
-fn projects_panel(events: SnapshotResource) -> impl IntoElement {
+fn projects_rules_tab(state: AppState) -> AnyElement {
+    let draft = state.config_draft;
+    let save = state;
     panel(
         view()
             .flex_col()
             .gap(px(8.0))
+            .child(section_title("Project tracking settings"))
+            .child(caption(
+                "Project tracking settings live only here. Saving validates the whole config.json and signals the daemon to reload.",
+            ))
+            .child(when(move || !draft.get().is_null(), move || {
+                project_tracking_controls(draft)
+            }))
+            .child(primary_button("Save project settings", move || {
+                save.save_config()
+            })),
+    )
+    .into_element()
+}
+
+fn filtered_project_events(state: &AppState) -> Vec<Value> {
+    let Some(snapshot) = state.snapshot.get().flatten() else {
+        return Vec::new();
+    };
+    let query = state.projects_query.get().trim().to_lowercase();
+    let status = state.projects_status.get();
+    let mut items = Vec::new();
+    for event in snapshot.events.iter().rev() {
+        if event_kind(event) != "project_inference" {
+            continue;
+        }
+        let fields = project_fields(event_payload(event));
+        if status == "accepted" && !fields.accepted {
+            continue;
+        }
+        if status == "below" && fields.accepted {
+            continue;
+        }
+        if !query.is_empty() {
+            let haystack = format!("{} {}", fields.name, fields.reason).to_lowercase();
+            if !haystack.contains(&query) {
+                continue;
+            }
+        }
+        items.push(event.clone());
+    }
+    items
+}
+
+fn project_card(event: &Value) -> AnyElement {
+    let payload = event_payload(event);
+    let fields = project_fields(payload);
+    let when = event_time(event).to_string();
+    let confidence = fields.confidence * 100.0;
+    let threshold = fields.threshold * 100.0;
+    let tone = if fields.accepted {
+        Tone::Success
+    } else {
+        Tone::Warning
+    };
+    let accepted_label = if fields.accepted {
+        format!("Accepted · threshold {threshold:.0}%")
+    } else {
+        format!("Below threshold · {threshold:.0}%")
+    };
+    let reason = if fields.reason.trim().is_empty() {
+        "No reason recorded.".into()
+    } else {
+        fields.reason
+    };
+    let name = fields.name;
+    subtle_panel(
+        view()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(
+                        text(name)
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .items_center()
+                            .child(tag(format!("{confidence:.0}%"), tone))
+                            .child(tag(accepted_label, tone)),
+                    ),
+            )
+            .child(meter(move || confidence, tone))
+            .child(
+                text(reason)
+                    .text_size(px(12.0))
+                    .text_color(move || theme().foreground),
+            )
+            .child(muted(move || format!("Recorded {}", local_time(&when)))),
+    )
+    .into_element()
+}
+
+fn projects_inferred_tab(state: AppState) -> AnyElement {
+    let rows_state = state.clone();
+    let load_state = state.clone();
+    panel(
+        view()
+            .flex_col()
+            .gap(px(10.0))
             .child(section_title("Inferred projects"))
+            .child(text_field(
+                state.projects_query,
+                "Search inferred projects",
+                "Search name or reason",
+            ))
+            .child(tabs_bar(
+                state.projects_status,
+                "Inferred project status filter",
+                PROJECT_STATUS_TABS,
+            ))
             .child(dynamic(move || {
-                let Some(s) = events.get().flatten() else {
-                    return empty_state("No snapshot yet", "Waiting for the daemon snapshot or local event log.")
-                        .into_element();
-                };
-                let mut cards: Vec<AnyElement> = Vec::new();
-                for event in s.events.iter().rev() {
-                    if event_kind(event) != "project_inference" {
-                        continue;
-                    }
-                    let payload = event_payload(event);
-                    let fields = project_fields(payload);
-                    let when = event_time(event).to_string();
-                    let confidence = fields.confidence * 100.0;
-                    let threshold = fields.threshold * 100.0;
-                    let tone = if fields.accepted { Tone::Success } else { Tone::Warning };
-                    let accepted_label = if fields.accepted {
-                        format!("Accepted · threshold {threshold:.0}%")
-                    } else {
-                        format!("Below threshold · {threshold:.0}%")
-                    };
-                    let reason = if fields.reason.trim().is_empty() {
-                        "No reason recorded.".into()
-                    } else {
-                        fields.reason
-                    };
-                    let name = fields.name;
-                    cards.push(
-                        subtle_panel(
-                            view()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .flex_wrap()
-                                        .child(
-                                            text(name)
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || theme().foreground),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .gap(px(6.0))
-                                                .items_center()
-                                                .child(tag(format!("{confidence:.0}%"), tone))
-                                                .child(tag(accepted_label, tone)),
-                                        ),
-                                )
-                                .child(meter(move || confidence, tone))
-                                .child(
-                                    text(reason)
-                                        .text_size(px(12.0))
-                                        .text_color(move || theme().foreground),
-                                )
-                                .child(muted(move || format!("Recorded {}", local_time(&when)))),
-                        )
-                        .into_element(),
-                    );
-                    if cards.len() >= 40 {
-                        break;
-                    }
-                }
-                if cards.is_empty() {
+                let Some(_) = rows_state.snapshot.get().flatten() else {
                     return empty_state(
-                        "No project inferences yet",
-                        "Enable project tracking and configure the LLM endpoint to infer active projects.",
+                        "No snapshot yet",
+                        "Waiting for the daemon snapshot or local event log.",
+                    )
+                    .into_element();
+                };
+                let items = filtered_project_events(&rows_state);
+                let total = items.len();
+                if total == 0 {
+                    return empty_state(
+                        "No inferred projects match",
+                        "Adjust the search or status filter, or enable project tracking on Tracking rules.",
                     )
                     .into_element();
                 }
-                view().flex_col().gap(px(8.0)).children(cards).into_element()
+                let limit = rows_state.projects_limit.get();
+                let shown = total.min(limit);
+                let list_state = rows_state.clone();
+                let list_count = rows_state.clone();
+                let virtual_list = list(
+                    move || {
+                        let total = filtered_project_events(&list_count).len();
+                        total.min(list_count.projects_limit.get())
+                    },
+                    move |at| {
+                        let row_state = list_state.clone();
+                        dynamic(move || {
+                            let index = at.index();
+                            let items = filtered_project_events(&row_state);
+                            match items.get(index) {
+                                Some(event) => view()
+                                    .pb(px(8.0))
+                                    .child(project_card(event))
+                                    .into_element(),
+                                None => view().into_element(),
+                            }
+                        })
+                    },
+                )
+                .h(px(360.0))
+                .w_full()
+                .min_w(px(0.0));
+                let mut body = view()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(muted(move || {
+                        format!(
+                            "Showing {shown} of {total} inferred project{}",
+                            if total == 1 { "" } else { "s" }
+                        )
+                    }))
+                    .child(virtual_list);
+                if total > shown {
+                    body = body.child(secondary_button("Load more projects", move || {
+                        load_state.projects_limit.update(|limit| *limit += 20);
+                    }));
+                }
+                body.into_element()
             })),
     )
+    .into_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -656,61 +934,226 @@ fn projects_panel(events: SnapshotResource) -> impl IntoElement {
 // ---------------------------------------------------------------------------
 
 pub fn summaries(state: AppState) -> impl IntoElement {
-    let events = state.snapshot;
-    let insights = state.snapshot;
-    let draft = state.config_draft;
-    let save = state.clone();
+    let tabs = state.summaries_tab;
+    let content_state = state.clone();
     view()
         .flex_col()
         .gap(px(16.0))
         .child(heading(
             "Summaries",
-            "Hourly and daily summaries produced by the daemon's scheduled LLM jobs, with time ranges and model metadata.",
+            "Hourly, daily and weekly summaries produced by the scheduled LLM jobs, advisory memory insights, and the summary schedule.",
         ))
         .child(status_banner(state.save_status))
-        .child(summary_events_panel(events))
-        .child(memory_insights_panel(insights))
-        .child(summary_settings_panel(draft, save))
+        .child(tabs_bar(tabs, "Summaries sections", SUMMARY_TABS))
+        .child(dynamic(move || match tabs.get() {
+            "memory" => memory_insights_tab(content_state.clone()),
+            "settings" => summary_schedule_tab(content_state.clone()),
+            _ => summary_events_tab(content_state.clone()),
+        }))
 }
 
-fn summary_events_panel(events: SnapshotResource) -> impl IntoElement {
+fn local_ms_label(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".into())
+}
+
+fn filtered_summary_events(state: &AppState) -> Vec<Value> {
+    let Some(snapshot) = state.snapshot.get().flatten() else {
+        return Vec::new();
+    };
+    let query = state.summaries_query.get().trim().to_lowercase();
+    let period = state.summaries_period.get();
+    let from = local_day_start_ms(&state.summaries_from.get());
+    let to = local_day_end_ms(&state.summaries_to.get());
+    let mut items = Vec::new();
+    for event in snapshot.events.iter().rev() {
+        if event_kind(event) != "summary" {
+            continue;
+        }
+        let payload = event_payload(event);
+        let event_period = payload
+            .get("period")
+            .and_then(Value::as_str)
+            .unwrap_or("summary");
+        if period != "all" && event_period != period {
+            continue;
+        }
+        let body = summary_text(payload);
+        let model = payload.get("model").and_then(Value::as_str).unwrap_or("");
+        if !query.is_empty() {
+            let haystack = format!("{body} {model}").to_lowercase();
+            if !haystack.contains(&query) {
+                continue;
+            }
+        }
+        let when_ms = payload
+            .get("starts_at")
+            .or_else(|| payload.get("startsAt"))
+            .and_then(Value::as_str)
+            .and_then(rfc3339_ms)
+            .or_else(|| event_ms(event));
+        if !matches_date_range(when_ms, from, to) {
+            continue;
+        }
+        items.push(event.clone());
+    }
+    items
+}
+
+fn summary_retained_range(state: &AppState) -> Option<(i64, i64)> {
+    let snapshot = state.snapshot.get().flatten()?;
+    let mut range: Option<(i64, i64)> = None;
+    for event in &snapshot.events {
+        if event_kind(event) != "summary" {
+            continue;
+        }
+        let Some(ms) = event_ms(event) else {
+            continue;
+        };
+        range = Some(match range {
+            Some((min, max)) => (min.min(ms), max.max(ms)),
+            None => (ms, ms),
+        });
+    }
+    range
+}
+
+fn summary_events_tab(state: AppState) -> AnyElement {
+    let rows_state = state.clone();
+    let load_state = state.clone();
     panel(
         view()
             .flex_col()
             .gap(px(10.0))
             .child(section_title("Summary events"))
+            .child(text_field(
+                state.summaries_query,
+                "Search summary events",
+                "Search summary text or model",
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .items_center()
+                    .child(tabs_bar(
+                        state.summaries_period,
+                        "Summary period filter",
+                        SUMMARY_PERIOD_TABS,
+                    )),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(150.0))
+                            .child(text_field(state.summaries_from, "Summaries from date", "YYYY-MM-DD")),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(150.0))
+                            .child(text_field(state.summaries_to, "Summaries to date", "YYYY-MM-DD")),
+                    ),
+            )
             .child(dynamic(move || {
-                let Some(s) = events.get().flatten() else {
+                let Some(_) = rows_state.snapshot.get().flatten() else {
                     return empty_state(
                         "No snapshot yet",
                         "Waiting for the daemon snapshot or local event log.",
                     )
                     .into_element();
                 };
-                let mut cards: Vec<AnyElement> = Vec::new();
-                for event in s.events.iter().rev() {
-                    if event_kind(event) != "summary" {
-                        continue;
-                    }
-                    cards.push(summary_card(event));
-                    if cards.len() >= 30 {
-                        break;
-                    }
-                }
-                if cards.is_empty() {
-                    return empty_state(
-                        "No summaries yet",
-                        "Enable hourly or daily summaries and configure the LLM endpoint.",
+                let items = filtered_summary_events(&rows_state);
+                let total = items.len();
+                let range = summary_retained_range(&rows_state);
+                let range_note = range.map(|(min, max)| {
+                    format!(
+                        "Retained summaries cover {} to {}.",
+                        local_ms_label(min),
+                        local_ms_label(max)
                     )
-                    .into_element();
+                });
+                if total == 0 {
+                    let mut empty = view().flex_col().gap(px(6.0));
+                    if let Some(note) = range_note {
+                        empty = empty.child(caption(note));
+                    }
+                    let (title, hint) = if rows_state.snapshot.get().flatten().is_some_and(|s| {
+                        s.events.iter().any(|event| event_kind(event) == "summary")
+                    }) {
+                        (
+                            "No summaries match",
+                            "Adjust the period, date range or search. Older summaries may have expired under retention.",
+                        )
+                    } else {
+                        (
+                            "No summaries yet",
+                            "Enable hourly or daily summaries and configure the LLM endpoint.",
+                        )
+                    };
+                    return empty.child(empty_state(title, hint)).into_element();
                 }
-                view()
+                let limit = rows_state.summaries_limit.get();
+                let shown = total.min(limit);
+                let list_state = rows_state.clone();
+                let count_state = rows_state.clone();
+                let virtual_list = list(
+                    move || {
+                        filtered_summary_events(&count_state)
+                            .len()
+                            .min(count_state.summaries_limit.get())
+                    },
+                    move |at| {
+                        let row_state = list_state.clone();
+                        dynamic(move || {
+                            let index = at.index();
+                            let items = filtered_summary_events(&row_state);
+                            match items.get(index) {
+                                Some(event) => view()
+                                    .pb(px(8.0))
+                                    .child(summary_card(event))
+                                    .into_element(),
+                                None => view().into_element(),
+                            }
+                        })
+                    },
+                )
+                .h(px(400.0))
+                .w_full()
+                .min_w(px(0.0));
+                let mut body = view()
                     .flex_col()
                     .gap(px(8.0))
-                    .children(cards)
-                    .into_element()
+                    .child(muted(move || {
+                        format!(
+                            "Showing {shown} of {total} matching summar{}",
+                            if total == 1 { "y" } else { "ies" }
+                        )
+                    }));
+                if let Some(note) = range_note {
+                    body = body.child(caption(note));
+                }
+                body = body.child(virtual_list);
+                if total > shown {
+                    body = body.child(secondary_button("Load more summaries", move || {
+                        load_state.summaries_limit.update(|limit| *limit += 10);
+                    }));
+                }
+                body.into_element()
             })),
     )
+    .into_element()
 }
 
 fn summary_card(event: &Value) -> AnyElement {
@@ -855,91 +1298,290 @@ fn memory_pattern_card(pattern: &Value) -> AnyElement {
     .into_element()
 }
 
-fn memory_insights_panel(insights: SnapshotResource) -> impl IntoElement {
+fn memory_pattern_text(pattern: &Value, key: &str) -> String {
+    pattern
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn memory_pattern_title(pattern: &Value) -> String {
+    let title = memory_pattern_text(pattern, "title");
+    if title.is_empty() {
+        memory_pattern_text(pattern, "pattern")
+    } else {
+        title
+    }
+}
+
+fn memory_confidence_threshold(state: &AppState) -> f32 {
+    match state.memory_confidence.get() {
+        "50" => 0.5,
+        "70" => 0.7,
+        "80" => 0.8,
+        _ => 0.0,
+    }
+}
+
+fn memory_pattern_matches(pattern: &Value, query: &str, min_confidence: f32) -> bool {
+    let confidence = pattern
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0) as f32;
+    if confidence < min_confidence {
+        return false;
+    }
+    if query.is_empty() {
+        return true;
+    }
+    let mut haystack = format!(
+        "{} {} {}",
+        memory_pattern_title(pattern),
+        memory_pattern_text(pattern, "suggestion"),
+        memory_pattern_text(pattern, "pattern")
+    );
+    if let Some(runs) = pattern.get("evidence_run_ids").and_then(Value::as_array) {
+        for run in runs.iter().filter_map(Value::as_str) {
+            haystack.push(' ');
+            haystack.push_str(run);
+        }
+    }
+    haystack.to_lowercase().contains(query)
+}
+
+fn filtered_memory_events(state: &AppState) -> Vec<(Value, Vec<Value>)> {
+    let Some(snapshot) = state.snapshot.get().flatten() else {
+        return Vec::new();
+    };
+    let query = state.memory_query.get().trim().to_lowercase();
+    let min_confidence = memory_confidence_threshold(state);
+    let from = local_day_start_ms(&state.memory_from.get());
+    let to = local_day_end_ms(&state.memory_to.get());
+    let mut items = Vec::new();
+    for event in snapshot.events.iter().rev() {
+        if event_kind(event) != "memory_insight" {
+            continue;
+        }
+        let payload = event_payload(event);
+        let generated = payload
+            .get("generated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let when_ms = rfc3339_ms(generated).or_else(|| event_ms(event));
+        if !matches_date_range(when_ms, from, to) {
+            continue;
+        }
+        let patterns = payload
+            .get("patterns")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let kept: Vec<Value> = patterns
+            .iter()
+            .filter(|pattern| memory_pattern_matches(pattern, &query, min_confidence))
+            .cloned()
+            .collect();
+        if !patterns.is_empty() && kept.is_empty() {
+            continue;
+        }
+        if patterns.is_empty() && (!query.is_empty() || min_confidence > 0.0) {
+            continue;
+        }
+        items.push((event.clone(), kept));
+    }
+    items
+}
+
+fn memory_insight_card(event: &Value, patterns: &[Value]) -> AnyElement {
+    let payload = event_payload(event);
+    let generated = payload
+        .get("generated_at")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| event_time(event));
+    let run_count = payload
+        .get("run_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let summary_count = payload
+        .get("summary_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut pattern_rows: Vec<AnyElement> = Vec::new();
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for pattern in patterns {
+        pattern_rows.push(memory_pattern_card(pattern));
+        let title = memory_pattern_title(pattern);
+        if let Some(runs) = pattern.get("evidence_run_ids").and_then(Value::as_array) {
+            for run in runs.iter().filter_map(Value::as_str) {
+                groups
+                    .entry(run.to_string())
+                    .or_default()
+                    .push(title.clone());
+            }
+        }
+    }
+    if pattern_rows.is_empty() {
+        pattern_rows
+            .push(muted(move || "No patterns exceeded the current filter.".into()).into_element());
+    }
+    let mut card = view()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            view()
+                .flex_row()
+                .gap(px(6.0))
+                .items_center()
+                .flex_wrap()
+                .child(tag("Advisory", Tone::Warning))
+                .child(chip(format!("Recorded {}", local_time(generated))))
+                .child(chip(format!("{run_count} runs")))
+                .child(chip(format!("{summary_count} summaries"))),
+        )
+        .children(pattern_rows);
+    if !groups.is_empty() {
+        card = card.child(caption("Grouped by evidence run")).child(
+            view()
+                .flex_col()
+                .gap(px(4.0))
+                .children(groups.into_iter().take(12).map(|(run, titles)| {
+                    let label = format!("Run {}", truncate(&run, 20));
+                    info_row(
+                        label,
+                        view()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .flex_wrap()
+                            .children(titles.into_iter().take(4).map(chip)),
+                    )
+                })),
+        );
+    }
+    subtle_panel(card).into_element()
+}
+
+fn memory_insights_tab(state: AppState) -> AnyElement {
+    let rows_state = state.clone();
+    let load_state = state.clone();
     panel(
         view()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(10.0))
             .child(section_title("Memory insights"))
+            .child(text_field(
+                state.memory_query,
+                "Search memory insights",
+                "Search pattern, suggestion or evidence run",
+            ))
+            .child(tabs_bar(
+                state.memory_confidence,
+                "Memory insight confidence filter",
+                MEMORY_CONFIDENCE_TABS,
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(150.0))
+                            .child(text_field(state.memory_from, "Memory insights from date", "YYYY-MM-DD")),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(150.0))
+                            .child(text_field(state.memory_to, "Memory insights to date", "YYYY-MM-DD")),
+                    ),
+            )
             .child(dynamic(move || {
-                let Some(s) = insights.get().flatten() else {
-                    return empty_state("No snapshot yet", "Waiting for the daemon snapshot or local event log.")
-                        .into_element();
-                };
-                let mut cards: Vec<AnyElement> = Vec::new();
-                for event in s.events.iter().rev() {
-                    if event_kind(event) != "memory_insight" {
-                        continue;
-                    }
-                    let payload = event_payload(event);
-                    let generated = payload
-                        .get("generated_at")
-                        .and_then(Value::as_str)
-                        .unwrap_or_else(|| event_time(event));
-                    let run_count = payload.get("run_count").and_then(Value::as_u64).unwrap_or(0);
-                    let summary_count = payload.get("summary_count").and_then(Value::as_u64).unwrap_or(0);
-                    let patterns = payload
-                        .get("patterns")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let mut pattern_rows: Vec<AnyElement> = Vec::new();
-                    for pattern in patterns.iter().take(6) {
-                        pattern_rows.push(memory_pattern_card(pattern));
-                    }
-                    if pattern_rows.is_empty() {
-                        pattern_rows.push(muted(move || "No patterns exceeded the configured threshold.".into()).into_element());
-                    }
-                    cards.push(
-                        subtle_panel(
-                            view()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .gap(px(6.0))
-                                        .items_center()
-                                        .flex_wrap()
-                                        .child(tag("Advisory", Tone::Warning))
-                                        .child(chip(format!("Recorded {}", local_time(generated))))
-                                        .child(chip(format!("{run_count} runs")))
-                                        .child(chip(format!("{summary_count} summaries"))),
-                                )
-                                .children(pattern_rows),
-                        )
-                        .into_element(),
-                    );
-                    if cards.len() >= 5 {
-                        break;
-                    }
-                }
-                if cards.is_empty() {
+                let Some(_) = rows_state.snapshot.get().flatten() else {
                     return empty_state(
-                        "No memory insights yet",
-                        "Enable memory patterns and keep summaries running to surface habits such as long sessions or frequent switching.",
+                        "No snapshot yet",
+                        "Waiting for the daemon snapshot or local event log.",
+                    )
+                    .into_element();
+                };
+                let items = filtered_memory_events(&rows_state);
+                let total = items.len();
+                if total == 0 {
+                    return empty_state(
+                        "No memory insights match",
+                        "Adjust the confidence, date range or search, or let memory patterns analyze new activity.",
                     )
                     .into_element();
                 }
-                view().flex_col().gap(px(8.0)).children(cards).into_element()
+                let limit = rows_state.memory_limit.get();
+                let shown = total.min(limit);
+                let list_state = rows_state.clone();
+                let count_state = rows_state.clone();
+                let virtual_list = list(
+                    move || {
+                        filtered_memory_events(&count_state)
+                            .len()
+                            .min(count_state.memory_limit.get())
+                    },
+                    move |at| {
+                        let row_state = list_state.clone();
+                        dynamic(move || {
+                            let index = at.index();
+                            let items = filtered_memory_events(&row_state);
+                            match items.get(index) {
+                                Some((event, patterns)) => view()
+                                    .pb(px(8.0))
+                                    .child(memory_insight_card(event, patterns))
+                                    .into_element(),
+                                None => view().into_element(),
+                            }
+                        })
+                    },
+                )
+                .h(px(420.0))
+                .w_full()
+                .min_w(px(0.0));
+                let mut body = view()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(muted(move || {
+                        format!(
+                            "Showing {shown} of {total} memory insight{}",
+                            if total == 1 { "" } else { "s" }
+                        )
+                    }))
+                    .child(virtual_list);
+                if total > shown {
+                    body = body.child(secondary_button("Load more insights", move || {
+                        load_state.memory_limit.update(|limit| *limit += 10);
+                    }));
+                }
+                body.into_element()
             })),
     )
+    .into_element()
 }
 
-fn summary_settings_panel(draft: Signal<Value>, save: AppState) -> impl IntoElement {
+fn summary_schedule_tab(state: AppState) -> AnyElement {
+    let draft = state.config_draft;
+    let save = state;
     panel(
         view()
             .flex_col()
             .gap(px(8.0))
             .child(section_title("Summary settings"))
-            .child(when(
-                move || !draft.get().is_null(),
-                move || summary_settings_controls(draft),
+            .child(caption(
+                "Summary schedules and curation live only here. Saving validates the whole config.json.",
             ))
+            .child(when(move || !draft.get().is_null(), move || {
+                summary_settings_controls(draft)
+            }))
             .child(primary_button("Save summary settings", move || {
                 save.save_config()
             })),
     )
+    .into_element()
 }
 
 fn summary_settings_controls(draft: Signal<Value>) -> impl IntoElement {
@@ -1300,175 +1942,649 @@ fn chat_bubble(message: crate::backend::chat::ChatMessage) -> AnyElement {
         .into_element()
 }
 
-pub fn chat(state: AppState) -> impl IntoElement {
-    let messages = state.chat_messages;
-    let input = state.chat_input;
-    let busy = state.chat_busy;
-    let error = state.chat_error;
-    let send = state.clone();
-    let clear = state;
+pub fn copilot(state: AppState) -> impl IntoElement {
+    let tabs = state.copilot_tab;
+    let content_state = state.clone();
     view()
         .flex_col()
         .gap(px(16.0))
         .child(heading(
-            "Chat",
-            "Ask the configured LLM about local context. Tool calls (notes, vector search, HTTPS MCP tools) are shown as structured cards.",
+            "Copilot",
+            "Ask the configured LLM about local context and write local notes the copilot can read and update.",
         ))
-        .child(panel(
-            view()
-                .flex_col()
-                .gap(px(10.0))
-                .child(section_title("Conversation"))
-                .child(
-                    scroll().max_h(px(460.0)).child(dynamic(move || {
-                        let list = messages.get();
-                        if list.is_empty() {
-                            return empty_state(
-                                "No messages yet",
-                                "Ask about your recent screen memory or notes to start a conversation.",
-                            )
-                            .into_element();
-                        }
-                        view()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .children(list.into_iter().map(chat_bubble))
-                            .into_element()
-                    })),
-                )
-                .child(
-                    text(move || error.get().unwrap_or_default())
-                        .text_size(px(12.0))
-                        .text_color(move || theme().destructive),
-                )
-                .child(field(input, true).min_h(px(84.0)).placeholder("Ask about your screen memory"))
-                .child(
-                    view()
-                        .flex_row()
-                        .gap(px(8.0))
-                        .items_center()
-                        .child(primary_button("Send", move || send.send_chat()))
-                        .child(secondary_button("Clear", move || clear.clear_chat()))
-                        .child(muted(move || {
-                            if busy.get() {
-                                "Waiting for the model…".into()
-                            } else {
-                                String::new()
-                            }
-                        })),
-                ),
-        ))
+        .child(status_banner(state.save_status))
+        .child(tabs_bar(tabs, "Copilot sections", COPILOT_TABS))
+        .child(dynamic(move || match tabs.get() {
+            "notes" => notes_tab(content_state.clone()),
+            _ => chat_tab(content_state.clone()),
+        }))
 }
 
-// ---------------------------------------------------------------------------
-// Notes
-// ---------------------------------------------------------------------------
+fn filtered_sessions(state: &AppState) -> Vec<crate::backend::chat::ChatSession> {
+    let query = state.chat_session_query.get().trim().to_lowercase();
+    let show_archived = state.chat_show_archived.get();
+    let mut sessions: Vec<crate::backend::chat::ChatSession> = state
+        .chat_sessions
+        .get()
+        .into_iter()
+        .filter(|session| show_archived || !session.archived)
+        .filter(|session| {
+            if query.is_empty() {
+                return true;
+            }
+            if session.title.to_lowercase().contains(&query) {
+                return true;
+            }
+            session.messages.iter().any(|message| {
+                message.content.to_lowercase().contains(&query)
+                    || message
+                        .tool_name
+                        .as_deref()
+                        .is_some_and(|name| name.to_lowercase().contains(&query))
+                    || message.tool_calls.as_ref().is_some_and(|calls| {
+                        calls.iter().any(|call| {
+                            call.name.to_lowercase().contains(&query)
+                                || call.arguments.to_lowercase().contains(&query)
+                        })
+                    })
+            })
+        })
+        .collect();
+    sessions.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    sessions
+}
 
-pub fn notes(state: AppState) -> impl IntoElement {
-    let notes = state.notes;
-    let title = state.note_title;
-    let content = state.note_content;
-    let status = state.save_status;
-    let save = state.clone();
-    let new_note = state.clone();
-    let delete = state.clone();
-    let compact = compact_window();
-    view()
+fn chat_session_row(state: &AppState, session: &crate::backend::chat::ChatSession) -> AnyElement {
+    let id = session.id.clone();
+    let active = state.active_session_id.get().as_deref() == Some(id.as_str());
+    let busy = state.chat_busy;
+    let archived = session.archived;
+    let confirming = state.chat_confirm_delete.get().as_deref() == Some(id.as_str());
+    let title = if session.title.trim().is_empty() {
+        "New chat".to_string()
+    } else {
+        session.title.clone()
+    };
+    let updated = if session.updated_at.is_empty() {
+        "—".to_string()
+    } else {
+        local_time(&session.updated_at)
+    };
+    let count = count_label(session.messages.len(), "message", "messages");
+    let select_state = state.clone();
+    let select_id = id.clone();
+    let select_button = button()
+        .on_press(move || select_state.select_chat_session(&select_id))
+        .disabled(move || busy.get())
+        .disabled_style(|style| style.opacity(0.55))
+        .selected(move || active)
+        .selected_style(|style| {
+            style
+                .bg(move || theme().muted)
+                .border_color(move || theme().primary)
+        })
+        .w_full()
         .flex_col()
-        .gap(px(16.0))
-        .child(heading(
-            "Notes",
-            "Notes are stored locally in the HyprRecal data directory and versioned on every save.",
-        ))
-        .child(status_banner(status))
+        .items_start()
+        .gap(px(3.0))
+        .p(px(8.0))
+        .rounded(move || theme().radius)
+        .bg(move || theme().card)
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .hover(|style| style.bg(move || theme().muted.opacity(0.65)))
+        .focus_visible(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(
+            text(title)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        )
         .child(
             view()
-                .gap(px(16.0))
-                .style_with(move |s| {
-                    if compact.get() {
-                        s.flex_col().items_stretch()
-                    } else {
-                        s.flex_row().flex_wrap().items_start()
-                    }
-                })
-                .child(notes_list_panel(notes, state, new_note))
-                .child(notes_editor_panel(title, content, save, delete)),
+                .flex_row()
+                .gap(px(4.0))
+                .flex_wrap()
+                .items_center()
+                .child(chip(updated))
+                .child(chip(count))
+                .when(archived, |row| row.child(tag("Archived", Tone::Warning))),
+        );
+    let archive_state = state.clone();
+    let archive_id = id.clone();
+    let archive_button = secondary_button_enabled(
+        if archived { "Unarchive" } else { "Archive" },
+        move || !busy.get(),
+        move || archive_state.archive_chat_session(&archive_id),
+    );
+    let delete_slot = state.chat_confirm_delete;
+    let delete_id = id;
+    let delete_control = if confirming {
+        let delete_state = state.clone();
+        view()
+            .flex_row()
+            .gap(px(4.0))
+            .flex_wrap()
+            .child(danger_button_enabled(
+                "Confirm delete",
+                move || !busy.get(),
+                move || delete_state.delete_chat_session(&delete_id),
+            ))
+            .child(secondary_button("Cancel", move || delete_slot.set(None)))
+            .into_element()
+    } else {
+        danger_button_enabled(
+            "Delete",
+            move || !busy.get(),
+            move || delete_slot.set(Some(delete_id.clone())),
         )
+        .into_element()
+    };
+    subtle_panel(
+        view().flex_col().gap(px(6.0)).child(select_button).child(
+            view()
+                .flex_row()
+                .gap(px(4.0))
+                .flex_wrap()
+                .child(archive_button)
+                .child(delete_control),
+        ),
+    )
+    .into_element()
 }
 
-fn notes_list_panel(
-    notes: Resource<Vec<crate::backend::notes::Note>, String>,
-    state: AppState,
-    new_note: AppState,
-) -> impl IntoElement {
+fn chat_sessions_panel(state: AppState) -> AnyElement {
+    let busy = state.chat_busy;
+    let new_state = state.clone();
+    let show_signal = state.chat_show_archived;
+    let rows_state = state.clone();
+    let count_state = state.clone();
     panel(
         view()
             .flex_col()
             .gap(px(8.0))
-            .min_w(px(280.0))
-            .max_w(px(360.0))
-            .child(section_title("Notes"))
-            .child(primary_button("New note", move || new_note.new_note()))
-            .child(scroll().max_h(px(420.0)).child(dynamic(move || {
-                let list = notes.get().unwrap_or_default();
-                if list.is_empty() {
+            .w_full()
+            .min_w(px(0.0))
+            .child(section_title("Conversations"))
+            .child(primary_button_enabled(
+                "New chat",
+                move || !busy.get(),
+                move || new_state.new_chat_session(),
+            ))
+            .child(text_field(
+                state.chat_session_query,
+                "Search conversations",
+                "Search message text",
+            ))
+            .child(toggle_row(
+                "Show archived",
+                None,
+                move || show_signal.get(),
+                move |next| show_signal.set(next),
+            ))
+            .child(dynamic(move || {
+                let sessions = filtered_sessions(&count_state);
+                if sessions.is_empty() {
+                    if count_state.chat_sessions.get().is_empty() {
+                        return empty_state(
+                            "No conversations yet",
+                            "Send a message in Chat to save a conversation here.",
+                        )
+                        .into_element();
+                    }
                     return empty_state(
-                        "No notes yet",
-                        "Create a note to keep project context for the copilot to read.",
+                        "No conversations match",
+                        "Clear the search or show archived conversations.",
                     )
                     .into_element();
                 }
+                let total = sessions.len();
+                let list_state = rows_state.clone();
+                let list_count = rows_state.clone();
+                let virtual_list = list(
+                    move || filtered_sessions(&list_count).len(),
+                    move |at| {
+                        let row_state = list_state.clone();
+                        dynamic(move || {
+                            let index = at.index();
+                            let sessions = filtered_sessions(&row_state);
+                            match sessions.get(index) {
+                                Some(session) => view()
+                                    .pb(px(8.0))
+                                    .child(chat_session_row(&row_state, session))
+                                    .into_element(),
+                                None => view().into_element(),
+                            }
+                        })
+                    },
+                )
+                .h(px(300.0))
+                .w_full()
+                .min_w(px(0.0));
                 view()
                     .flex_col()
                     .gap(px(6.0))
-                    .children(list.into_iter().take(100).map(|note| {
-                        let click = state.clone();
-                        let target = note.clone();
-                        let version = format!("v{}", note.version);
-                        let updated = local_time(&note.updated_at);
-                        view()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .p(px(10.0))
-                            .rounded(move || theme().radius)
-                            .bg(move || theme().muted.opacity(0.45))
-                            .border(px(1.0))
-                            .border_color(move || theme().border)
-                            .hover(move |s| s.bg(theme().accent.opacity(0.5)))
-                            .on_press(move || click.edit_note(&target))
-                            .child(
-                                text(note.title)
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .gap(px(5.0))
-                                    .items_center()
-                                    .child(chip(updated))
-                                    .child(chip(version)),
-                            )
-                            .into_element()
+                    .child(muted(move || {
+                        count_label(total, "conversation", "conversations")
                     }))
+                    .child(virtual_list)
                     .into_element()
-            }))),
+            })),
     )
+    .into_element()
 }
 
-fn notes_editor_panel(
-    title: Signal<String>,
-    content: Signal<String>,
-    save: AppState,
-    delete: AppState,
-) -> impl IntoElement {
+fn conversation_panel(state: AppState) -> AnyElement {
+    let messages = state.chat_messages;
+    let input = state.chat_input;
+    let busy = state.chat_busy;
+    let error = state.chat_error;
+    let message_limit = state.chat_message_limit;
+    let send = state.clone();
+    let clear = state.clone();
+    let header_state = state;
     panel(
         view()
             .flex_col()
             .gap(px(10.0))
             .flex_1()
-            .child(section_title("Editor"))
+            .min_w(px(0.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(section_title("Conversation"))
+                    .child(dynamic(move || {
+                        let Some(id) = header_state.active_session_id.get() else {
+                            return view().into_element();
+                        };
+                        let session = header_state
+                            .chat_sessions
+                            .get()
+                            .into_iter()
+                            .find(|session| session.id == id);
+                        match session {
+                            Some(session) => view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_wrap()
+                                .child(chip(truncate(
+                                    if session.title.trim().is_empty() {
+                                        "New chat"
+                                    } else {
+                                        session.title.as_str()
+                                    },
+                                    32,
+                                )))
+                                .when(session.archived, |row| {
+                                    row.child(tag("Archived", Tone::Warning))
+                                })
+                                .into_element(),
+                            None => view().into_element(),
+                        }
+                    })),
+            )
+            .child(
+                scroll()
+                    .max_h(px(460.0))
+                    .min_w(px(0.0))
+                    .child(dynamic(move || {
+                        let list = messages.get();
+                        if list.is_empty() {
+                            return empty_state(
+                            "No messages yet",
+                            "Ask about your recent screen memory or notes to start a conversation.",
+                        )
+                        .into_element();
+                        }
+                        let visible_limit = message_limit.get().max(1);
+                        let start = list.len().saturating_sub(visible_limit);
+                        let shown = list.len() - start;
+                        let total = list.len();
+                        let mut body = view().flex_col().gap(px(8.0));
+                        if start > 0 {
+                            body = body.child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_wrap()
+                                    .child(secondary_button("Load older messages", move || {
+                                        message_limit.update(|limit| *limit += 30);
+                                    }))
+                                    .child(muted(move || {
+                                        format!("Showing last {shown} of {total} messages")
+                                    })),
+                            );
+                        }
+                        body.children(list.into_iter().skip(start).map(chat_bubble))
+                            .into_element()
+                    })),
+            )
+            .child(
+                text(move || error.get().unwrap_or_default())
+                    .text_size(px(12.0))
+                    .text_color(move || theme().destructive),
+            )
+            .child(
+                field(input, true)
+                    .min_h(px(84.0))
+                    .label("Chat message")
+                    .placeholder("Ask about your screen memory"),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .items_center()
+                    .flex_wrap()
+                    .child(primary_button_enabled(
+                        "Send",
+                        move || !busy.get(),
+                        move || send.send_chat(),
+                    ))
+                    .child(secondary_button_enabled(
+                        "Clear",
+                        move || !busy.get(),
+                        move || clear.clear_chat(),
+                    ))
+                    .child(muted(move || {
+                        if busy.get() {
+                            "Waiting for the model…".into()
+                        } else {
+                            String::new()
+                        }
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn chat_tab(state: AppState) -> AnyElement {
+    let two_column = two_column_layout();
+    let sessions = view()
+        .style_with(move |style| {
+            if two_column.get() {
+                style.w(px(300.0)).flex_shrink_0()
+            } else {
+                style.w_full()
+            }
+        })
+        .child(chat_sessions_panel(state.clone()));
+    let conversation = view()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .w_full()
+        .child(conversation_panel(state));
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(12.0))
+        .style_with(move |style| {
+            if two_column.get() {
+                style.flex_row().items_start()
+            } else {
+                style.flex_col().items_stretch()
+            }
+        })
+        .child(sessions)
+        .child(conversation)
+        .into_element()
+}
+
+// ---------------------------------------------------------------------------
+// Notes (Copilot tab)
+// ---------------------------------------------------------------------------
+
+fn filtered_notes(state: &AppState) -> Vec<crate::backend::notes::Note> {
+    let notes = state.notes.get().unwrap_or_default();
+    let query = state.notes_query.get().trim().to_lowercase();
+    let project = state.notes_project_filter.get().trim().to_string();
+    let from = local_day_start_ms(&state.notes_from.get());
+    let show_archived = state.notes_show_archived.get();
+    notes
+        .into_iter()
+        .filter(|note| {
+            if !show_archived && note.archived {
+                return false;
+            }
+            if !project.is_empty() && note.project_id.as_deref() != Some(project.as_str()) {
+                return false;
+            }
+            if !query.is_empty() {
+                let haystack = format!("{} {}", note.title, note.content).to_lowercase();
+                if !haystack.contains(&query) {
+                    return false;
+                }
+            }
+            from.is_none() || matches_date_range(rfc3339_ms(&note.updated_at), from, None)
+        })
+        .collect()
+}
+
+fn note_row(state: &AppState, note: &crate::backend::notes::Note) -> AnyElement {
+    let click_state = state.clone();
+    let target = note.clone();
+    let active = state.selected_note_id.get().as_deref() == Some(note.id.as_str());
+    let updated = local_time(&note.updated_at);
+    let version = format!("v{}", note.version);
+    let project = note
+        .project_id
+        .as_deref()
+        .map(|id| format!("Project {}", truncate(id, 18)));
+    let archived = note.archived;
+    let title = note.title.clone();
+    button()
+        .on_press(move || click_state.edit_note(&target))
+        .selected(move || active)
+        .selected_style(|style| {
+            style
+                .bg(move || theme().muted)
+                .border_color(move || theme().primary)
+        })
+        .w_full()
+        .flex_col()
+        .items_start()
+        .gap(px(3.0))
+        .p(px(9.0))
+        .rounded(move || theme().radius)
+        .bg(move || theme().card)
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .hover(|style| style.bg(move || theme().muted.opacity(0.55)))
+        .focus_visible(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(
+            text(title)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap(px(5.0))
+                .flex_wrap()
+                .items_center()
+                .child(chip(updated))
+                .child(chip(version))
+                .when(project.is_some(), |row| {
+                    row.child(chip(project.unwrap_or_default()))
+                })
+                .when(archived, |row| row.child(tag("Archived", Tone::Warning))),
+        )
+        .into_element()
+}
+
+fn notes_list_panel(state: AppState) -> AnyElement {
+    let new_state = state.clone();
+    let show_signal = state.notes_show_archived;
+    let rows_state = state.clone();
+    let count_state = state.clone();
+    panel(
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .min_w(px(0.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(section_title("Notes"))
+                    .child(primary_button("New note", move || new_state.new_note())),
+            )
+            .child(text_field(
+                state.notes_query,
+                "Search notes",
+                "Search title or content",
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(view().flex_1().min_w(px(120.0)).child(text_field(
+                        state.notes_project_filter,
+                        "Filter notes by project id",
+                        "Project id",
+                    )))
+                    .child(view().flex_1().min_w(px(140.0)).child(text_field(
+                        state.notes_from,
+                        "Updated after date",
+                        "YYYY-MM-DD",
+                    ))),
+            )
+            .child(toggle_row(
+                "Show archived notes",
+                None,
+                move || show_signal.get(),
+                move |next| show_signal.set(next),
+            ))
+            .child(dynamic(move || {
+                let items = filtered_notes(&count_state);
+                let total = items.len();
+                if total == 0 {
+                    let any_notes = count_state
+                        .notes
+                        .get()
+                        .is_some_and(|notes| !notes.is_empty());
+                    return empty_state(
+                        if any_notes {
+                            "No notes match"
+                        } else {
+                            "No notes yet"
+                        },
+                        if any_notes {
+                            "Adjust the search, project filter, date or archived toggle."
+                        } else {
+                            "Create a note to keep project context for the copilot to read."
+                        },
+                    )
+                    .into_element();
+                }
+                let limit = count_state.notes_limit.get();
+                let shown = total.min(limit);
+                let list_state = rows_state.clone();
+                let list_count = rows_state.clone();
+                let virtual_list = list(
+                    move || {
+                        filtered_notes(&list_count)
+                            .len()
+                            .min(list_count.notes_limit.get())
+                    },
+                    move |at| {
+                        let row_state = list_state.clone();
+                        dynamic(move || {
+                            let index = at.index();
+                            let items = filtered_notes(&row_state);
+                            match items.get(index) {
+                                Some(note) => view()
+                                    .pb(px(6.0))
+                                    .child(note_row(&row_state, note))
+                                    .into_element(),
+                                None => view().into_element(),
+                            }
+                        })
+                    },
+                )
+                .h(px(380.0))
+                .w_full()
+                .min_w(px(0.0));
+                let load_state = rows_state.clone();
+                let mut body = view()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(muted(move || {
+                        format!(
+                            "Showing {shown} of {total} note{}",
+                            if total == 1 { "" } else { "s" }
+                        )
+                    }))
+                    .child(virtual_list);
+                if total > shown {
+                    body = body.child(secondary_button("Load more notes", move || {
+                        load_state.notes_limit.update(|limit| *limit += 50);
+                    }));
+                }
+                body.into_element()
+            })),
+    )
+    .into_element()
+}
+
+fn notes_editor_panel(state: AppState) -> AnyElement {
+    let title = state.note_title;
+    let content = state.note_content;
+    let selected = state.selected_note_id;
+    let notes = state.notes;
+    let confirm = state.note_confirm_delete;
+    let save = state.clone();
+    let archive = state.clone();
+    let delete = state.clone();
+    let cancel = state;
+    panel(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .flex_1()
+            .min_w(px(0.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(section_title("Editor"))
+                    .child(dynamic(move || {
+                        let archived = selected
+                            .get()
+                            .and_then(|id| {
+                                notes.get().and_then(|list| {
+                                    list.into_iter()
+                                        .find(|note| note.id == id)
+                                        .map(|note| note.archived)
+                                })
+                            })
+                            .unwrap_or(false);
+                        if archived {
+                            tag("Archived", Tone::Warning).into_element()
+                        } else {
+                            view().into_element()
+                        }
+                    })),
+            )
             .child(form_field(
                 "Title",
                 None,
@@ -1476,17 +2592,96 @@ fn notes_editor_panel(
             ))
             .child(form_field(
                 "Content",
-                Some("Notes are local and versioned; the copilot's read_note tool reads them."),
+                Some("Notes are local and versioned; the copilot's read_note tool reads active notes."),
                 field(content, true).min_h(px(260.0)),
             ))
             .child(
                 view()
                     .flex_row()
                     .gap(px(8.0))
+                    .flex_wrap()
+                    .items_center()
                     .child(primary_button("Save note", move || save.save_note()))
-                    .child(danger_button("Delete", move || delete.delete_note())),
+                    .child(dynamic(move || {
+                        let selected_id = selected.get();
+                        let note = selected_id.and_then(|id| {
+                            notes.get().and_then(|list| {
+                                list.into_iter().find(|note| note.id == id)
+                            })
+                        });
+                        match note {
+                            Some(note) if note.archived => {
+                                let archive = archive.clone();
+                                secondary_button("Unarchive", move || {
+                                    archive.set_note_archived(false)
+                                })
+                                .into_element()
+                            }
+                            Some(_) => {
+                                let archive = archive.clone();
+                                secondary_button("Archive", move || {
+                                    archive.set_note_archived(true)
+                                })
+                                .into_element()
+                            }
+                            None => view().into_element(),
+                        }
+                    }))
+                    .child(danger_button_dyn(
+                        move || {
+                            if confirm.get() {
+                                "Confirm delete note".into()
+                            } else {
+                                "Delete note".into()
+                            }
+                        },
+                        move || delete.delete_note(),
+                    ))
+                    .child(dynamic(move || {
+                        if confirm.get() {
+                            let cancel = cancel.clone();
+                            secondary_button("Cancel", move || cancel.cancel_delete_note())
+                                .into_element()
+                        } else {
+                            view().into_element()
+                        }
+                    })),
             ),
     )
+    .into_element()
+}
+
+fn notes_tab(state: AppState) -> AnyElement {
+    let two_column = two_column_layout();
+    let list = view()
+        .style_with(move |style| {
+            if two_column.get() {
+                style.w(px(320.0)).flex_shrink_0()
+            } else {
+                style.w_full()
+            }
+        })
+        .child(notes_list_panel(state.clone()));
+    let editor = view()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .w_full()
+        .child(notes_editor_panel(state));
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(12.0))
+        .style_with(move |style| {
+            if two_column.get() {
+                style.flex_row().items_start()
+            } else {
+                style.flex_col().items_stretch()
+            }
+        })
+        .child(list)
+        .child(editor)
+        .into_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -1542,32 +2737,6 @@ fn status_chips(draft: Signal<Value>) -> AnyElement {
                 },
             )
         }))
-        .into_element()
-}
-
-fn settings_sections(draft: Signal<Value>, state: AppState) -> AnyElement {
-    view()
-        .flex_col()
-        .gap(px(12.0))
-        .child(subtle_panel(status_chips(draft)))
-        .child(capture_section(draft))
-        .child(privacy_section(draft))
-        .child(diff_section(draft))
-        .child(runtime_section(state.clone()))
-        .child(ocr_section(draft, state.clone()))
-        .child(embeddings_section(draft, state))
-        .child(vector_section(draft))
-        .child(database_section(draft))
-        .child(llm_section(draft))
-        .child(project_tracking_section(draft))
-        .child(summaries_section(draft))
-        .child(descriptions_section(draft))
-        .child(chat_config_section(draft))
-        .child(mcp_section(draft))
-        .child(web_search_section(draft))
-        .child(memory_section(draft))
-        .child(gui_section(draft))
-        .child(daemon_section(draft))
         .into_element()
 }
 
@@ -1647,93 +2816,6 @@ fn capture_section(draft: Signal<Value>) -> AnyElement {
     ).into_element()
 }
 
-fn privacy_section(draft: Signal<Value>) -> AnyElement {
-    panel(
-        view()
-            .flex_col()
-            .gap(px(8.0))
-            .child(section_title("Privacy & retention"))
-            .child(draft_segmented(
-                draft,
-                &["privacy", "retention_mode"],
-                "Retention mode",
-                Some("What is kept locally for each capture."),
-                RETENTION_OPTIONS,
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .gap(px(10.0))
-                    .flex_wrap()
-                    .child(draft_number_field(
-                        draft,
-                        &["privacy", "retention_days"],
-                        "Retention days",
-                        Some("Retention window for stored events and originals."),
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["privacy", "crop_ttl_hours"],
-                        "Crop TTL (hours)",
-                        Some("Deleted after this many hours (default 3)."),
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["privacy", "max_cropped_regions"],
-                        "Max cropped regions",
-                        Some("Upper bound per frame."),
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["privacy", "max_cropped_bytes"],
-                        "Max cropped bytes",
-                        Some("Upper bound per frame payload."),
-                        true,
-                    )),
-            )
-            .child(draft_toggle(
-                draft,
-                &["privacy", "require_focus"],
-                "Require focus",
-                Some("Fail closed when the focused window cannot be determined."),
-            ))
-            .child(draft_toggle(
-                draft,
-                &["privacy", "use_builtin_skip_rules"],
-                "Use built-in skip rules",
-                Some("Skip video players, games, password managers and private windows."),
-            ))
-            .child(draft_toggle(
-                draft,
-                &["privacy", "skip_fullscreen"],
-                "Skip fullscreen windows",
-                Some("Do not capture fullscreen apps."),
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .gap(px(10.0))
-                    .flex_wrap()
-                    .child(draft_list_field(
-                        draft,
-                        &["privacy", "skip_title_patterns"],
-                        "Skip title patterns",
-                        Some("Comma-separated regexes."),
-                    ))
-                    .child(draft_list_field(
-                        draft,
-                        &["privacy", "skip_class_patterns"],
-                        "Skip class patterns",
-                        Some("Comma-separated regexes."),
-                    )),
-            ),
-    )
-    .into_element()
-}
-
 /// Format bytes as a short human string (B / MB / GB).
 fn format_bytes_short(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -1773,8 +2855,8 @@ fn model_state_label(state: &str) -> &'static str {
 /// The shared ONNX Runtime section. OCR and embedding models live in their
 /// own provider sections.
 fn runtime_section(state: AppState) -> AnyElement {
-    let refresh = state.clone();
     let status = state.save_status;
+    let selected = signal(None::<String>);
     panel(
         view()
             .flex_col()
@@ -1787,79 +2869,153 @@ fn runtime_section(state: AppState) -> AnyElement {
                     .flex_wrap()
                     .gap(px(8.0))
                     .child(section_title("Local runtime"))
-                    .child(secondary_button("Refresh", move || refresh.refresh())),
+                    .child(
+                        view().w(px(260.0)).min_w(px(0.0)).child(model_select(
+                            state.clone(),
+                            "runtime",
+                            "Local runtime model",
+                            move || selected.get(),
+                            move |id| selected.set(Some(id)),
+                        )),
+                    ),
             )
             .child(status_banner(status))
             .child(caption(
                 "ONNX Runtime runs every local OCR and embedding model. Storage is measured from disk. RAM and CPU notes are estimates.",
             ))
-            .child(model_cards_by_kind(&state, "runtime")),
+            .child(selected_model_card(state, "runtime", move || selected.get())),
     )
     .into_element()
 }
 
-/// Local-model cards embedded in a provider section. Shows the catalog
-/// entries for that provider's model kind when the provider is local.
+/// Local-model card embedded in a provider section. A dropdown picks the
+/// model, so one card renders instead of every catalog entry of the kind.
 fn local_models_subsection(
     state: AppState,
     draft: Signal<Value>,
-    provider_path: &'static [&'static str],
     kind: &'static str,
     title: &'static str,
     caption_text: &'static str,
 ) -> AnyElement {
-    dynamic(move || {
-        if json_str(&draft.get(), provider_path) != "local" {
-            return view().into_element();
-        }
-        let refresh = state.clone();
-        let state_for_cards = state.clone();
-        subtle_panel(
-            view()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(section_title(title))
-                        .child(secondary_button("Refresh models", move || {
-                            refresh.refresh()
-                        })),
-                )
-                .child(caption(caption_text))
-                .child(model_cards_by_kind(&state_for_cards, kind)),
-        )
-        .into_element()
-    })
-}
-
-/// One card per catalog entry of `kind`, read live from the snapshot.
-fn model_cards_by_kind(state: &AppState, kind: &'static str) -> AnyElement {
-    let card_state = state.clone();
-    dynamic(move || {
-        let models = card_state
-            .snapshot
-            .get()
-            .flatten()
-            .map(|snapshot| snapshot.models)
-            .unwrap_or_default();
-        let matching: Vec<_> = models.into_iter().filter(|m| m.kind == kind).collect();
-        if matching.is_empty() {
-            return empty_state(
-                "No model status",
-                "Start the daemon or refresh to load model status.",
-            )
-            .into_element();
-        }
+    let picker_label = if kind == "ocr" {
+        "OCR model"
+    } else {
+        "Embedding model"
+    };
+    let model_path: &'static [&'static str] = if kind == "ocr" {
+        &["ocr", "model_id"]
+    } else {
+        &["embeddings", "model_id"]
+    };
+    let default_id = if kind == "ocr" {
+        crate::daemon::models::DEFAULT_OCR_MODEL
+    } else {
+        crate::daemon::models::DEFAULT_EMBEDDING_MODEL
+    };
+    let selected = move || {
+        let id = json_str(&draft.get(), model_path);
+        Some(if id.is_empty() {
+            default_id.to_string()
+        } else {
+            id
+        })
+    };
+    let selected_for_card = selected;
+    subtle_panel(
         view()
             .flex_col()
             .gap(px(8.0))
-            .children(matching.iter().map(|model| model_card(&card_state, model)))
-            .into_element()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(section_title(title))
+                    .child(view().w(px(260.0)).min_w(px(0.0)).child(model_select(
+                        state.clone(),
+                        kind,
+                        picker_label,
+                        selected,
+                        move |id| json_set(draft, model_path, Value::String(id)),
+                    ))),
+            )
+            .child(caption(caption_text))
+            .child(selected_model_card(state, kind, selected_for_card)),
+    )
+    .into_element()
+}
+
+/// Catalog models of `kind` from the current snapshot.
+fn catalog_models(state: &AppState, kind: &'static str) -> Vec<UiModelStatus> {
+    state
+        .snapshot
+        .get()
+        .flatten()
+        .map(|snapshot| snapshot.models)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|model| model.kind == kind)
+        .collect()
+}
+
+/// A model dropdown bound to a selected model id.
+fn model_select(
+    state: AppState,
+    kind: &'static str,
+    label: &'static str,
+    selected: impl Fn() -> Option<String> + Clone + 'static,
+    on_select: impl Fn(String) + 'static,
+) -> AnyElement {
+    let items_state = state.clone();
+    let display_state = state;
+    let display_selected = selected.clone();
+    select_control(
+        label,
+        move || {
+            catalog_models(&items_state, kind)
+                .into_iter()
+                .map(|model| SelectItem::new(model.id, model.name))
+                .collect()
+        },
+        selected,
+        move || {
+            let selected_id = display_selected();
+            let models = catalog_models(&display_state, kind);
+            let chosen = selected_id
+                .as_deref()
+                .and_then(|id| models.iter().find(|model| model.id == id))
+                .or_else(|| models.first());
+            chosen.map(|model| model.name.clone()).unwrap_or_default()
+        },
+        on_select,
+    )
+    .into_element()
+}
+
+/// One card for the selected model of `kind`.
+fn selected_model_card(
+    state: AppState,
+    kind: &'static str,
+    selected: impl Fn() -> Option<String> + 'static,
+) -> AnyElement {
+    let card_state = state;
+    dynamic(move || {
+        let models = catalog_models(&card_state, kind);
+        let selected_id = selected();
+        let chosen = selected_id
+            .as_deref()
+            .and_then(|id| models.iter().find(|model| model.id == id))
+            .or_else(|| models.first());
+        let Some(model) = chosen else {
+            return empty_state(
+                "No model status",
+                "Start the daemon or refresh the snapshot to load model status.",
+            )
+            .into_element();
+        };
+        model_card(&card_state, model)
     })
 }
 
@@ -2035,15 +3191,112 @@ fn model_card(state: &AppState, model: &UiModelStatus) -> AnyElement {
 }
 
 fn ocr_section(draft: Signal<Value>, state: AppState) -> AnyElement {
-    let provider = draft_segmented(
+    let provider = provider_select(
+        state.clone(),
         draft,
+        "ocr",
+        Category::Ocr,
         &["ocr", "provider"],
         "OCR provider",
-        Some(
-            "The local provider runs an on-device PP-OCR model. The HTTP provider sends cropped diffs to a remote endpoint.",
-        ),
-        PROVIDER_OPTIONS,
+        "Local runs an app-managed PP-OCR model on this device. Built-in providers call their own API; Custom URL uses the configured URL.",
     );
+    let state_for_local = state.clone();
+    let local = provider_fields(draft, &["ocr", "provider"], "local", move || {
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(local_models_subsection(
+                state_for_local.clone(),
+                draft,
+                "ocr",
+                "Local OCR model",
+                "Runs on this device. Storage is measured from disk. RAM, CPU, GPU and quality notes are estimates.",
+            ))
+            .child(optional_fields(
+                "ocr-local-extra",
+                draft_number_field(
+                    draft,
+                    &["ocr", "threads"],
+                    "Local threads",
+                    Some("Intra-op threads for the local ONNX session."),
+                    true,
+                ),
+            ))
+            .into_element()
+    });
+    let remote_state = state;
+    let remote = provider_not_local(draft, &["ocr", "provider"], move || {
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(custom_provider_fields(
+                draft,
+                &["ocr", "provider"],
+                move || {
+                    draft_field(
+                        draft,
+                        &["ocr", "endpoint"],
+                        "OCR endpoint",
+                        Some("Only cropped diff images are sent."),
+                        false,
+                    )
+                    .into_element()
+                },
+            ))
+            .child(field_row(
+                view().child(draft_field(
+                    draft,
+                    &["ocr", "api_key_env"],
+                    "OCR API key env var",
+                    Some("Name of the env var holding the key."),
+                    false,
+                )),
+            ))
+            .child(remote_model_picker(
+                remote_state.clone(),
+                draft,
+                "ocr",
+                Category::Ocr,
+                &["ocr", "model"],
+                &["ocr", "provider"],
+                "OCR model",
+            ))
+            .child(optional_fields(
+                "ocr-http-extra",
+                field_row(
+                    view()
+                        .child(draft_field(
+                            draft,
+                            &["ocr", "model"],
+                            "Model name override",
+                            Some("Optional manual model id; the dropdown lists fetched and suggested models."),
+                            false,
+                        ))
+                        .child(draft_field(
+                            draft,
+                            &["ocr", "language"],
+                            "Language",
+                            Some("e.g. eng"),
+                            false,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["ocr", "timeout_ms"],
+                            "Timeout (ms)",
+                            None,
+                            true,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["ocr", "max_retries"],
+                            "Max retries",
+                            None,
+                            true,
+                        )),
+                ),
+            ))
+            .into_element()
+    });
     panel(
         view()
             .flex_col()
@@ -2056,90 +3309,120 @@ fn ocr_section(draft: Signal<Value>, state: AppState) -> AnyElement {
                 Some("Run OCR on cropped changed regions."),
             ))
             .child(provider)
-            .child(draft_field(
-                draft,
-                &["ocr", "model_id"],
-                "Local OCR model id",
-                Some("Catalog id of the local OCR model. Default: ppocr-en-mobile."),
-                false,
-            ))
-            .child(local_models_subsection(
-                state,
-                draft,
-                &["ocr", "provider"],
-                "ocr",
-                "Local OCR model",
-                "Runs on this device. Storage is measured from disk. RAM, CPU, GPU and quality notes are estimates.",
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .gap(px(10.0))
-                    .flex_wrap()
-                    .child(draft_field(
-                        draft,
-                        &["ocr", "endpoint"],
-                        "OCR endpoint (http provider)",
-                        Some("Only cropped diff images are sent."),
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["ocr", "api_key_env"],
-                        "API key environment variable",
-                        Some("Name of the env var holding the key."),
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["ocr", "model"],
-                        "HTTP model name",
-                        None,
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["ocr", "language"],
-                        "Language",
-                        Some("e.g. eng"),
-                        false,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["ocr", "threads"],
-                        "Local threads",
-                        Some("Intra-op threads for the local ONNX session."),
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["ocr", "timeout_ms"],
-                        "Timeout (ms)",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["ocr", "max_retries"],
-                        "Max retries",
-                        None,
-                        true,
-                    )),
-            ),
+            .child(local)
+            .child(remote),
     )
     .into_element()
 }
 
 fn embeddings_section(draft: Signal<Value>, state: AppState) -> AnyElement {
-    let provider = draft_segmented(
+    let provider = provider_select(
+        state.clone(),
         draft,
+        "embeddings",
+        Category::Embeddings,
         &["embeddings", "provider"],
         "Embedding provider",
-        Some(
-            "The local provider runs an on-device model. The HTTP provider sends text to a remote endpoint.",
-        ),
-        PROVIDER_OPTIONS,
+        "Local runs an app-managed model on this device. Built-in providers call their own API; Custom URL uses the configured URL.",
     );
+    let state_for_local = state.clone();
+    let local = provider_fields(draft, &["embeddings", "provider"], "local", move || {
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(local_models_subsection(
+                state_for_local.clone(),
+                draft,
+                "embeddings",
+                "Local embedding models",
+                "Run on this device. Storage is measured from disk. RAM, CPU, GPU and quality notes are estimates.",
+            ))
+            .child(embedding_model_notice(state_for_local.clone(), draft))
+            .child(optional_fields(
+                "embeddings-local-extra",
+                draft_number_field(
+                    draft,
+                    &["embeddings", "threads"],
+                    "Local threads",
+                    Some("Intra-op threads for the local ONNX session."),
+                    true,
+                ),
+            ))
+            .into_element()
+    });
+    let remote_state = state;
+    let remote = provider_not_local(draft, &["embeddings", "provider"], move || {
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(custom_provider_fields(
+                draft,
+                &["embeddings", "provider"],
+                move || {
+                    draft_field(
+                        draft,
+                        &["embeddings", "endpoint"],
+                        "Embedding endpoint",
+                        None,
+                        false,
+                    )
+                    .into_element()
+                },
+            ))
+            .child(field_row(
+                view().child(draft_field(
+                    draft,
+                    &["embeddings", "api_key_env"],
+                    "Embedding API key env var",
+                    Some("Name of the env var holding the key."),
+                    false,
+                )),
+            ))
+            .child(remote_model_picker(
+                remote_state.clone(),
+                draft,
+                "embeddings",
+                Category::Embeddings,
+                &["embeddings", "model"],
+                &["embeddings", "provider"],
+                "Embedding model",
+            ))
+            .child(optional_fields(
+                "embeddings-http-extra",
+                field_row(
+                    view()
+                        .child(draft_field(
+                            draft,
+                            &["embeddings", "model"],
+                            "Model name override",
+                            Some("Optional manual model id; the dropdown lists fetched and suggested models."),
+                            false,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["embeddings", "dimensions"],
+                            "Dimensions",
+                            Some("0 uses the provider default."),
+                            true,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["embeddings", "timeout_ms"],
+                            "Timeout (ms)",
+                            None,
+                            true,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["embeddings", "max_retries"],
+                            "Max retries",
+                            None,
+                            true,
+                        )),
+                ),
+            ))
+            .into_element()
+    });
     panel(
         view()
             .flex_col()
@@ -2152,84 +3435,386 @@ fn embeddings_section(draft: Signal<Value>, state: AppState) -> AnyElement {
                 Some("Embed OCR text plus structured context."),
             ))
             .child(provider)
-            .child(draft_field(
-                draft,
-                &["embeddings", "model_id"],
-                "Local embedding model id",
-                Some("Catalog id of the local embedding model. Default: bge-small-en-v1.5."),
-                false,
-            ))
-            .child(local_models_subsection(
-                state.clone(),
-                draft,
-                &["embeddings", "provider"],
-                "embeddings",
-                "Local embedding models",
-                "Run on this device. Storage is measured from disk. RAM, CPU, GPU and quality notes are estimates.",
-            ))
-            .child(embedding_model_notice(state, draft))
-            .child(
-                view()
-                    .flex_row()
-                    .gap(px(10.0))
-                    .flex_wrap()
-                    .child(draft_field(
-                        draft,
-                        &["embeddings", "endpoint"],
-                        "Embedding endpoint (http provider)",
-                        None,
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["embeddings", "api_key_env"],
-                        "API key environment variable",
-                        None,
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["embeddings", "model"],
-                        "HTTP model name",
-                        None,
-                        false,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["embeddings", "dimensions"],
-                        "HTTP dimensions",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["embeddings", "threads"],
-                        "Local threads",
-                        Some("Intra-op threads for the local ONNX session."),
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["embeddings", "timeout_ms"],
-                        "Timeout (ms)",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["embeddings", "max_retries"],
-                        "Max retries",
-                        None,
-                        true,
-                    )),
-            ),
+            .child(local)
+            .child(remote),
     )
     .into_element()
 }
 
-/// Provider options shared by the OCR and embedding sections.
-const PROVIDER_OPTIONS: &[(&str, &str)] =
-    &[("local", "Local (on-device)"), ("http", "HTTP endpoint")];
+/// Renders `body` only while the provider at `path` equals `want`.
+fn provider_fields(
+    draft: Signal<Value>,
+    path: &'static [&'static str],
+    want: &'static str,
+    body: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
+    // Depend on the provider value only, so typing in a field does not rebuild
+    // the control and drop focus.
+    let active = computed(move || {
+        let raw = json_str(&draft.get(), path);
+        let provider = if raw.trim().is_empty() {
+            "local".to_string()
+        } else {
+            provider_catalog::normalized_provider(&raw).to_string()
+        };
+        provider == want
+    });
+    dynamic(move || {
+        if !active.get() {
+            return view().into_element();
+        }
+        body()
+    })
+}
+
+/// Renders `body` for every remote (non-local) provider.
+fn provider_not_local(
+    draft: Signal<Value>,
+    path: &'static [&'static str],
+    body: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
+    let active = computed(move || {
+        let raw = json_str(&draft.get(), path);
+        let provider = if raw.trim().is_empty() {
+            "local".to_string()
+        } else {
+            provider_catalog::normalized_provider(&raw).to_string()
+        };
+        provider != "local"
+    });
+    dynamic(move || {
+        if !active.get() {
+            return view().into_element();
+        }
+        body()
+    })
+}
+
+/// Renders `body` only for the custom URL provider.
+fn custom_provider_fields(
+    draft: Signal<Value>,
+    path: &'static [&'static str],
+    body: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
+    let active = computed(move || provider_catalog::is_custom(&json_str(&draft.get(), path)));
+    dynamic(move || {
+        if !active.get() {
+            return view().into_element();
+        }
+        body()
+    })
+}
+
+/// Render one provider/models.dev catalog status row above the runtime panels.
+fn provider_catalog_section(state: AppState) -> AnyElement {
+    let status_state = state.clone();
+    let refresh_state = state;
+    subtle_panel(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .flex_wrap()
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(section_title("Provider catalog"))
+                    .child(dynamic(move || {
+                        let status = status_state.provider_catalog_status.get();
+                        if status.loading {
+                            return muted(|| "Refreshing provider metadata from models.dev…".to_string())
+                                .into_element();
+                        }
+                        if let Some(error) = status.error {
+                            return muted(move || {
+                                format!(
+                                    "models.dev refresh failed: {error}. Using cached or bundled metadata."
+                                )
+                            })
+                            .into_element();
+                        }
+                        muted(|| {
+                            "Provider and model metadata comes from models.dev. Cached refreshes are used before the bundled offline snapshot."
+                                .to_string()
+                        })
+                        .into_element()
+                    })),
+            )
+            .child(secondary_button("Refresh catalog", move || {
+                refresh_state.refresh_provider_catalog()
+            })),
+    )
+    .into_element()
+}
+
+/// Resolve the provider id shown in Settings with its section default.
+fn resolved_provider(category: Category, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if category == Category::Llm {
+            provider_catalog::CUSTOM_PROVIDER
+        } else {
+            "local"
+        }
+        .to_string();
+    }
+    provider_catalog::normalized_provider(trimmed).to_string()
+}
+
+/// Provider dropdown shared by OCR, embeddings, and LLM. The catalog options
+/// come from models.dev metadata; selecting a provider applies its default
+/// API-key env var, model, and embedding dimensions.
+fn provider_select(
+    state: AppState,
+    draft: Signal<Value>,
+    section: &'static str,
+    category: Category,
+    path: &'static [&'static str],
+    label: &'static str,
+    hint: &'static str,
+) -> impl IntoElement {
+    let items_state = state.clone();
+    let display_state = state.clone();
+    let change_state = state.clone();
+    let current = move || resolved_provider(category, &json_str(&draft.get(), path));
+    let current_display = current;
+    let control = select_control(
+        label,
+        move || {
+            items_state
+                .provider_catalog
+                .get()
+                .options(category)
+                .iter()
+                .map(|option| SelectItem::new(option.id.clone(), option.label.clone()))
+                .collect()
+        },
+        move || Some(current()),
+        move || {
+            let selected = current_display();
+            display_state
+                .provider_catalog
+                .get()
+                .options(category)
+                .iter()
+                .find(|option| option.id == selected)
+                .map(|option| option.label.clone())
+                .unwrap_or(selected)
+        },
+        move |next| {
+            let provider = provider_catalog::normalized_provider(&next).to_string();
+            json_set(draft, path, Value::String(provider.clone()));
+            change_state.apply_provider_defaults(section, category, &provider);
+        },
+    );
+    // Load cached or bundled models.dev models once per provider when the
+    // section appears or the provider changes. Fetch models refreshes the
+    // provider shard from models.dev on demand.
+    let effect_state = state;
+    let effect_current = current;
+    effect(move || {
+        let provider = effect_current();
+        if provider == "local" || provider_catalog::is_custom(&provider) {
+            return;
+        }
+        let key = format!("{section}:{provider}");
+        if !effect_state.provider_models.get().contains_key(&key) {
+            effect_state.ensure_provider_models(section);
+        }
+    });
+    form_field(label, Some(hint), control)
+}
+
+/// Remote model dropdown backed by models.dev metadata, with a Fetch models
+/// button, selected-model details, and load/refresh status.
+fn remote_model_picker(
+    state: AppState,
+    draft: Signal<Value>,
+    section: &'static str,
+    category: Category,
+    model_path: &'static [&'static str],
+    provider_path: &'static [&'static str],
+    label: &'static str,
+) -> impl IntoElement {
+    let items_state = state.clone();
+    let display_state = state.clone();
+    let status_state = state.clone();
+    let meta_state = state.clone();
+    let change_state = state.clone();
+    let visible_state = state;
+    let items = move || {
+        let value = draft.get();
+        let provider = resolved_provider(category, &json_str(&value, provider_path));
+        let current = json_str(&value, model_path);
+        let models = items_state
+            .provider_models
+            .get()
+            .get(&format!("{section}:{provider}"))
+            .filter(|entry| entry.provider == provider)
+            .map(|entry| entry.models.clone())
+            .unwrap_or_default();
+        backend_providers::merge_models(models, &current)
+            .into_iter()
+            .map(|model| SelectItem::new(model.id, model.label))
+            .collect()
+    };
+    let value = move || {
+        let current = json_str(&draft.get(), model_path);
+        (!current.trim().is_empty()).then_some(current)
+    };
+    let display = move || {
+        let value = draft.get();
+        let provider = resolved_provider(category, &json_str(&value, provider_path));
+        let current = json_str(&value, model_path);
+        if current.trim().is_empty() {
+            return "Choose model".to_string();
+        }
+        let models = display_state
+            .provider_models
+            .get()
+            .get(&format!("{section}:{provider}"))
+            .filter(|entry| entry.provider == provider)
+            .map(|entry| entry.models.clone())
+            .unwrap_or_default();
+        backend_providers::merge_models(models, &current)
+            .into_iter()
+            .find(|model| model.id == current)
+            .map(|model| model.label)
+            .unwrap_or(current)
+    };
+    let control = select_control(label, items, value, display, move |next| {
+        json_set(draft, model_path, Value::String(next.clone()));
+        if category == Category::Embeddings {
+            let value = draft.get();
+            let provider = resolved_provider(category, &json_str(&value, provider_path));
+            let map = change_state.provider_models.get();
+            let output = map
+                .get(&format!("{section}:{provider}"))
+                .filter(|entry| entry.provider == provider)
+                .and_then(|entry| entry.models.iter().find(|model| model.id == next))
+                .and_then(|model| model.output);
+            if let Some(output) = output {
+                json_set(
+                    draft,
+                    &["embeddings", "dimensions"],
+                    Value::Number(output.into()),
+                );
+            }
+        }
+    });
+    let metadata = dynamic(move || {
+        let value = draft.get();
+        let provider = resolved_provider(category, &json_str(&value, provider_path));
+        let current = json_str(&value, model_path);
+        if current.trim().is_empty() {
+            return view().into_element();
+        }
+        let models = meta_state
+            .provider_models
+            .get()
+            .get(&format!("{section}:{provider}"))
+            .filter(|entry| entry.provider == provider)
+            .map(|entry| entry.models.clone())
+            .unwrap_or_default();
+        let Some(model) = backend_providers::merge_models(models, &current)
+            .into_iter()
+            .find(|model| model.id == current)
+        else {
+            return view().into_element();
+        };
+        let mut parts = vec![model.id.clone()];
+        if let Some(context) = model.context {
+            parts.push(format!("{context} context"));
+        }
+        if let Some(output) = model.output {
+            if category == Category::Embeddings {
+                parts.push(format!("{output} dimensions"));
+            } else {
+                parts.push(format!("{output} max output"));
+            }
+        }
+        if model.vision {
+            parts.push("vision".into());
+        }
+        if model.tools {
+            parts.push("tools".into());
+        }
+        if let Some(status) = model.status {
+            parts.push(status);
+        }
+        let summary = parts.join(" · ");
+        muted(move || summary.clone()).into_element()
+    });
+    let status = dynamic(move || {
+        let value = status_state.config_draft.get();
+        let provider = resolved_provider(category, &json_str(&value, provider_path));
+        let map = status_state.provider_models.get();
+        let Some(entry) = map
+            .get(&format!("{section}:{provider}"))
+            .filter(|entry| entry.provider == provider)
+        else {
+            return view().into_element();
+        };
+        if entry.loading {
+            return muted(|| "Loading models…".to_string()).into_element();
+        }
+        if let Some(error) = entry.error.clone() {
+            return muted(move || format!("Model list error: {error}")).into_element();
+        }
+        let count = entry.models.len();
+        if count > 0 {
+            return muted(move || format!("{count} models from models.dev")).into_element();
+        }
+        view().into_element()
+    });
+    let fetch_button = dynamic(move || {
+        let value = draft.get();
+        let provider = resolved_provider(category, &json_str(&value, provider_path));
+        if provider == "local" || provider_catalog::is_custom(&provider) {
+            return view().into_element();
+        }
+        let fetch_state = visible_state.clone();
+        secondary_button("Fetch models", move || {
+            fetch_state.fetch_provider_models(section)
+        })
+        .into_element()
+    });
+    view()
+        .flex_col()
+        .gap(px(4.0))
+        .child(form_field(
+            label,
+            None,
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(view().flex_1().min_w(px(180.0)).child(control))
+                .child(fetch_button),
+        ))
+        .child(metadata)
+        .child(status)
+}
+
+/// Wrapping row for form fields.
+fn field_row(children: impl IntoElement) -> impl IntoElement {
+    view().flex_row().gap(px(10.0)).flex_wrap().child(children)
+}
+
+/// Optional provider fields, collapsed by default so setup stays short.
+fn optional_fields(id: &'static str, body: impl IntoElement + 'static) -> impl IntoElement {
+    let open = signal(Vec::<SharedString>::new());
+    disclosure(
+        id,
+        "Additional fields",
+        open,
+        view().flex_col().gap(px(8.0)).pt(px(8.0)).child(body),
+    )
+}
 
 /// Which model id each provider section uses, so its notice names the exact
 /// model the section will run.
@@ -2358,166 +3943,92 @@ fn database_section(draft: Signal<Value>) -> AnyElement {
     ).into_element()
 }
 
-fn llm_section(draft: Signal<Value>) -> AnyElement {
+fn llm_section(draft: Signal<Value>, state: AppState) -> AnyElement {
+    let provider = provider_select(
+        state.clone(),
+        draft,
+        "llm",
+        Category::Llm,
+        &["llm", "provider"],
+        "LLM provider",
+        "Built-in providers call their own API. Custom URL uses an OpenAI-compatible chat completions endpoint.",
+    );
+    let custom = custom_provider_fields(draft, &["llm", "provider"], move || {
+        draft_field(
+            draft,
+            &["llm", "endpoint"],
+            "LLM endpoint",
+            Some("OpenAI-compatible chat completions endpoint."),
+            false,
+        )
+        .into_element()
+    });
     panel(
         view()
             .flex_col()
             .gap(px(8.0))
             .child(section_title("LLM"))
-            .child(
-                view()
-                    .flex_row()
-                    .gap(px(10.0))
-                    .flex_wrap()
-                    .child(draft_field(
-                        draft,
-                        &["llm", "endpoint"],
-                        "LLM endpoint",
-                        Some("OpenAI-compatible chat completions endpoint."),
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["llm", "api_key_env"],
-                        "API key environment variable",
-                        None,
-                        false,
-                    ))
-                    .child(draft_field(draft, &["llm", "model"], "Model", None, false))
-                    .child(draft_number_field(
-                        draft,
-                        &["llm", "timeout_ms"],
-                        "Timeout (ms)",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["llm", "max_retries"],
-                        "Max retries",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["llm", "max_tokens"],
-                        "Max tokens",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["llm", "temperature"],
-                        "Temperature",
-                        None,
-                        false,
-                    )),
-            ),
-    )
-    .into_element()
-}
-
-fn project_tracking_section(draft: Signal<Value>) -> AnyElement {
-    panel(
-        view()
-            .flex_col()
-            .gap(px(8.0))
-            .child(section_title("Project tracking"))
-            .child(project_tracking_controls(draft)),
-    )
-    .into_element()
-}
-
-fn summaries_section(draft: Signal<Value>) -> AnyElement {
-    panel(
-        view()
-            .flex_col()
-            .gap(px(8.0))
-            .child(section_title("Summaries"))
-            .child(draft_toggle(
-                draft,
-                &["summaries", "hourly_enabled"],
-                "Hourly summaries",
-                Some("Aggregate the hour's observations."),
+            .child(provider)
+            .child(custom)
+            .child(field_row(
+                view().child(draft_field(
+                    draft,
+                    &["llm", "api_key_env"],
+                    "LLM API key env var",
+                    Some("Name of the env var holding the key."),
+                    false,
+                )),
             ))
-            .child(draft_toggle(
+            .child(remote_model_picker(
+                state,
                 draft,
-                &["summaries", "daily_enabled"],
-                "Daily summaries",
-                Some("Aggregate hourly summaries."),
+                "llm",
+                Category::Llm,
+                &["llm", "model"],
+                &["llm", "provider"],
+                "LLM model",
             ))
-            .child(draft_toggle(
-                draft,
-                &["summaries", "weekly_enabled"],
-                "Weekly summaries",
-                Some("Aggregate the week's activity and curation outcomes."),
-            ))
-            .child(draft_toggle(
-                draft,
-                &["summaries", "curation_enabled"],
-                "Original-image curation",
-                Some("Let summaries decide which curated originals to keep or delete."),
-            ))
-            .child(draft_toggle(
-                draft,
-                &["summaries", "include_ocr_text"],
-                "Include OCR text",
-                Some("Feed OCR text into summary prompts."),
-            ))
-            .child(draft_toggle(
-                draft,
-                &["summaries", "include_diff_regions"],
-                "Include diff regions",
-                Some("Include changed-region metadata."),
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .gap(px(10.0))
-                    .flex_wrap()
-                    .child(draft_field(
-                        draft,
-                        &["summaries", "hourly_cron"],
-                        "Hourly schedule",
-                        None,
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["summaries", "daily_cron"],
-                        "Daily schedule",
-                        None,
-                        false,
-                    ))
-                    .child(draft_field(
-                        draft,
-                        &["summaries", "weekly_cron"],
-                        "Weekly schedule",
-                        None,
-                        false,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["summaries", "timezone_offset_minutes"],
-                        "Timezone offset (min)",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["summaries", "max_runs"],
-                        "Max runs",
-                        None,
-                        true,
-                    ))
-                    .child(draft_number_field(
-                        draft,
-                        &["summaries", "max_context_chars"],
-                        "Max context chars",
-                        None,
-                        true,
-                    )),
-            ),
+            .child(optional_fields(
+                "llm-http-extra",
+                field_row(
+                    view()
+                        .child(draft_field(
+                            draft,
+                            &["llm", "model"],
+                            "Model name override",
+                            Some("Optional manual model id; the dropdown lists fetched and suggested models."),
+                            false,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["llm", "timeout_ms"],
+                            "Timeout (ms)",
+                            None,
+                            true,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["llm", "max_retries"],
+                            "Max retries",
+                            None,
+                            true,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["llm", "max_tokens"],
+                            "Max tokens",
+                            None,
+                            true,
+                        ))
+                        .child(draft_number_field(
+                            draft,
+                            &["llm", "temperature"],
+                            "Temperature",
+                            None,
+                            false,
+                        )),
+                ),
+            )),
     )
     .into_element()
 }
@@ -3060,6 +4571,41 @@ fn daemon_section(draft: Signal<Value>) -> AnyElement {
     .into_element()
 }
 
+fn settings_owner_links(state: AppState) -> AnyElement {
+    let projects_state = state.clone();
+    let summaries_state = state;
+    panel(
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_title("Automation owners"))
+            .child(caption(
+                "Project tracking rules live in Projects and summary schedules live in Summaries. Settings links to both owners instead of duplicating their forms.",
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(secondary_button(
+                        "Open Projects tracking rules",
+                        move || {
+                            projects_state.page.set(Page::Projects);
+                            projects_state.projects_tab.set("rules");
+                        },
+                    ))
+                    .child(secondary_button(
+                        "Open Summaries schedule",
+                        move || {
+                            summaries_state.page.set(Page::Summaries);
+                            summaries_state.summaries_tab.set("settings");
+                        },
+                    )),
+            ),
+    )
+    .into_element()
+}
+
 pub fn settings(state: AppState) -> impl IntoElement {
     let draft = state.config_draft;
     let status = state.save_status;
@@ -3067,6 +4613,8 @@ pub fn settings(state: AppState) -> impl IntoElement {
     let save = state.clone();
     let reload = state.clone();
     let refresh_state = state.clone();
+    let tabs = state.settings_tab;
+    let content_state = state;
     view()
         .flex_col()
         .gap(px(16.0))
@@ -3098,14 +4646,62 @@ pub fn settings(state: AppState) -> impl IntoElement {
                         view()
                             .flex_row()
                             .gap(px(8.0))
+                            .flex_wrap()
                             .child(primary_button("Save config", move || save.save_config()))
                             .child(secondary_button("Reload", move || reload.reload_config()))
                             .child(secondary_button("Refresh snapshot", move || refresh_state.refresh())),
                     ),
             ),
         )
-        .child(when(move || !draft.get().is_null(), move || {
-            settings_sections(draft, state.clone())
+        .child(tabs_bar(tabs, "Settings sections", SETTINGS_TABS))
+        .child(dynamic(move || {
+            let draft = content_state.config_draft;
+            if !content_state.config_loaded.get() || draft.get_untracked().is_null() {
+                return panel(
+                    view().child(muted(move || "Loading config.json…".into())),
+                )
+                .into_element();
+            }
+            match tabs.get() {
+                "models" => view()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(provider_catalog_section(content_state.clone()))
+                    .child(runtime_section(content_state.clone()))
+                    .child(ocr_section(draft, content_state.clone()))
+                    .child(embeddings_section(draft, content_state.clone()))
+                    .child(vector_section(draft))
+                    .child(llm_section(draft, content_state.clone()))
+                    .into_element(),
+                "automations" => view()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(descriptions_section(draft))
+                    .child(memory_section(draft))
+                    .child(settings_owner_links(content_state.clone()))
+                    .into_element(),
+                "integrations" => view()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(database_section(draft))
+                    .child(chat_config_section(draft))
+                    .child(mcp_section(draft))
+                    .child(web_search_section(draft))
+                    .into_element(),
+                "desktop-daemon" => view()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(gui_section(draft))
+                    .child(daemon_section(draft))
+                    .into_element(),
+                _ => view()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(subtle_panel(status_chips(draft)))
+                    .child(capture_section(draft))
+                    .child(diff_section(draft))
+                    .into_element(),
+            }
         }))
 }
 
@@ -3195,22 +4791,9 @@ fn rule_cards(rules: Value, empty_title: &'static str, empty_hint: &'static str)
 }
 
 pub fn privacy(state: AppState) -> impl IntoElement {
-    let snapshot = state.snapshot;
-    let audit = state.snapshot;
     let status = state.save_status;
-    let draft = state.config_draft;
-    let save_privacy = state.clone();
-    let export = state.clone();
-    let delete = state.clone();
-    let confirm = state.confirm_delete;
-    let data_dir = crate::adapters::runtime::paths_from_env()
-        .data_dir
-        .display()
-        .to_string();
-    let config_path = crate::adapters::runtime::paths_from_env()
-        .config_path
-        .display()
-        .to_string();
+    let tabs = state.privacy_tab;
+    let content_state = state;
     view()
         .flex_col()
         .gap(px(16.0))
@@ -3219,15 +4802,25 @@ pub fn privacy(state: AppState) -> impl IntoElement {
             "Privacy rules, retention mode, local data controls and skip events. Skipped windows are recorded as observations only.",
         ))
         .child(status_banner(status))
-        .child(local_data_panel(
-            data_dir,
-            config_path,
-            export,
-            delete,
-            confirm,
-        ))
-        .child(privacy_settings_panel(draft, save_privacy))
-        .child(skip_audit_panel(audit, snapshot))
+        .child(tabs_bar(tabs, "Privacy / Data sections", PRIVACY_TABS))
+        .child(dynamic(move || match tabs.get() {
+            "audit" => skip_audit_panel(content_state.snapshot, content_state.snapshot).into_element(),
+            "local-data" => {
+                let data_dir = crate::adapters::runtime::paths_from_env()
+                    .data_dir
+                    .display()
+                    .to_string();
+                let config_path = crate::adapters::runtime::paths_from_env()
+                    .config_path
+                    .display()
+                    .to_string();
+                let export = content_state.clone();
+                let delete = content_state.clone();
+                let confirm = content_state.confirm_delete;
+                local_data_panel(data_dir, config_path, export, delete, confirm).into_element()
+            }
+            _ => privacy_settings_panel(content_state.config_draft, content_state.clone()).into_element(),
+        }))
 }
 
 fn local_data_panel(

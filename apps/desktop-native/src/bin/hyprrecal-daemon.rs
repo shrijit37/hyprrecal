@@ -102,8 +102,8 @@ fn main() -> Result<()> {
             if !(1..=43_200).contains(&minutes) {
                 bail!("minutes must be between 1 and 43200");
             }
-            if cfg.llm.endpoint.trim().is_empty() {
-                bail!("llm.endpoint is not configured; custom summaries need the LLM endpoint");
+            if !hyprrecal_desktop_native::daemon::providers::llm_configured(&cfg.llm) {
+                bail!("llm provider is not configured; custom summaries need an LLM provider");
             }
             trigger_summary(&cfg, minutes, &reason)?;
             Ok(())
@@ -142,7 +142,10 @@ fn check(cfg: &Config, path: &std::path::Path, resolved_uri: Option<&str>) -> Re
     println!("ocr enabled: {}", cfg.ocr.enabled);
     println!("embeddings enabled: {}", cfg.embeddings.enabled);
     println!("vector store enabled: {}", cfg.vector_store.enabled);
-    println!("llm configured: {}", !cfg.llm.endpoint.is_empty());
+    println!(
+        "llm configured: {}",
+        hyprrecal_desktop_native::daemon::providers::llm_configured(&cfg.llm)
+    );
     println!("project threshold: {}", cfg.project_tracking.threshold);
     println!(
         "gui settings fields: {}",

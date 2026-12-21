@@ -899,6 +899,20 @@ pub fn search_capture_events(events: &[Value], query: &str, limit: usize) -> Vec
         .collect()
 }
 
+/// All run ids whose capture matches `query`. Unlike
+/// `search_capture_events`, this does not cap the result, so a UI filter can
+/// show every matching row in the bounded event tail.
+pub fn matching_capture_run_ids(events: &[Value], query: &str) -> HashSet<String> {
+    if query.trim().is_empty() {
+        return HashSet::new();
+    }
+    records::visible_records(events)
+        .into_iter()
+        .filter(|record| capture_matches_query(record, query))
+        .map(|record| record.manifest.run_id)
+        .collect()
+}
+
 /// Build a structured capture record (manifest, OCR text, artifacts) for a
 /// single run id from the provided event slice.
 pub fn capture_detail(events: &[Value], run_id: &str) -> Option<Value> {
@@ -1319,6 +1333,32 @@ mod tests {
 
         cfg.project_tracking.predefined_rules.clear();
         assert!(match_project_rules(&cfg, &events, start, end).is_none());
+    }
+
+    #[test]
+    fn matching_run_ids_cover_all_matches_past_the_search_cap() {
+        let mut events = Vec::new();
+        for i in 0..40 {
+            let stamp = format!("2026-01-02T10:{i:02}:00Z");
+            let run_id = format!("r{i}");
+            events.push(event(
+                "capture_manifest",
+                &stamp,
+                manifest(&run_id, &stamp, "dev.zed.Zed", "main.rs", false),
+            ));
+            events.push(event(
+                "ocr_result",
+                &stamp,
+                json!({"run_id": run_id, "text": "needle text"}),
+            ));
+        }
+        // The chat/MCP search stays bounded...
+        assert_eq!(search_capture_events(&events, "needle", 100).len(), 32);
+        // ...but the Timeline filter sees every match.
+        let ids = matching_capture_run_ids(&events, "needle");
+        assert_eq!(ids.len(), 40);
+        assert!(ids.contains("r39"));
+        assert!(matching_capture_run_ids(&events, "").is_empty());
     }
 
     #[test]
