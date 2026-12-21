@@ -822,10 +822,21 @@ fn post_provider_spec(
         .build()
         .context("building HTTP client")?;
     let body = serde_json::to_vec(spec.body.as_ref().unwrap_or(&Value::Null))?;
-    let mut request = client.post(&spec.url).body(body);
+    // Credential headers are marked sensitive so they cannot leak in debug
+    // output, matching the daemon request path.
+    let mut headers = reqwest::header::HeaderMap::new();
     for (name, value) in &spec.headers {
-        request = request.header(name, value);
+        let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())?;
+        let mut value = reqwest::header::HeaderValue::from_str(value)?;
+        if !matches!(
+            name.as_str(),
+            "content-type" | "anthropic-version" | "accept"
+        ) {
+            value.set_sensitive(true);
+        }
+        headers.insert(name, value);
     }
+    let request = client.post(&spec.url).headers(headers).body(body);
     let mut response = request.send().context("sending the request")?;
     let status = response.status();
     if response
