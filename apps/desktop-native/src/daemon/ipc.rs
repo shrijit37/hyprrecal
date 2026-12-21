@@ -444,20 +444,17 @@ async fn read_request(stream: &mut UnixStream) -> Result<String> {
             // exactly content-length more bytes when a body is declared.
             let want = parse_content_length(&buf)?.unwrap_or(0);
             if want > 0 {
-                if want > MAX_REQUEST_BYTES {
-                    bail!("IPC request too large");
-                }
-                let Some(remaining) = buf.len().checked_add(want) else {
+                let header_end = buf.len();
+                let Some(total) = header_end.checked_add(want) else {
                     bail!("IPC request too large");
                 };
-                if remaining > MAX_REQUEST_BYTES {
+                if total > MAX_REQUEST_BYTES {
                     bail!("IPC request too large");
                 }
-                let mut body = vec![0u8; want];
-                tokio::time::timeout(REQUEST_TIMEOUT, reader.read_exact(&mut body))
+                buf.resize(total, 0);
+                tokio::time::timeout(REQUEST_TIMEOUT, reader.read_exact(&mut buf[header_end..]))
                     .await
                     .context("IPC body timed out")??;
-                buf.extend_from_slice(&body);
             }
             break;
         }
@@ -594,6 +591,46 @@ mod tests {
             raw.ends_with("{\"action\":\"delete\",\"model\":\"x\"}"),
             "{raw}"
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_short_post_body() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        client
+            .write_all(b"POST /models HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        assert!(read_request(&mut server).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn accepts_body_near_request_cap() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        let body_len = MAX_REQUEST_BYTES - 128;
+        let head = format!("POST /models HTTP/1.1\r\nContent-Length: {body_len}\r\n\r\n");
+        assert!(head.len() + body_len <= MAX_REQUEST_BYTES);
+        let body = vec![b'a'; body_len];
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&body).await.unwrap();
+        let raw = read_request(&mut server).await.unwrap();
+        assert_eq!(raw.len(), head.len() + body_len);
+    }
+
+    #[tokio::test]
+    async fn rejects_body_that_exceeds_request_cap() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        let head = format!(
+            "POST /models HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_REQUEST_BYTES - 10
+        );
+        assert!(head.len() + (MAX_REQUEST_BYTES - 10) > MAX_REQUEST_BYTES);
+        client.write_all(head.as_bytes()).await.unwrap();
+        let err = read_request(&mut server).await.unwrap_err();
+        assert!(err.to_string().contains("too large"), "got: {err:#}");
     }
 
     #[tokio::test]
